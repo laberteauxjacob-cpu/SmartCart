@@ -41,6 +41,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     ok: true,
     model: config.openAiModel,
     openAiConfigured: Boolean(config.openAiApiKey),
+    allowedOriginConfigured: Boolean(config.allowedOrigin),
     usingDevelopmentApprovalSecret: config.usingDevelopmentApprovalSecret
   }));
 

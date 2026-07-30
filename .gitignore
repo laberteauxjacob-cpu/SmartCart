@@ -11,5 +11,6 @@ apps/extension/.vite/
 *.pid
 *.tmp
 .smartcart-*.json
+.smartcart-temp/
 .DS_Store
 *.tsbuildinfo

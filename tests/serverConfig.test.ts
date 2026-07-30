@@ -1,0 +1,25 @@
+import { basename, dirname, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { loadConfig, repositoryRoot, rootEnvPath } from "../apps/server/src/config.js";
+
+describe("server environment resolution", () => {
+  it("loads configuration from the repository root .env path", () => {
+    expect(basename(rootEnvPath)).toBe(".env");
+    expect(resolve(dirname(rootEnvPath))).toBe(resolve(repositoryRoot));
+  });
+
+  it("treats blank local environment values as intentionally missing", () => {
+    const config = loadConfig({
+      OPENAI_API_KEY: "",
+      OPENAI_MODEL: "",
+      SMARTCART_SERVER_PORT: "4317",
+      SMARTCART_ALLOWED_ORIGIN: "",
+      SMARTCART_APPROVAL_SECRET: ""
+    });
+
+    expect(config.openAiApiKey).toBeNull();
+    expect(config.openAiModel).toBeTruthy();
+    expect(config.allowedOrigin).toBeNull();
+    expect(config.usingDevelopmentApprovalSecret).toBe(true);
+  });
+});

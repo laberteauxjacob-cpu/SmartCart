@@ -1,16 +1,24 @@
-import "dotenv/config";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { config as loadDotEnv } from "dotenv";
 import { z } from "zod";
 
 const DEFAULT_OPENAI_MODEL = "gpt-5.6-terra";
 const LOCAL_DEV_APPROVAL_SECRET =
   "local-smartcart-development-only-change-before-sharing-or-production";
 
+export const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+export const rootEnvPath = resolve(repositoryRoot, ".env");
+
+const blankToUndefined = (value: unknown) =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
+
 const EnvSchema = z.object({
-  OPENAI_API_KEY: z.string().min(1).optional(),
-  OPENAI_MODEL: z.string().min(1).default(DEFAULT_OPENAI_MODEL),
+  OPENAI_API_KEY: z.preprocess(blankToUndefined, z.string().min(1).optional()),
+  OPENAI_MODEL: z.preprocess(blankToUndefined, z.string().min(1).default(DEFAULT_OPENAI_MODEL)),
   SMARTCART_SERVER_PORT: z.coerce.number().int().min(1024).max(65535).default(4317),
-  SMARTCART_ALLOWED_ORIGIN: z.string().optional(),
-  SMARTCART_APPROVAL_SECRET: z.string().min(32).optional(),
+  SMARTCART_ALLOWED_ORIGIN: z.preprocess(blankToUndefined, z.string().optional()),
+  SMARTCART_APPROVAL_SECRET: z.preprocess(blankToUndefined, z.string().min(32).optional()),
   NODE_ENV: z.string().optional()
 });
 
@@ -24,6 +32,7 @@ export interface SmartCartConfig {
 }
 
 export function loadConfig(environment: NodeJS.ProcessEnv = process.env): SmartCartConfig {
+  loadDotEnv({ path: rootEnvPath, override: false, quiet: true });
   const parsed = EnvSchema.parse(environment);
   const production = parsed.NODE_ENV === "production";
   if (production && !parsed.SMARTCART_APPROVAL_SECRET) {

@@ -51,13 +51,22 @@ The server coordinates the model conversation but never accesses Walmart.com dir
 
 ## Setup
 
+For the project owner on Windows, start with:
+
+```text
+C:\Users\jacob\OneDrive\Documents\SmartCart\SETUP_SMARTCART.cmd
+```
+
+Then follow [docs/FIRST_RUN_WINDOWS.md](docs/FIRST_RUN_WINDOWS.md).
+
+For developer command-line setup:
+
 ```powershell
 pnpm install
 Copy-Item .env.example .env
 ```
 
-Use `SET_OPENAI_KEY.cmd` to store the OpenAI API key locally without showing it in the
-terminal. Use `SET_EXTENSION_ID.cmd` after Chrome shows the unpacked extension ID.
+Use `SET_OPENAI_KEY.cmd` to store the OpenAI API key locally without showing it in the terminal. Use `SET_EXTENSION_ID.cmd` after Chrome shows the unpacked extension ID.
 
 `OPENAI_MODEL` is configurable. If your account does not have access to the default model, set it to another Responses API model available to you.
 
@@ -67,6 +76,8 @@ terminal. Use `SET_EXTENSION_ID.cmd` after Chrome shows the unpacked extension I
 pnpm dev
 pnpm dev:server
 pnpm dev:extension
+pnpm setup:local
+pnpm doctor
 pnpm build
 pnpm test
 pnpm lint
