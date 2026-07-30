@@ -1,0 +1,273 @@
+import { z } from "zod";
+
+export const WalmartPageTypeSchema = z.enum([
+  "home",
+  "search",
+  "product",
+  "cart",
+  "login",
+  "challenge",
+  "unknown"
+]);
+export type WalmartPageType = z.infer<typeof WalmartPageTypeSchema>;
+
+export const ConfidenceSchema = z.enum(["high", "medium", "low"]);
+export type Confidence = z.infer<typeof ConfidenceSchema>;
+
+export const WalmartSafeUrlSchema = z
+  .string()
+  .url()
+  .refine((value) => {
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" && url.hostname === "www.walmart.com";
+    } catch {
+      return false;
+    }
+  }, "URL must be an https://www.walmart.com URL");
+
+export const RetailerContextSchema = z.object({
+  isWalmart: z.boolean(),
+  pageType: WalmartPageTypeSchema,
+  selectedStoreText: z.string().max(120).nullable(),
+  signedInHint: z.boolean(),
+  challengeDetected: z.boolean(),
+  currentUrl: WalmartSafeUrlSchema.or(z.literal("about:blank")).nullable()
+});
+export type RetailerContext = z.infer<typeof RetailerContextSchema>;
+
+export const SearchWalmartProductsInputSchema = z.object({
+  query: z.string().trim().min(1).max(120)
+});
+export type SearchWalmartProductsInput = z.infer<typeof SearchWalmartProductsInputSchema>;
+
+export const SearchStatusSchema = z.object({
+  query: z.string().max(120),
+  pageLoaded: z.boolean(),
+  challengeDetected: z.boolean(),
+  diagnostic: z.string().max(400).optional()
+});
+export type SearchStatus = z.infer<typeof SearchStatusSchema>;
+
+export const CandidateRequestSchema = z.object({
+  requestedItem: z.string().trim().min(1).max(120),
+  maximumResults: z.number().int().min(1).max(12).default(8)
+});
+export type CandidateRequest = z.infer<typeof CandidateRequestSchema>;
+
+export const ProductCandidateSchema = z.object({
+  candidateId: z.string().min(6).max(80),
+  itemId: z.string().max(80).nullable(),
+  title: z.string().min(1).max(180),
+  brand: z.string().max(80).nullable(),
+  sizeText: z.string().max(80).nullable(),
+  currentPrice: z.number().nonnegative().nullable(),
+  unitPriceText: z.string().max(80).nullable(),
+  rating: z.number().min(0).max(5).nullable(),
+  reviewCount: z.number().int().nonnegative().nullable(),
+  sponsored: z.boolean(),
+  inStock: z.boolean(),
+  fulfillmentText: z.string().max(120).nullable(),
+  productUrl: WalmartSafeUrlSchema,
+  addButtonVisible: z.boolean()
+});
+export type ProductCandidate = z.infer<typeof ProductCandidateSchema>;
+
+export const GetVisibleProductCandidatesOutputSchema = z.object({
+  requestedItem: z.string().max(120),
+  candidates: z.array(ProductCandidateSchema).max(12),
+  challengeDetected: z.boolean(),
+  diagnostic: z.string().max(400).optional()
+});
+export type GetVisibleProductCandidatesOutput = z.infer<
+  typeof GetVisibleProductCandidatesOutputSchema
+>;
+
+export const CartLineSchema = z.object({
+  itemId: z.string().max(80).nullable(),
+  title: z.string().min(1).max(180),
+  quantity: z.number().int().min(0).max(99),
+  unitPrice: z.number().nonnegative().nullable(),
+  lineTotal: z.number().nonnegative().nullable(),
+  productUrl: WalmartSafeUrlSchema.nullable()
+});
+export type CartLine = z.infer<typeof CartLineSchema>;
+
+export const CartSnapshotSchema = z.object({
+  items: z.array(CartLineSchema).max(200),
+  subtotal: z.number().nonnegative().nullable(),
+  itemCount: z.number().int().nonnegative(),
+  challengeDetected: z.boolean()
+});
+export type CartSnapshot = z.infer<typeof CartSnapshotSchema>;
+
+export const CartProposalAlternativeSchema = ProductCandidateSchema.pick({
+  candidateId: true,
+  itemId: true,
+  title: true,
+  brand: true,
+  sizeText: true,
+  currentPrice: true,
+  unitPriceText: true,
+  inStock: true,
+  fulfillmentText: true,
+  productUrl: true,
+  addButtonVisible: true
+});
+export type CartProposalAlternative = z.infer<typeof CartProposalAlternativeSchema>;
+
+export const CartProposalItemSchema = z.object({
+  requestId: z.string().min(1).max(80),
+  requestedItem: z.string().min(1).max(120),
+  candidateId: z.string().min(6).max(80),
+  itemId: z.string().max(80).nullable(),
+  title: z.string().min(1).max(180),
+  brand: z.string().max(80).nullable().optional(),
+  sizeText: z.string().max(80).nullable().optional(),
+  productUrl: WalmartSafeUrlSchema,
+  quantity: z.number().int().min(1).max(99),
+  unitPrice: z.number().nonnegative().nullable(),
+  estimatedLineTotal: z.number().nonnegative().nullable(),
+  reason: z.string().min(1).max(400),
+  confidence: ConfidenceSchema,
+  availability: z.string().max(120).nullable().optional(),
+  alternatives: z.array(CartProposalAlternativeSchema).max(8).default([])
+});
+export type CartProposalItem = z.infer<typeof CartProposalItemSchema>;
+
+export const CartProposalSchema = z.object({
+  summary: z.string().min(1).max(240),
+  budget: z.number().nonnegative().nullable(),
+  estimatedSubtotal: z.number().nonnegative().nullable(),
+  items: z.array(CartProposalItemSchema).min(1).max(80),
+  estimatedSavingsNotes: z.array(z.string().max(240)).max(20).default([]),
+  warnings: z.array(z.string().max(240)).max(20).default([])
+});
+export type CartProposal = z.infer<typeof CartProposalSchema>;
+
+export const ApprovedCartPlanItemSchema = z.object({
+  requestId: z.string().min(1).max(80),
+  requestedItem: z.string().min(1).max(120),
+  candidateId: z.string().min(6).max(80),
+  itemId: z.string().max(80).nullable(),
+  title: z.string().min(1).max(180),
+  productUrl: WalmartSafeUrlSchema,
+  quantity: z.number().int().min(1).max(99),
+  unitPrice: z.number().nonnegative().nullable(),
+  estimatedLineTotal: z.number().nonnegative().nullable()
+});
+export type ApprovedCartPlanItem = z.infer<typeof ApprovedCartPlanItemSchema>;
+
+export const ApprovedCartPlanSchema = z.object({
+  planId: z.string().uuid(),
+  summary: z.string().min(1).max(240),
+  budget: z.number().nonnegative().nullable(),
+  estimatedSubtotal: z.number().nonnegative().nullable(),
+  items: z.array(ApprovedCartPlanItemSchema).min(1).max(80),
+  sourceHash: z.string().length(64),
+  approvalToken: z.string().min(40).max(240)
+});
+export type ApprovedCartPlan = z.infer<typeof ApprovedCartPlanSchema>;
+
+export const CartExecutionItemResultSchema = z.object({
+  requestId: z.string().max(80),
+  itemId: z.string().max(80).nullable(),
+  title: z.string().max(180),
+  requestedQuantity: z.number().int().min(1).max(99),
+  verifiedQuantity: z.number().int().min(0).max(99).nullable(),
+  status: z.enum(["added", "already_present", "failed", "skipped"]),
+  message: z.string().max(300)
+});
+export type CartExecutionItemResult = z.infer<typeof CartExecutionItemResultSchema>;
+
+export const CartExecutionReportSchema = z.object({
+  planId: z.string().uuid(),
+  status: z.enum(["completed", "partial", "failed", "blocked"]),
+  checkoutInvoked: z.literal(false),
+  results: z.array(CartExecutionItemResultSchema),
+  finalCart: CartSnapshotSchema.nullable(),
+  subtotalVerified: z.boolean(),
+  warnings: z.array(z.string().max(240)).max(20)
+});
+export type CartExecutionReport = z.infer<typeof CartExecutionReportSchema>;
+
+export const SmartCartToolNameSchema = z.enum([
+  "get_walmart_context",
+  "search_walmart_products",
+  "get_visible_product_candidates",
+  "get_current_cart_snapshot",
+  "present_cart_proposal"
+]);
+export type SmartCartToolName = z.infer<typeof SmartCartToolNameSchema>;
+
+export const ToolCallSchema = z.object({
+  id: z.string().min(1).max(120),
+  name: SmartCartToolNameSchema,
+  arguments: z.record(z.string(), z.unknown())
+});
+export type ToolCall = z.infer<typeof ToolCallSchema>;
+
+export const ToolOutputSchema = z.object({
+  id: z.string().min(1).max(120),
+  name: SmartCartToolNameSchema,
+  output: z.unknown()
+});
+export type ToolOutput = z.infer<typeof ToolOutputSchema>;
+
+export const ChatRequestSchema = z
+  .object({
+    conversationId: z.string().uuid().optional(),
+    message: z.string().max(4000).optional(),
+    toolOutputs: z.array(ToolOutputSchema).default([]),
+    approvedPlan: ApprovedCartPlanSchema.nullable().optional()
+  })
+  .refine((value) => Boolean(value.message?.trim()) || value.toolOutputs.length > 0, {
+    message: "message or toolOutputs is required"
+  });
+export type ChatRequest = z.infer<typeof ChatRequestSchema>;
+
+export const ChatResponseSchema = z.object({
+  conversationId: z.string().uuid(),
+  assistantText: z.string().nullable(),
+  toolCalls: z.array(ToolCallSchema),
+  cartProposal: CartProposalSchema.nullable(),
+  approvedPlan: ApprovedCartPlanSchema.nullable().optional(),
+  status: z.enum(["completed", "requires_tools", "proposal_ready", "error"]),
+  error: z.string().max(400).optional()
+});
+export type ChatResponse = z.infer<typeof ChatResponseSchema>;
+
+export const ProposalApprovalRequestSchema = z.object({
+  conversationId: z.string().uuid().optional(),
+  proposal: CartProposalSchema
+});
+export type ProposalApprovalRequest = z.infer<typeof ProposalApprovalRequestSchema>;
+
+export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
+  switch (toolName) {
+    case "get_walmart_context":
+    case "get_current_cart_snapshot":
+      return z.object({}).strict();
+    case "search_walmart_products":
+      return SearchWalmartProductsInputSchema.strict();
+    case "get_visible_product_candidates":
+      return CandidateRequestSchema.strict();
+    case "present_cart_proposal":
+      return CartProposalSchema.strict();
+  }
+}
+
+export function getToolOutputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
+  switch (toolName) {
+    case "get_walmart_context":
+      return RetailerContextSchema;
+    case "search_walmart_products":
+      return SearchStatusSchema;
+    case "get_visible_product_candidates":
+      return GetVisibleProductCandidatesOutputSchema;
+    case "get_current_cart_snapshot":
+      return CartSnapshotSchema;
+    case "present_cart_proposal":
+      return CartProposalSchema;
+  }
+}

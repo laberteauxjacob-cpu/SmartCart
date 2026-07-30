@@ -1,0 +1,29 @@
+{
+  "name": "smartcart",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local proof-of-concept conversational Walmart cart builder.",
+  "packageManager": "pnpm@11.9.0",
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @smartcart/server --filter @smartcart/extension dev",
+    "dev:server": "pnpm --filter @smartcart/server dev",
+    "dev:extension": "pnpm --filter @smartcart/extension dev",
+    "build": "pnpm --filter @smartcart/contracts build && pnpm --filter @smartcart/retailer-core build && pnpm --filter @smartcart/test-fixtures build && pnpm --filter @smartcart/server build && pnpm --filter @smartcart/extension build",
+    "typecheck": "tsc -b packages/contracts packages/retailer-core packages/test-fixtures apps/server --pretty false && pnpm --filter @smartcart/extension typecheck && tsc -p tsconfig.json --noEmit --pretty false",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.33.0",
+    "@types/node": "^24.2.1",
+    "eslint": "^9.33.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.2",
+    "typescript-eslint": "^8.39.1",
+    "vite-tsconfig-paths": "^5.1.4",
+    "vitest": "^3.2.4"
+  }
+}

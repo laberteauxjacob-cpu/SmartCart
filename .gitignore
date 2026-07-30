@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+apps/extension/.vite/
+
+.env
+.env.*
+!.env.example
+
+*.log
+*.pid
+*.tmp
+.smartcart-*.json
+.DS_Store
+*.tsbuildinfo

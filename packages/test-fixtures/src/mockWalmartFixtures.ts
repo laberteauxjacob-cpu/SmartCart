@@ -1,0 +1,262 @@
+import type { ProductCandidate } from "@smartcart/contracts";
+
+export const sampleAcceptanceRequest =
+  "Build a Walmart cart for two adults for four days under $100. Include smash burgers, chicken quesadillas, chicken with rice and broccoli, breakfasts, and snacks. We already have ketchup and rice. No spaghetti.";
+
+export const walmartSearchFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <article data-smartcart-product data-item-id="1001" data-brand="Great Value" data-size="2 lb">
+        <a href="/ip/Great-Value-80-20-Ground-Beef-2-lb/1001">
+          <span data-automation-id="product-title">Great Value 80/20 Ground Beef, 2 lb</span>
+        </a>
+        <span data-automation-id="product-price">$8.94</span>
+        <span data-testid="unit-price">$4.47/lb</span>
+        <span class="fulfillment">Pickup today</span>
+        <span aria-label="4.6 out of 5 stars, 311 reviews"></span>
+        <button>Add</button>
+      </article>
+      <article data-smartcart-product data-item-id="1002" data-brand="Premium" data-size="3 lb">
+        <a href="/ip/Premium-Ground-Beef-3-lb/1002">
+          <span data-automation-id="product-title">Premium 80/20 Ground Beef, 3 lb</span>
+        </a>
+        <span data-automation-id="product-price">$14.88</span>
+        <span data-testid="unit-price">$4.96/lb</span>
+        <span class="fulfillment">Pickup today</span>
+        <span>Sponsored</span>
+        <button>Add</button>
+      </article>
+    </main>
+  </body>
+</html>`;
+
+export const walmartProductPageFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <h1 data-testid="product-title">Great Value 80/20 Ground Beef, 2 lb</h1>
+    <div data-testid="price-wrap">$8.94</div>
+    <button aria-label="Add to cart">Add</button>
+  </body>
+</html>`;
+
+export const walmartOutOfStockFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <h1 data-testid="product-title">Unavailable Chicken Breast</h1>
+    <div data-testid="price-wrap">$11.42</div>
+    <p>Currently unavailable</p>
+    <button disabled>Out of stock</button>
+  </body>
+</html>`;
+
+export const walmartCartFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <section data-smartcart-cart-line data-item-id="1001" data-quantity="1" data-unit-price="8.94">
+      <a href="/ip/Great-Value-80-20-Ground-Beef-2-lb/1001" data-testid="cart-item-title">Great Value 80/20 Ground Beef, 2 lb</a>
+      <span data-testid="line-total">$8.94</span>
+    </section>
+    <section data-smartcart-cart-line data-item-id="2001" data-quantity="2" data-unit-price="2.78">
+      <a href="/ip/Great-Value-Hamburger-Buns-8-Count/2001" data-testid="cart-item-title">Great Value Hamburger Buns, 8 Count</a>
+      <span data-testid="line-total">$5.56</span>
+    </section>
+    <div data-testid="cart-subtotal">Subtotal $14.50</div>
+    <div data-testid="cart-item-count">3 items</div>
+  </body>
+</html>`;
+
+export const walmartLoginFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <h1>Sign in</h1>
+    <label>Enter your email</label>
+  </body>
+</html>`;
+
+export const walmartChallengeFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <h1>Verify you are human</h1>
+    <p>Complete this CAPTCHA to continue.</p>
+  </body>
+</html>`;
+
+export const walmartUnexpectedLayoutFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <p>Something changed and no normal product cards are visible.</p>
+    </main>
+  </body>
+</html>`;
+
+export const mockCandidates: ProductCandidate[] = [
+  {
+    candidateId: "cand-ground-beef",
+    itemId: "1001",
+    title: "Great Value 80/20 Ground Beef, 2 lb",
+    brand: "Great Value",
+    sizeText: "2 lb",
+    currentPrice: 8.94,
+    unitPriceText: "$4.47/lb",
+    rating: 4.6,
+    reviewCount: 311,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Great-Value-80-20-Ground-Beef-2-lb/1001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-buns",
+    itemId: "2001",
+    title: "Great Value Hamburger Buns, 8 Count",
+    brand: "Great Value",
+    sizeText: "8 count",
+    currentPrice: 2.78,
+    unitPriceText: "34.8 cents/ea",
+    rating: 4.4,
+    reviewCount: 942,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Great-Value-Hamburger-Buns-8-Count/2001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-cheese",
+    itemId: "3001",
+    title: "Great Value Mild Cheddar Cheese Slices, 12 Count",
+    brand: "Great Value",
+    sizeText: "8 oz",
+    currentPrice: 2.22,
+    unitPriceText: "27.8 cents/oz",
+    rating: 4.5,
+    reviewCount: 521,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Great-Value-Mild-Cheddar-Cheese-Slices/3001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-tortillas",
+    itemId: "4001",
+    title: "Mission Soft Taco Flour Tortillas, 10 Count",
+    brand: "Mission",
+    sizeText: "17.5 oz",
+    currentPrice: 3.48,
+    unitPriceText: "19.9 cents/oz",
+    rating: 4.7,
+    reviewCount: 1130,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Mission-Soft-Taco-Flour-Tortillas-10-Count/4001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-chicken",
+    itemId: "5001",
+    title: "Boneless Skinless Chicken Breasts, 4.7-6.1 lb Tray",
+    brand: "Freshness Guaranteed",
+    sizeText: "about 5 lb",
+    currentPrice: 14.72,
+    unitPriceText: "$2.94/lb",
+    rating: 4.1,
+    reviewCount: 804,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Boneless-Skinless-Chicken-Breasts/5001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-broccoli",
+    itemId: "6001",
+    title: "Great Value Frozen Broccoli Florets, 12 oz",
+    brand: "Great Value",
+    sizeText: "12 oz",
+    currentPrice: 1.16,
+    unitPriceText: "9.7 cents/oz",
+    rating: 4.6,
+    reviewCount: 734,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Great-Value-Frozen-Broccoli-Florets/6001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-eggs",
+    itemId: "7001",
+    title: "Great Value Large White Eggs, 18 Count",
+    brand: "Great Value",
+    sizeText: "18 count",
+    currentPrice: 4.72,
+    unitPriceText: "26.2 cents/ea",
+    rating: 4.7,
+    reviewCount: 2342,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Great-Value-Large-White-Eggs-18-Count/7001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-oatmeal",
+    itemId: "8001",
+    title: "Great Value Old Fashioned Oats, 42 oz",
+    brand: "Great Value",
+    sizeText: "42 oz",
+    currentPrice: 4.18,
+    unitPriceText: "10 cents/oz",
+    rating: 4.8,
+    reviewCount: 1288,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Great-Value-Old-Fashioned-Oats/8001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-apples",
+    itemId: "9001",
+    title: "Gala Apples, 3 lb Bag",
+    brand: null,
+    sizeText: "3 lb",
+    currentPrice: 4.97,
+    unitPriceText: "$1.66/lb",
+    rating: 4.5,
+    reviewCount: 618,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Gala-Apples-3-lb-Bag/9001",
+    addButtonVisible: true
+  },
+  {
+    candidateId: "cand-chips",
+    itemId: "9101",
+    title: "Great Value Tortilla Chips, 13 oz",
+    brand: "Great Value",
+    sizeText: "13 oz",
+    currentPrice: 2.24,
+    unitPriceText: "17.2 cents/oz",
+    rating: 4.4,
+    reviewCount: 1782,
+    sponsored: false,
+    inStock: true,
+    fulfillmentText: "Pickup today",
+    productUrl: "https://www.walmart.com/ip/Great-Value-Tortilla-Chips-13-oz/9101",
+    addButtonVisible: true
+  }
+];

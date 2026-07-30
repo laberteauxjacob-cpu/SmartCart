@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "SmartCart",
+  "version": "0.1.0",
+  "description": "Local conversational Walmart cart builder proof-of-concept.",
+  "permissions": ["sidePanel", "storage", "tabs", "scripting"],
+  "host_permissions": [
+    "https://www.walmart.com/*",
+    "http://localhost:4317/*",
+    "http://127.0.0.1:4317/*"
+  ],
+  "background": {
+    "service_worker": "background/index.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel/index.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.walmart.com/*"],
+      "js": ["content/index.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Open SmartCart"
+  }
+}
