@@ -1,3 +1,11 @@
+const openAiWalmartProductUrlSchema = {
+  type: "string",
+  description:
+    "An absolute HTTPS Walmart product URL. The application validates the URL before use."
+} as const;
+
+export const SMARTCART_TOOL_SCHEMA_REVISION = "no-url-format-keywords-v1";
+
 export const smartCartToolDefinitions = [
   {
     type: "function",
@@ -94,7 +102,7 @@ export const smartCartToolDefinitions = [
               title: { type: "string", minLength: 1, maxLength: 180 },
               brand: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
               sizeText: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-              productUrl: { type: "string", format: "uri" },
+              productUrl: openAiWalmartProductUrlSchema,
               quantity: { type: "integer", minimum: 1, maximum: 99 },
               unitPrice: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
               estimatedLineTotal: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
@@ -118,7 +126,7 @@ export const smartCartToolDefinitions = [
                     fulfillmentText: {
                       anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }]
                     },
-                    productUrl: { type: "string", format: "uri" },
+                    productUrl: openAiWalmartProductUrlSchema,
                     addButtonVisible: { type: "boolean" }
                   },
                   required: [

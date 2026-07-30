@@ -212,11 +212,16 @@ function Test-ProcessBelongsToRoot {
 function Get-BackendHealth {
   try {
     $health = Invoke-RestMethod -Uri 'http://127.0.0.1:4317/health' -Method Get -TimeoutSec 3
+    $schemaRevision = ''
+    if ($health.PSObject.Properties.Name -contains 'toolSchemaRevision') {
+      $schemaRevision = [string]$health.toolSchemaRevision
+    }
     return [pscustomobject]@{
       Responds = $true
       Ok = [bool]$health.ok
       OpenAiConfigured = [bool]$health.openAiConfigured
       AllowedOriginConfigured = [bool]$health.allowedOriginConfigured
+      ToolSchemaRevision = $schemaRevision
       UsingDevelopmentApprovalSecret = [bool]$health.usingDevelopmentApprovalSecret
     }
   } catch {
@@ -225,6 +230,7 @@ function Get-BackendHealth {
       Ok = $false
       OpenAiConfigured = $false
       AllowedOriginConfigured = $false
+      ToolSchemaRevision = ''
       UsingDevelopmentApprovalSecret = $false
     }
   }

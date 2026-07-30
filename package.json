@@ -12,6 +12,7 @@
     "setup:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-smartcart.ps1",
     "doctor": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smartcart-doctor.ps1",
     "start:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/start-smartcart.ps1",
+    "smoke:openai-schema": "pnpm --filter @smartcart/server exec tsx src/openai/schemaSmoke.ts",
     "build": "pnpm --filter @smartcart/contracts build && pnpm --filter @smartcart/retailer-core build && pnpm --filter @smartcart/test-fixtures build && pnpm --filter @smartcart/server build && pnpm --filter @smartcart/extension build",
     "typecheck": "tsc -b packages/contracts packages/retailer-core packages/test-fixtures apps/server --pretty false && pnpm --filter @smartcart/extension typecheck && tsc -p tsconfig.json --noEmit --pretty false",
     "test": "vitest run",

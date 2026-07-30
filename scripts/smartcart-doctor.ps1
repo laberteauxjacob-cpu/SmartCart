@@ -42,6 +42,7 @@ if ($portProcess) {
 Write-Host "Backend health status: $(if ($health.Responds -and $health.Ok) { 'healthy' } else { 'not running' })"
 Write-Host "Backend OpenAI configured status: $(if ($health.OpenAiConfigured) { 'yes' } else { 'no' })"
 Write-Host "Backend extension origin configured status: $(if ($health.AllowedOriginConfigured) { 'yes' } else { 'no' })"
+Write-Host "Backend tool schema current: $(if ($health.ToolSchemaRevision -eq 'no-url-format-keywords-v1') { 'yes' } else { 'no' })"
 Write-Host "Latest check/build result: $(Get-CheckResultText -Root $root)"
 
 $exitCode = 0
@@ -55,6 +56,9 @@ if (!$nodeCommand -or !$pnpmCommand -or !(Test-Path -LiteralPath (Join-Path $roo
 } elseif ($originStatus -ne 'configured') {
   $exitCode = 10
   $nextAction = 'Load the extension in Chrome, then run SET_EXTENSION_ID.cmd.'
+} elseif ($health.Responds -and $health.ToolSchemaRevision -ne 'no-url-format-keywords-v1') {
+  $exitCode = 20
+  $nextAction = 'Close any old SmartCart Server window. If none is visible, restart Windows, then run START_SMARTCART.cmd.'
 } elseif (!$health.Responds -and !$AllowServerStopped) {
   $exitCode = 20
   $nextAction = 'Run START_SMARTCART.cmd.'

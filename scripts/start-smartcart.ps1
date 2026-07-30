@@ -40,24 +40,43 @@ try {
         $configurationLoaded =
           $health.OpenAiConfigured -and
           $health.AllowedOriginConfigured -and
-          !$health.UsingDevelopmentApprovalSecret
+          !$health.UsingDevelopmentApprovalSecret -and
+          $health.ToolSchemaRevision -eq 'no-url-format-keywords-v1'
         if ($configurationLoaded) {
           Write-Host "SmartCart backend is already running on http://127.0.0.1:4317 (PID $($process.ProcessId))."
           Write-Host 'To stop it, close the SmartCart Server window that owns it.'
           exit 0
         }
         Write-Host "Restarting existing SmartCart backend (PID $($process.ProcessId)) so it picks up local configuration..."
-        Stop-Process -Id $process.ProcessId -Force
+        try {
+          Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop
+        } catch {
+          Write-Host 'Windows would not allow SmartCart to stop the stale backend automatically.'
+          Write-Host 'Close any old SmartCart Server window. If none is visible, restart Windows, then double-click START_SMARTCART.cmd again.'
+          exit 21
+        }
         Start-Sleep -Seconds 2
       } else {
         Write-Host "Restarting unhealthy SmartCart backend (PID $($process.ProcessId))..."
-        Stop-Process -Id $process.ProcessId -Force
+        try {
+          Stop-Process -Id $process.ProcessId -Force -ErrorAction Stop
+        } catch {
+          Write-Host 'Windows would not allow SmartCart to stop the unhealthy backend automatically.'
+          Write-Host 'Close any old SmartCart Server window. If none is visible, restart Windows, then double-click START_SMARTCART.cmd again.'
+          exit 21
+        }
         Start-Sleep -Seconds 2
       }
       $process = $null
     } else {
       Write-Host "Port 4317 is already in use by PID $($process.ProcessId)."
-      Write-Host 'It does not look like this SmartCart repository, so I will not stop it.'
+      $health = Get-BackendHealth
+      if ($health.Responds) {
+        Write-Host 'A SmartCart-like backend is responding there, but Windows did not expose enough process information to prove it belongs to this repository.'
+        Write-Host 'Close any old SmartCart Server window. If none is visible, restart Windows, then double-click START_SMARTCART.cmd again.'
+      } else {
+        Write-Host 'It does not look like this SmartCart repository, so I will not stop it.'
+      }
       exit 20
     }
   }
