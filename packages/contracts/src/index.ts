@@ -20,6 +20,17 @@ export const WalmartFulfillmentModeSchema = z.enum([
 ]);
 export type WalmartFulfillmentMode = z.infer<typeof WalmartFulfillmentModeSchema>;
 
+export const StoreVerificationStatusSchema = z.enum([
+  "CONFIRMED_SAME_STORE",
+  "CONFIRMED_DIFFERENT_STORE",
+  "STORE_CONTEXT_TEMPORARILY_UNAVAILABLE",
+  "STORE_CONTEXT_UNCONFIRMED",
+  "STORE_NOT_SELECTED",
+  "FULFILLMENT_CHANGED",
+  "STALE_STORE_CONTEXT"
+]);
+export type StoreVerificationStatus = z.infer<typeof StoreVerificationStatusSchema>;
+
 export const ConfidenceSchema = z.enum(["high", "medium", "low"]);
 export type Confidence = z.infer<typeof ConfidenceSchema>;
 
@@ -35,6 +46,21 @@ export const WalmartSafeUrlSchema = z
     }
   }, "URL must be an https://www.walmart.com URL");
 
+export const WalmartStoreSnapshotSchema = z
+  .object({
+    fulfillmentMode: WalmartFulfillmentModeSchema,
+    selectedStoreText: z.string().min(1).max(160),
+    normalizedStoreKey: z.string().min(1).max(160),
+    visibleStoreId: z.string().max(40).nullable(),
+    selectedStoreConfirmed: z.literal(true),
+    detectionSource: z.string().max(80),
+    tabId: z.number().int().nonnegative().nullable(),
+    documentNonce: z.string().max(120).nullable(),
+    observedAt: z.string().datetime()
+  })
+  .strict();
+export type WalmartStoreSnapshot = z.infer<typeof WalmartStoreSnapshotSchema>;
+
 export const RetailerContextSchema = z.object({
   isWalmart: z.boolean(),
   pageType: WalmartPageTypeSchema,
@@ -42,12 +68,32 @@ export const RetailerContextSchema = z.object({
   selectedStoreText: z.string().max(120).nullable(),
   selectedStoreConfirmed: z.boolean().default(false),
   storeDetectionSource: z.string().max(80).default("none"),
+  normalizedStoreKey: z.string().max(160).nullable().optional(),
+  visibleStoreId: z.string().max(40).nullable().optional(),
+  storeContext: WalmartStoreSnapshotSchema.nullable().optional(),
+  documentNonce: z.string().max(120).nullable().optional(),
   signedInHint: z.boolean(),
   challengeDetected: z.boolean(),
   currentUrl: WalmartSafeUrlSchema.or(z.literal("about:blank")).nullable(),
   diagnostic: z.string().max(120).optional()
 });
 export type RetailerContext = z.infer<typeof RetailerContextSchema>;
+
+export const StoreVerificationResultSchema = z
+  .object({
+    status: StoreVerificationStatusSchema,
+    pageType: WalmartPageTypeSchema,
+    expectedStore: WalmartStoreSnapshotSchema.nullable(),
+    observedStore: WalmartStoreSnapshotSchema.nullable(),
+    observedFulfillmentMode: WalmartFulfillmentModeSchema,
+    currentUrl: WalmartSafeUrlSchema.or(z.literal("about:blank")).nullable(),
+    documentNonce: z.string().max(120).nullable(),
+    checkedAt: z.string().datetime(),
+    message: z.string().max(300),
+    diagnostic: z.string().max(160).optional()
+  })
+  .strict();
+export type StoreVerificationResult = z.infer<typeof StoreVerificationResultSchema>;
 
 export const SearchWalmartProductsInputSchema = z.object({
   query: z.string().trim().min(1).max(120)
@@ -65,6 +111,9 @@ export const SearchStatusSchema = z.object({
   fulfillmentMode: WalmartFulfillmentModeSchema.optional(),
   selectedStoreText: z.string().max(120).nullable().optional(),
   storeDetectionSource: z.string().max(80).optional(),
+  normalizedStoreKey: z.string().max(160).nullable().optional(),
+  visibleStoreId: z.string().max(40).nullable().optional(),
+  storeContext: WalmartStoreSnapshotSchema.nullable().optional(),
   searchMethod: z.enum(["visible-search-box", "direct-url-fallback", "none"]).optional(),
   contentScriptReady: z.boolean().optional(),
   productCardCount: z.number().int().min(0).max(200).optional(),
@@ -189,6 +238,7 @@ export const CartProposalSchema = z.object({
   budget: z.number().nonnegative().nullable(),
   estimatedSubtotal: z.number().nonnegative().nullable(),
   items: z.array(CartProposalItemSchema).min(1).max(80),
+  expectedStore: WalmartStoreSnapshotSchema.nullable().optional(),
   estimatedSavingsNotes: z.array(z.string().max(240)).max(20).default([]),
   warnings: z.array(z.string().max(240)).max(20).default([])
 });
@@ -215,6 +265,7 @@ export const ApprovedCartPlanSchema = z.object({
   budget: z.number().nonnegative().nullable(),
   estimatedSubtotal: z.number().nonnegative().nullable(),
   items: z.array(ApprovedCartPlanItemSchema).min(1).max(80),
+  expectedStore: WalmartStoreSnapshotSchema.nullable().optional(),
   sourceHash: z.string().length(64),
   approvalToken: z.string().min(40).max(240)
 });
@@ -238,7 +289,8 @@ export const CartExecutionReportSchema = z.object({
   results: z.array(CartExecutionItemResultSchema),
   finalCart: CartSnapshotSchema.nullable(),
   subtotalVerified: z.boolean(),
-  warnings: z.array(z.string().max(240)).max(20)
+  warnings: z.array(z.string().max(240)).max(20),
+  storeVerification: z.array(StoreVerificationResultSchema).max(12).optional()
 });
 export type CartExecutionReport = z.infer<typeof CartExecutionReportSchema>;
 
@@ -312,6 +364,52 @@ export const ProposalApprovalRequestSchema = z.object({
   proposal: CartProposalSchema
 });
 export type ProposalApprovalRequest = z.infer<typeof ProposalApprovalRequestSchema>;
+
+export function normalizeWalmartStoreKey(value: string | null | undefined): string | null {
+  const normalized = String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bstore\s*(?:#|number|no\.?)?\s*\d{3,6}\b/gi, " ")
+    .replace(/\b#\s*\d{3,6}\b/g, " ")
+    .replace(/\b(?:walmart|supercenter|neighborhood\s+market)\b/gi, " ")
+    .replace(/\.{2,}/g, " ")
+    .replace(/[^a-z0-9]+/gi, " ")
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, "-");
+  return normalized || null;
+}
+
+export function extractVisibleWalmartStoreId(value: string | null | undefined): string | null {
+  const text = String(value ?? "");
+  const match =
+    text.match(/\bstore\s*(?:#|number|no\.?)?\s*(\d{3,6})\b/i) ??
+    text.match(/\b#\s*(\d{3,6})\b/);
+  return match?.[1] ?? null;
+}
+
+export function walmartStoreSnapshotsMatch(
+  expected: Pick<WalmartStoreSnapshot, "normalizedStoreKey" | "visibleStoreId"> | null | undefined,
+  observed: Pick<WalmartStoreSnapshot, "normalizedStoreKey" | "visibleStoreId"> | null | undefined
+): boolean {
+  if (!expected || !observed) {
+    return false;
+  }
+  if (expected.visibleStoreId && observed.visibleStoreId) {
+    return expected.visibleStoreId === observed.visibleStoreId;
+  }
+  const expectedKey = normalizeWalmartStoreKey(expected.normalizedStoreKey);
+  const observedKey = normalizeWalmartStoreKey(observed.normalizedStoreKey);
+  if (!expectedKey || !observedKey) {
+    return false;
+  }
+  if (expectedKey === observedKey) {
+    return true;
+  }
+  const [shorter, longer] =
+    expectedKey.length <= observedKey.length ? [expectedKey, observedKey] : [observedKey, expectedKey];
+  return shorter.length >= 12 && longer.startsWith(shorter);
+}
 
 export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
   switch (toolName) {

@@ -242,6 +242,133 @@ export const walmartDesktopCrossContaminationFixtureHtml = `
   </body>
 </html>`;
 
+export const walmartPhoenixSearchStoreFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup today Phoenix N Metro Parkway W Supercenter store #2512">
+        <span>Pickup</span>
+        <span>Phoenix N Metro Parkway W Supercenter</span>
+      </button>
+    </header>
+    <main>
+      <h1>Search results</h1>
+    </main>
+  </body>
+</html>`;
+
+export const walmartPhoenixProductFulfillmentStoreFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup today">Pickup</button>
+    </header>
+    <main>
+      <h1 data-testid="product-title">Great Value White Sandwich Bread, 20 oz</h1>
+      <div data-testid="product-size">20 oz</div>
+      <div data-testid="price-wrap">$1.62</div>
+      <section data-testid="product-fulfillment-module">
+        <button aria-label="Pickup available at Phoenix N Metro Parkway W Supercenter store #2512">
+          <span>Pickup</span>
+          <span>Phoenix N Metro Parkway W Supercenter</span>
+        </button>
+      </section>
+      <section data-smartcart-main-purchase>
+        <button id="main-add" aria-label="Add to cart">Add</button>
+      </section>
+    </main>
+  </body>
+</html>`;
+
+export const walmartPhoenixCartFulfillmentStoreFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup">
+        Pickup
+      </button>
+    </header>
+    <main>
+      <section data-testid="cart-fulfillment-controls">
+        <button aria-label="Pickup at Phoenix N Metro Parkway W Supercenter store #2512">
+          <span>Pickup</span>
+          <span>Phoenix N Metro Parkway W Supercenter</span>
+        </button>
+      </section>
+      <div data-testid="cart-item-count">0 items</div>
+      <div data-testid="cart-subtotal">$0.00</div>
+    </main>
+  </body>
+</html>`;
+
+export const walmartPhoenixTruncatedHeaderFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup today Phoenix N Metro Parkw...">
+        <span>Pickup</span>
+        <span>Phoenix N Metro Parkw...</span>
+      </button>
+    </header>
+  </body>
+</html>`;
+
+export const walmartPhoenixFullHeaderFixtureHtml = walmartPhoenixSearchStoreFixtureHtml;
+
+export const walmartDifferentStoreFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup today Mesa Riverview Supercenter store #3799">
+        <span>Pickup</span>
+        <span>Mesa Riverview Supercenter</span>
+      </button>
+    </header>
+  </body>
+</html>`;
+
+export const walmartPhoenixDeliveryStoreFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Delivery from Phoenix N Metro Parkway W Supercenter store #2512">
+        <span>Delivery</span>
+        <span>Phoenix N Metro Parkway W Supercenter</span>
+      </button>
+    </header>
+  </body>
+</html>`;
+
+export const walmartHydratingStoreShellFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <form action="/search">
+        <input type="search" aria-label="Search Walmart" name="q" />
+      </form>
+    </header>
+    <main>Store context loading</main>
+  </body>
+</html>`;
+
+export const walmartStoreUnavailableFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup">Pickup</button>
+    </header>
+    <main>Walmart page without a visible selected store label</main>
+  </body>
+</html>`;
+
 export const walmartProductPageFixtureHtml = `
 <!doctype html>
 <html>

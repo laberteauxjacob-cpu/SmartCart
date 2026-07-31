@@ -20,7 +20,7 @@ async function executeTool(toolCall: ToolCall): Promise<unknown> {
   await waitForStablePage();
   switch (toolCall.toolName) {
     case "get_walmart_context":
-      return getWalmartContext();
+      return getWalmartContext(CONTENT_DOCUMENT_NONCE);
     case "get_visible_product_candidates":
       if (detectPageType() !== "search") {
         return {
@@ -40,7 +40,7 @@ async function executeTool(toolCall: ToolCall): Promise<unknown> {
       return {
         query: String(toolCall.arguments.query ?? ""),
         pageLoaded: true,
-        challengeDetected: (await getWalmartContext()).challengeDetected
+        challengeDetected: (await getWalmartContext(CONTENT_DOCUMENT_NONCE)).challengeDetected
       };
     case "present_cart_proposal":
       throw new Error("present_cart_proposal is handled by the SmartCart UI.");
@@ -104,7 +104,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       if (message?.type === "SMARTCART_ADD_APPROVED_ITEM") {
-        sendResponse(await addApprovedItem(message.item, Boolean(message.liveWritesEnabled)));
+        sendResponse(
+          await addApprovedItem(
+            message.item,
+            Boolean(message.liveWritesEnabled),
+            message.expectedStore ?? null,
+            CONTENT_DOCUMENT_NONCE
+          )
+        );
         return;
       }
       if (message?.type === "SMARTCART_RECONCILE_CART") {

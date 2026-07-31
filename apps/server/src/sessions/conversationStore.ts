@@ -1,5 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { ChatResponse, ProductCandidate, SmartCartToolName, ToolCall } from "@smartcart/contracts";
+import type {
+  ChatResponse,
+  ProductCandidate,
+  RetailerContext,
+  SmartCartToolName,
+  ToolCall,
+  WalmartStoreSnapshot
+} from "@smartcart/contracts";
 
 export interface RegisteredCandidate {
   candidateId: string;
@@ -61,6 +68,7 @@ export interface ConversationSession {
   processedToolOutputs: Map<string, ProcessedToolOutput>;
   processedToolOutputBatches: Map<string, ChatResponse>;
   candidates: Map<string, RegisteredCandidate>;
+  latestConfirmedStore: WalmartStoreSnapshot | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -91,6 +99,7 @@ export class ConversationStore {
       processedToolOutputs: new Map(),
       processedToolOutputBatches: new Map(),
       candidates: new Map(),
+      latestConfirmedStore: null,
       createdAt: new Date(),
       updatedAt: new Date()
     };
@@ -165,6 +174,25 @@ export function registerCandidate(
   };
   session.candidates.set(record.candidateId, record);
   return record;
+}
+
+export function recordConfirmedStoreContext(
+  session: ConversationSession,
+  context: RetailerContext
+): WalmartStoreSnapshot | null {
+  const store = context.storeContext ?? null;
+  return recordConfirmedStoreSnapshot(session, store);
+}
+
+export function recordConfirmedStoreSnapshot(
+  session: ConversationSession,
+  store: WalmartStoreSnapshot | null | undefined
+): WalmartStoreSnapshot | null {
+  if (!store?.selectedStoreConfirmed) {
+    return null;
+  }
+  session.latestConfirmedStore = store;
+  return store;
 }
 
 export function startConversationTurn(session: ConversationSession): string {

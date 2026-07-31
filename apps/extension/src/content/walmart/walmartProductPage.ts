@@ -1,5 +1,11 @@
-import type { ApprovedCartPlanItem, CartExecutionItemResult } from "@smartcart/contracts";
+import type {
+  ApprovedCartPlanItem,
+  CartExecutionItemResult,
+  RetailerContext,
+  WalmartStoreSnapshot
+} from "@smartcart/contracts";
 import { detectChallenge } from "./walmartChallengeDetector.js";
+import { getWalmartContext } from "./walmartPageDetector.js";
 import { diagnosticSummary, firstText, isVisible } from "./walmartSelectors.js";
 import { parsePrice, sanitizeText } from "./walmartText.js";
 import { canonicalizeWalmartProductUrl, deriveWalmartItemId } from "./walmartUrls.js";
@@ -165,7 +171,9 @@ function findScopedMainAddButton(): HTMLButtonElement | null | "ambiguous" {
 
 export async function addApprovedItem(
   item: ApprovedCartPlanItem,
-  liveWritesEnabled: boolean
+  liveWritesEnabled: boolean,
+  expectedStore: WalmartStoreSnapshot | null = null,
+  documentNonce: string | null = null
 ): Promise<CartExecutionItemResult> {
   await waitForStablePage();
   if (detectChallenge()) {
@@ -213,6 +221,21 @@ export async function addApprovedItem(
       status: "failed",
       message: "The current product price changed enough to require a new approval."
     };
+  }
+  if (liveWritesEnabled) {
+    const storeContext = await getWalmartContext(documentNonce);
+    const storeVerification = verifyExpectedStoreForAdd(expectedStore, storeContext, documentNonce);
+    if (!storeVerification.ok) {
+      return {
+        requestId: item.requestId,
+        itemId: item.itemId,
+        title: item.title,
+        requestedQuantity: item.quantity,
+        verifiedQuantity: 0,
+        status: "failed",
+        message: storeVerification.message
+      };
+    }
   }
   const addButton = findScopedMainAddButton();
   if (addButton === "ambiguous") {
@@ -284,4 +307,84 @@ export async function addApprovedItem(
     status: "added",
     message: "Clicked the visible Add button for the approved item."
   };
+}
+
+function verifyExpectedStoreForAdd(
+  expectedStore: WalmartStoreSnapshot | null,
+  context: RetailerContext,
+  documentNonce: string | null
+): { ok: true; message: string } | { ok: false; message: string } {
+  if (!expectedStore) {
+    return { ok: false, message: "Select a Walmart store before building the cart." };
+  }
+  const observedStore = context.storeContext ?? null;
+  if (
+    observedStore?.documentNonce &&
+    documentNonce &&
+    observedStore.documentNonce !== documentNonce
+  ) {
+    return {
+      ok: false,
+      message: "SmartCart's store confirmation expired after navigation. No cart changes were made."
+    };
+  }
+  if (!observedStore?.selectedStoreConfirmed) {
+    return {
+      ok: false,
+      message:
+        "Your store was selected, but SmartCart could not verify it on the current Walmart page. No cart changes were made."
+    };
+  }
+  if (
+    expectedStore.fulfillmentMode !== "unknown" &&
+    observedStore.fulfillmentMode !== "unknown" &&
+    expectedStore.fulfillmentMode !== observedStore.fulfillmentMode
+  ) {
+    return {
+      ok: false,
+      message: "The fulfillment method changed after approval. Review the proposal again before adding anything."
+    };
+  }
+  if (!storeSnapshotsMatch(expectedStore, observedStore)) {
+    return {
+      ok: false,
+      message: "Walmart is now using a different store than the approved proposal. No cart changes were made."
+    };
+  }
+  return { ok: true, message: "Same Walmart store confirmed." };
+}
+
+function storeSnapshotsMatch(
+  expected: Pick<WalmartStoreSnapshot, "normalizedStoreKey" | "visibleStoreId">,
+  observed: Pick<WalmartStoreSnapshot, "normalizedStoreKey" | "visibleStoreId">
+): boolean {
+  if (expected.visibleStoreId && observed.visibleStoreId) {
+    return expected.visibleStoreId === observed.visibleStoreId;
+  }
+  const expectedKey = normalizeStoreKey(expected.normalizedStoreKey);
+  const observedKey = normalizeStoreKey(observed.normalizedStoreKey);
+  if (!expectedKey || !observedKey) {
+    return false;
+  }
+  if (expectedKey === observedKey) {
+    return true;
+  }
+  const [shorter, longer] =
+    expectedKey.length <= observedKey.length ? [expectedKey, observedKey] : [observedKey, expectedKey];
+  return shorter.length >= 12 && longer.startsWith(shorter);
+}
+
+function normalizeStoreKey(value: string | null | undefined): string | null {
+  const normalized = String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bstore\s*(?:#|number|no\.?)?\s*\d{3,6}\b/gi, " ")
+    .replace(/\b#\s*\d{3,6}\b/g, " ")
+    .replace(/\b(?:walmart|supercenter|neighborhood\s+market)\b/gi, " ")
+    .replace(/\.{2,}/g, " ")
+    .replace(/[^a-z0-9]+/gi, " ")
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, "-");
+  return normalized || null;
 }

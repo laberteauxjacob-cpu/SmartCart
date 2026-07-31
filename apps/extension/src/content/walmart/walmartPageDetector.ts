@@ -28,8 +28,8 @@ export function detectPageType(): WalmartPageType {
   return "unknown";
 }
 
-export async function getWalmartContext(): Promise<RetailerContext> {
-  const storeContext = await waitForWalmartStoreContext();
+export async function getWalmartContext(documentNonce: string | null = null): Promise<RetailerContext> {
+  const storeContext = await waitForWalmartStoreContext(4500, 150, documentNonce);
   const text = sanitizeText(document.body?.textContent ?? "", 2500);
   return {
     isWalmart: window.location.hostname === "www.walmart.com",
@@ -38,6 +38,10 @@ export async function getWalmartContext(): Promise<RetailerContext> {
     selectedStoreText: storeContext.selectedStoreText,
     selectedStoreConfirmed: storeContext.selectedStoreConfirmed,
     storeDetectionSource: storeContext.storeDetectionSource,
+    normalizedStoreKey: storeContext.normalizedStoreKey,
+    visibleStoreId: storeContext.visibleStoreId,
+    storeContext: storeContext.storeContext,
+    documentNonce,
     signedInHint: !/sign in to your account|enter your email/i.test(text),
     challengeDetected: detectChallenge(),
     currentUrl: normalizeWalmartUrl(window.location.href),

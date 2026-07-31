@@ -23,6 +23,7 @@ function createSession(id: string): ConversationSession {
     processedToolOutputs: new Map(),
     processedToolOutputBatches: new Map(),
     candidates: new Map(),
+    latestConfirmedStore: null,
     createdAt: new Date(),
     updatedAt: new Date()
   };

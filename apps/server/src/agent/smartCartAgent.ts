@@ -2,6 +2,8 @@ import type { ChatRequest, ChatResponse, SmartCartErrorCode, ToolOutput } from "
 import {
   CartProposalSchema,
   GetVisibleProductCandidatesOutputSchema,
+  RetailerContextSchema,
+  SearchStatusSchema,
   getToolOutputSchema
 } from "@smartcart/contracts";
 import type { SmartCartConfig } from "../config.js";
@@ -13,6 +15,8 @@ import {
   makeToolOutputBatchKey,
   recordResponseHistory,
   registerCandidate,
+  recordConfirmedStoreContext,
+  recordConfirmedStoreSnapshot,
   stableStringify,
   startConversationTurn,
   toPendingToolCall,
@@ -398,6 +402,18 @@ export class SmartCartAgent {
           registerCandidate(session, candidate, sourceQuery);
         }
       }
+      if (accepted.pending.toolName === "get_walmart_context") {
+        recordConfirmedStoreContext(
+          session,
+          RetailerContextSchema.parse(accepted.validatedOutput)
+        );
+      }
+      if (accepted.pending.toolName === "search_walmart_products") {
+        recordConfirmedStoreSnapshot(
+          session,
+          SearchStatusSchema.parse(accepted.validatedOutput).storeContext
+        );
+      }
       session.processedToolOutputs.set(accepted.pending.callId, {
         callId: accepted.pending.callId,
         toolName: accepted.pending.toolName,
@@ -424,9 +440,10 @@ export class SmartCartAgent {
       session.pendingToolCalls = [];
       session.status = "completed";
       this.conversations.update(session);
-      const cartProposal = CartProposalSchema.parse(
-        resolveModelCartProposal(session, result.cartProposal)
-      );
+      const cartProposal = CartProposalSchema.parse({
+        ...resolveModelCartProposal(session, result.cartProposal),
+        expectedStore: session.latestConfirmedStore
+      });
       return {
         conversationId: session.id,
         turnId,
@@ -435,7 +452,11 @@ export class SmartCartAgent {
           "I found a Walmart cart for review. Please check the items before approving.",
         toolCalls: [],
         cartProposal,
-        approvedPlan: createApprovedCartPlan(cartProposal, this.config.approvalSecret),
+        approvedPlan: createApprovedCartPlan(
+          cartProposal,
+          this.config.approvalSecret,
+          session.latestConfirmedStore
+        ),
         status: "proposal_ready"
       };
     }
@@ -503,8 +524,11 @@ export class SmartCartAgent {
 
   public approveProposal(conversationId: string | undefined, proposal: unknown) {
     const session = this.conversations.getOrCreate(conversationId);
-    const resolved = resolveEditableCartProposal(session, CartProposalSchema.parse(proposal));
-    return createApprovedCartPlan(resolved, this.config.approvalSecret);
+    const resolved = CartProposalSchema.parse({
+      ...resolveEditableCartProposal(session, CartProposalSchema.parse(proposal)),
+      expectedStore: session.latestConfirmedStore
+    });
+    return createApprovedCartPlan(resolved, this.config.approvalSecret, session.latestConfirmedStore);
   }
 }
 

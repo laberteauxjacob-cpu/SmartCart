@@ -4,7 +4,8 @@ import {
   type ApprovedCartPlanItem,
   ApprovedCartPlanSchema,
   type CartProposal,
-  CartProposalSchema
+  CartProposalSchema,
+  type WalmartStoreSnapshot
 } from "@smartcart/contracts";
 
 function roundNullableMoney(value: number | null): number | null {
@@ -43,18 +44,23 @@ export function normalizeProposalItems(proposal: CartProposal): ApprovedCartPlan
 }
 
 export function planHashPayload(
-  plan: Pick<ApprovedCartPlan, "summary" | "budget" | "estimatedSubtotal" | "items">
+  plan: Pick<ApprovedCartPlan, "summary" | "budget" | "estimatedSubtotal" | "items"> & {
+    expectedStore?: WalmartStoreSnapshot | null;
+  }
 ): string {
   return canonicalJson({
     summary: plan.summary,
     budget: roundNullableMoney(plan.budget),
     estimatedSubtotal: roundNullableMoney(plan.estimatedSubtotal),
-    items: plan.items
+    items: plan.items,
+    expectedStore: plan.expectedStore ?? null
   });
 }
 
 export function hashApprovedPlanPayload(
-  plan: Pick<ApprovedCartPlan, "summary" | "budget" | "estimatedSubtotal" | "items">
+  plan: Pick<ApprovedCartPlan, "summary" | "budget" | "estimatedSubtotal" | "items"> & {
+    expectedStore?: WalmartStoreSnapshot | null;
+  }
 ): string {
   return createHash("sha256").update(planHashPayload(plan)).digest("hex");
 }
@@ -63,13 +69,18 @@ function signPlan(planId: string, sourceHash: string, secret: string): string {
   return createHmac("sha256", secret).update(`${planId}.${sourceHash}`).digest("base64url");
 }
 
-export function createApprovedCartPlan(proposal: CartProposal, secret: string): ApprovedCartPlan {
+export function createApprovedCartPlan(
+  proposal: CartProposal,
+  secret: string,
+  expectedStore: WalmartStoreSnapshot | null = proposal.expectedStore ?? null
+): ApprovedCartPlan {
   const parsed = CartProposalSchema.parse(proposal);
   const planBase = {
     summary: parsed.summary,
     budget: roundNullableMoney(parsed.budget),
     estimatedSubtotal: roundNullableMoney(parsed.estimatedSubtotal),
-    items: normalizeProposalItems(parsed)
+    items: normalizeProposalItems(parsed),
+    expectedStore
   };
   const planId = randomUUID();
   const sourceHash = hashApprovedPlanPayload(planBase);
@@ -84,7 +95,10 @@ export function createApprovedCartPlan(proposal: CartProposal, secret: string): 
 
 export function validateApprovedCartPlan(plan: ApprovedCartPlan, secret: string): ApprovedCartPlan {
   const parsed = ApprovedCartPlanSchema.parse(plan);
-  const expectedHash = hashApprovedPlanPayload(parsed);
+  const expectedHash = hashApprovedPlanPayload({
+    ...parsed,
+    expectedStore: parsed.expectedStore ?? null
+  });
   if (parsed.sourceHash !== expectedHash) {
     throw new Error("Approved plan payload does not match its source hash.");
   }

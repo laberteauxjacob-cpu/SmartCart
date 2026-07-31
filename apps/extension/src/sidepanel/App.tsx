@@ -5,6 +5,7 @@ import type {
   CartProposalAlternative,
   CartProposalItem,
   ChatResponse,
+  StoreVerificationResult,
   ToolOutput
 } from "@smartcart/contracts";
 import type { WalmartSearchParserDiagnostics } from "@smartcart/retailer-core/walmart-search-extraction";
@@ -43,6 +44,8 @@ interface WalmartStatus {
   selectedStoreText: string | null;
   selectedStoreConfirmed: boolean;
   storeDetectionSource: string;
+  normalizedStoreKey: string | null;
+  visibleStoreId: string | null;
   diagnostic?: string;
 }
 
@@ -59,6 +62,42 @@ interface SearchPageParserAnalysis {
   documentNonce: string;
   navigationIdSuffix: string | null;
   diagnostics: WalmartSearchParserDiagnostics;
+}
+
+interface SanitizedStoreSnapshot {
+  fulfillmentMode: string;
+  selectedStoreText: string;
+  normalizedStoreKey: string;
+  visibleStoreId: string | null;
+  detectionSource: string;
+  tabIdSuffix: string | null;
+  documentNonceSuffix: string | null;
+  observedAt: string;
+}
+
+interface SanitizedStoreVerificationDiagnostics {
+  status: string;
+  pageType: string;
+  expectedStore: SanitizedStoreSnapshot | null;
+  observedStore: SanitizedStoreSnapshot | null;
+  observedFulfillmentMode: string;
+  documentNonceSuffix: string | null;
+  checkedAt: string;
+  diagnostic?: string;
+}
+
+interface StoreContinuityPreflightAnalysis {
+  ok: boolean;
+  readOnly: true;
+  zeroAddClicks: true;
+  checkoutInvoked: false;
+  expectedStore: SanitizedStoreSnapshot | null;
+  startingPageResult: SanitizedStoreVerificationDiagnostics;
+  cartPageResult: SanitizedStoreVerificationDiagnostics | null;
+  productPageResult: SanitizedStoreVerificationDiagnostics | null;
+  finalPreflightResult: string;
+  productPath: string;
+  generatedAt: string;
 }
 
 function messageId(): string {
@@ -93,13 +132,17 @@ export function App() {
     fulfillmentMode: "unknown",
     selectedStoreText: null,
     selectedStoreConfirmed: false,
-    storeDetectionSource: "none"
+    storeDetectionSource: "none",
+    normalizedStoreKey: null,
+    visibleStoreId: null
   });
   const [proposal, setProposal] = useState<CartProposal | null>(null);
   const [approvedPlan, setApprovedPlan] = useState<ApprovedCartPlan | null>(null);
   const [executionReport, setExecutionReport] = useState<CartExecutionReport | null>(null);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
   const [parserAnalysis, setParserAnalysis] = useState<SearchPageParserAnalysis | null>(null);
+  const [storeContinuityAnalysis, setStoreContinuityAnalysis] =
+    useState<StoreContinuityPreflightAnalysis | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
@@ -160,6 +203,8 @@ export function App() {
         selectedStoreText: response?.selectedStoreText ?? null,
         selectedStoreConfirmed: Boolean(response?.selectedStoreConfirmed),
         storeDetectionSource: String(response?.storeDetectionSource ?? "none"),
+        normalizedStoreKey: response?.normalizedStoreKey ?? null,
+        visibleStoreId: response?.visibleStoreId ?? null,
         ...(response?.diagnostic ? { diagnostic: String(response.diagnostic) } : {})
       });
     } catch {
@@ -170,7 +215,9 @@ export function App() {
         fulfillmentMode: "unknown",
         selectedStoreText: null,
         selectedStoreConfirmed: false,
-        storeDetectionSource: "none"
+        storeDetectionSource: "none",
+        normalizedStoreKey: null,
+        visibleStoreId: null
       });
     }
   }
@@ -414,6 +461,40 @@ export function App() {
     }
   }
 
+  async function verifyStoreContinuity() {
+    try {
+      const response = await chrome.runtime.sendMessage({
+        type: "SMARTCART_VERIFY_STORE_CONTINUITY"
+      });
+      if (response?.error) {
+        throw new Error(String(response.error));
+      }
+      setStoreContinuityAnalysis(response as StoreContinuityPreflightAnalysis);
+      appendMessage(
+        response?.ok ? "status" : "error",
+        `Store continuity preflight: ${String(response?.finalPreflightResult ?? "unknown")}.`
+      );
+      await refreshWalmartStatus();
+    } catch (error) {
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Could not verify Walmart store continuity."
+      );
+    }
+  }
+
+  async function copyStoreDiagnostics() {
+    if (!storeContinuityAnalysis) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(storeContinuityAnalysis, null, 2));
+      appendMessage("status", "Copied sanitized store diagnostics.");
+    } catch {
+      appendMessage("error", "Could not copy store diagnostics to the clipboard.");
+    }
+  }
+
   return (
     <main className="app-shell">
       <header className="app-header">
@@ -454,12 +535,12 @@ export function App() {
           {walmartStatus.text}
         </span>
         <span className="status-pill">Page {walmartStatus.pageType}</span>
-        <span className="status-pill">Mode {walmartStatus.fulfillmentMode}</span>
+        <span className="status-pill">Current mode {walmartStatus.fulfillmentMode}</span>
         {walmartStatus.selectedStoreText ? (
-          <span className="status-pill">{walmartStatus.selectedStoreText}</span>
+          <span className="status-pill">Current observed store {walmartStatus.selectedStoreText}</span>
         ) : null}
         <span className={walmartStatus.selectedStoreConfirmed ? "status-pill ok" : "status-pill warn"}>
-          {walmartStatus.selectedStoreConfirmed ? "Store confirmed" : "Store unconfirmed"}
+          {walmartStatus.selectedStoreConfirmed ? "Current tab store confirmed" : "Current tab store unconfirmed"}
         </span>
         <span className="status-pill">Source {walmartStatus.storeDetectionSource}</span>
         {walmartStatus.diagnostic ? (
@@ -490,6 +571,11 @@ export function App() {
               <div>
                 <h2>Cart Preview</h2>
                 <p>{proposal.summary}</p>
+                {proposal.expectedStore ? (
+                  <p className="store-context-line">
+                    Expected store: {proposal.expectedStore.selectedStoreText} ({proposal.expectedStore.fulfillmentMode})
+                  </p>
+                ) : null}
               </div>
               <div className="proposal-total">
                 <span>Estimated</span>
@@ -615,6 +701,16 @@ export function App() {
                 {warning}
               </div>
             ))}
+            {executionReport.storeVerification?.length ? (
+              <div className="store-verification-report">
+                {executionReport.storeVerification.map((verification, index) => (
+                  <StoreVerificationLine
+                    key={`${verification.status}-${verification.checkedAt}-${index}`}
+                    verification={verification}
+                  />
+                ))}
+              </div>
+            ) : null}
           </section>
         ) : null}
       </section>
@@ -686,10 +782,50 @@ export function App() {
             <p>Parser diagnostics have not been collected for the current Walmart page.</p>
           )}
         </div>
+        <div className="parser-diagnostics">
+          <div className="parser-diagnostics-actions">
+            <button type="button" className="secondary-button" onClick={verifyStoreContinuity}>
+              Verify Store Continuity
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={!storeContinuityAnalysis}
+              onClick={copyStoreDiagnostics}
+            >
+              Copy Store Diagnostics
+            </button>
+          </div>
+          {storeContinuityAnalysis ? (
+            <pre>{JSON.stringify(storeContinuityAnalysis, null, 2)}</pre>
+          ) : (
+            <p>Store continuity diagnostics have not been collected for the current Walmart page.</p>
+          )}
+        </div>
         <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
       </details>
     </main>
   );
+}
+
+function StoreVerificationLine({ verification }: { verification: StoreVerificationResult }) {
+  return (
+    <div className={`store-verification-line ${verification.status.toLowerCase()}`}>
+      <strong>
+        Current {verification.pageType}-page verification: {formatStoreVerificationStatus(verification.status)}
+      </strong>
+      <span>Expected store: {verification.expectedStore?.selectedStoreText ?? "unknown"}</span>
+      <span>Current observed store: {verification.observedStore?.selectedStoreText ?? "unavailable"}</span>
+      <span>Fulfillment mode: {verification.observedFulfillmentMode}</span>
+    </div>
+  );
+}
+
+function formatStoreVerificationStatus(status: string): string {
+  return status
+    .toLowerCase()
+    .replace(/_/g, " ")
+    .replace(/^\w/, (letter) => letter.toUpperCase());
 }
 
 function normalizeBackendBuildIdentity(value: unknown): SmartCartBuildIdentity | null {

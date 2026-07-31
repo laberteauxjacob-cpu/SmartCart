@@ -24,7 +24,12 @@ export interface WalmartSearchAttempt {
   startingPageType: WalmartPageType;
   context: Pick<
     RetailerContext,
-    "fulfillmentMode" | "selectedStoreText" | "storeDetectionSource"
+    | "fulfillmentMode"
+    | "selectedStoreText"
+    | "storeDetectionSource"
+    | "normalizedStoreKey"
+    | "visibleStoreId"
+    | "storeContext"
   >;
 }
 
@@ -176,6 +181,9 @@ export function makeSearchStatus(
     fulfillmentMode: attempt.context.fulfillmentMode,
     selectedStoreText: attempt.context.selectedStoreText,
     storeDetectionSource: attempt.context.storeDetectionSource,
+    normalizedStoreKey: attempt.context.normalizedStoreKey ?? null,
+    visibleStoreId: attempt.context.visibleStoreId ?? null,
+    storeContext: attempt.context.storeContext ?? null,
     requestedQuery: attempt.query,
     searchMethod: method,
     resultingPageType: landing.pageType,
@@ -195,6 +203,9 @@ export function makeSearchStatus(
     fulfillmentMode: attempt.context.fulfillmentMode,
     selectedStoreText: attempt.context.selectedStoreText,
     storeDetectionSource: attempt.context.storeDetectionSource,
+    normalizedStoreKey: attempt.context.normalizedStoreKey ?? null,
+    visibleStoreId: attempt.context.visibleStoreId ?? null,
+    storeContext: attempt.context.storeContext ?? null,
     searchMethod: method,
     contentScriptReady: landing.contentScriptReady,
     productCardCount: landing.productCardCount,

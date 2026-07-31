@@ -1,4 +1,4 @@
-import type { WalmartFulfillmentMode } from "@smartcart/contracts";
+import type { WalmartFulfillmentMode, WalmartStoreSnapshot } from "@smartcart/contracts";
 import { sanitizeText } from "./walmartText.js";
 
 export interface WalmartStoreContext {
@@ -6,6 +6,10 @@ export interface WalmartStoreContext {
   selectedStoreText: string | null;
   selectedStoreConfirmed: boolean;
   storeDetectionSource: string;
+  normalizedStoreKey: string | null;
+  visibleStoreId: string | null;
+  storeContext: WalmartStoreSnapshot | null;
+  documentNonce: string | null;
   diagnostic?: string;
 }
 
@@ -18,10 +22,19 @@ const CONTROL_SELECTORS = [
   "[data-automation-id='store-button']",
   "[data-testid='store-selector']",
   "[data-testid*='store' i]",
+  "[data-testid*='location' i]",
+  "[data-testid*='cart' i][data-testid*='fulfillment' i]",
   "[data-testid*='fulfillment' i]",
   "[data-testid*='pickup' i]",
+  "[data-testid*='delivery' i]",
   "[data-automation-id*='store' i]",
+  "[data-automation-id*='location' i]",
+  "[data-automation-id*='cart' i][data-automation-id*='fulfillment' i]",
   "[data-automation-id*='fulfillment' i]",
+  "[data-automation-id*='pickup' i]",
+  "[data-automation-id*='delivery' i]",
+  "[aria-label*='store' i]",
+  "[aria-label*='location' i]",
   "button[aria-label*='pickup' i]",
   "button[aria-label*='delivery' i]",
   "button[aria-label*='shipping' i]",
@@ -57,6 +70,10 @@ export function emptyStoreContext(diagnostic?: string): WalmartStoreContext {
     selectedStoreText: null,
     selectedStoreConfirmed: false,
     storeDetectionSource: "none",
+    normalizedStoreKey: null,
+    visibleStoreId: null,
+    storeContext: null,
+    documentNonce: null,
     ...(diagnostic ? { diagnostic } : {})
   };
 }
@@ -77,7 +94,10 @@ export function detectFulfillmentMode(text: string): WalmartFulfillmentMode {
   return "unknown";
 }
 
-export function detectStoreContextFromTexts(texts: CandidateText[]): WalmartStoreContext {
+export function detectStoreContextFromTexts(
+  texts: CandidateText[],
+  options: { documentNonce?: string | null; observedAt?: string } = {}
+): WalmartStoreContext {
   let bestMode: WalmartFulfillmentMode = "unknown";
   let sawLocationLikeFulfillmentText = false;
 
@@ -100,13 +120,32 @@ export function detectStoreContextFromTexts(texts: CandidateText[]): WalmartStor
     const fragmentLocation = extractLocationFromFragments(splitCandidateFragments(candidate.text));
     const location = fragmentLocation ?? extractLocationFromCombinedText(text);
     if (location) {
+      const snapshot = makeStoreSnapshot({
+        fulfillmentMode: mode,
+        selectedStoreText: location,
+        detectionSource: candidate.source,
+        documentNonce: options.documentNonce ?? null,
+        observedAt: options.observedAt ?? new Date().toISOString()
+      });
       return {
         fulfillmentMode: mode,
         selectedStoreText: location,
         selectedStoreConfirmed: true,
-        storeDetectionSource: candidate.source
+        storeDetectionSource: candidate.source,
+        normalizedStoreKey: snapshot.normalizedStoreKey,
+        visibleStoreId: snapshot.visibleStoreId,
+        storeContext: snapshot,
+        documentNonce: snapshot.documentNonce
       };
     }
+  }
+
+  if (bestMode !== "unknown" && bestMode !== "in-store") {
+    return {
+      ...emptyStoreContext("STORE_LOCATION_NOT_VISIBLE"),
+      fulfillmentMode: bestMode,
+      storeDetectionSource: "fulfillment-control"
+    };
   }
 
   return emptyStoreContext(
@@ -114,17 +153,21 @@ export function detectStoreContextFromTexts(texts: CandidateText[]): WalmartStor
   );
 }
 
-export function detectWalmartStoreContext(root: ParentNode = document): WalmartStoreContext {
+export function detectWalmartStoreContext(
+  root: ParentNode = document,
+  options: { documentNonce?: string | null; observedAt?: string } = {}
+): WalmartStoreContext {
   const texts = collectHeaderFulfillmentTexts(root);
-  return detectStoreContextFromTexts(texts);
+  return detectStoreContextFromTexts(texts, options);
 }
 
 export async function waitForWalmartStoreContext(
   timeoutMs = 4500,
-  pollMs = 150
+  pollMs = 150,
+  documentNonce: string | null = null
 ): Promise<WalmartStoreContext> {
   const startedAt = Date.now();
-  let best = detectWalmartStoreContext(document);
+  let best = detectWalmartStoreContext(document, { documentNonce });
   if (best.selectedStoreConfirmed || best.fulfillmentMode !== "unknown" || best.diagnostic) {
     return best;
   }
@@ -147,7 +190,7 @@ export async function waitForWalmartStoreContext(
     }
 
     function check() {
-      best = detectWalmartStoreContext(document);
+      best = detectWalmartStoreContext(document, { documentNonce });
       if (
         best.selectedStoreConfirmed ||
         best.fulfillmentMode !== "unknown" ||
@@ -199,6 +242,7 @@ export function collectHeaderFulfillmentTexts(root: ParentNode): CandidateText[]
 
 function candidateTextsForControl(element: Element): CandidateText[] {
   const texts: CandidateText[] = [];
+  const sourcePrefix = sourcePrefixForElement(element);
   const accessibleName = [
     element.getAttribute("aria-label"),
     element.getAttribute("title"),
@@ -209,13 +253,33 @@ function candidateTextsForControl(element: Element): CandidateText[] {
     .filter(Boolean)
     .join(" ");
   if (accessibleName) {
-    texts.push({ text: accessibleName, source: "header-accessible-name" });
+    texts.push({ text: accessibleName, source: `${sourcePrefix}-accessible-name` });
   }
   const visibleText = collectVisibleTextFragments(element).join(" ");
   if (visibleText) {
-    texts.push({ text: visibleText, source: "header-button-text" });
+    texts.push({ text: visibleText, source: `${sourcePrefix}-button-text` });
   }
   return texts;
+}
+
+function sourcePrefixForElement(element: Element): string {
+  if (element.closest("[role='dialog'], [data-testid*='drawer' i], [data-automation-id*='drawer' i]")) {
+    return "location-drawer";
+  }
+  if (element.closest("[data-testid*='cart' i], [data-automation-id*='cart' i]")) {
+    return "cart-header";
+  }
+  if (
+    element.closest(
+      "[data-testid*='fulfillment' i], [data-automation-id*='fulfillment' i], [data-testid*='pickup' i], [data-testid*='delivery' i]"
+    )
+  ) {
+    return "product-fulfillment";
+  }
+  if (element.closest("header, [role='banner'], nav")) {
+    return "header";
+  }
+  return "fulfillment-control";
 }
 
 function findHeaderScopes(root: ParentNode): Element[] {
@@ -321,6 +385,32 @@ function hasLocationLikeFulfillmentText(text: string): boolean {
   return detectFulfillmentMode(text) !== "unknown" && LOCATION_HINT.test(cleanupLocationText(text));
 }
 
+function makeStoreSnapshot(input: {
+  fulfillmentMode: WalmartFulfillmentMode;
+  selectedStoreText: string;
+  detectionSource: string;
+  documentNonce: string | null;
+  observedAt: string;
+}): WalmartStoreSnapshot {
+  const visibleStoreId = extractVisibleStoreId(input.selectedStoreText);
+  const selectedStoreText = sanitizeForContext(input.selectedStoreText, 160)
+    .replace(/\bstore\s*(?:#|number|no\.?)?\s*\d{3,6}\b/gi, " ")
+    .replace(/\b#\s*\d{3,6}\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return {
+    fulfillmentMode: input.fulfillmentMode,
+    selectedStoreText,
+    normalizedStoreKey: normalizeStoreKey(selectedStoreText) ?? "unknown-store",
+    visibleStoreId,
+    selectedStoreConfirmed: true,
+    detectionSource: input.detectionSource,
+    tabId: null,
+    documentNonce: input.documentNonce,
+    observedAt: input.observedAt
+  };
+}
+
 function isLikelyVisible(element: Element): boolean {
   if (element.getAttribute("hidden") !== null || element.getAttribute("aria-hidden") === "true") {
     return false;
@@ -334,4 +424,27 @@ function isLikelyVisible(element: Element): boolean {
 
 function sanitizeForContext(value: string, maxLength: number): string {
   return sanitizeText(value.replace(/\u00a0/g, " "), maxLength);
+}
+
+function normalizeStoreKey(value: string | null | undefined): string | null {
+  const normalized = String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bstore\s*(?:#|number|no\.?)?\s*\d{3,6}\b/gi, " ")
+    .replace(/\b#\s*\d{3,6}\b/g, " ")
+    .replace(/\b(?:walmart|supercenter|neighborhood\s+market)\b/gi, " ")
+    .replace(/\.{2,}/g, " ")
+    .replace(/[^a-z0-9]+/gi, " ")
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, "-");
+  return normalized || null;
+}
+
+function extractVisibleStoreId(value: string | null | undefined): string | null {
+  const text = String(value ?? "");
+  const match =
+    text.match(/\bstore\s*(?:#|number|no\.?)?\s*(\d{3,6})\b/i) ??
+    text.match(/\b#\s*(\d{3,6})\b/);
+  return match?.[1] ?? null;
 }

@@ -51,6 +51,11 @@ function productPageHtml(): string {
     <!doctype html>
     <html>
       <body>
+        <header role="banner">
+          <button aria-label="Pickup today Phoenix N Metro Parkway W Supercenter store #2512">
+            Phoenix N Metro Parkway W Supercenter
+          </button>
+        </header>
         <main>
           <h1 data-testid="product-title">Great Value Creamy Peanut Butter, 18 oz</h1>
           <div data-testid="product-size">18 oz</div>
@@ -62,8 +67,22 @@ function productPageHtml(): string {
             <button id="main-add" aria-label="Add to cart">Add</button>
           </section>
         </main>
-      </body>
-    </html>`;
+  </body>
+</html>`;
+}
+
+function expectedPhoenixStore() {
+  return {
+    fulfillmentMode: "pickup" as const,
+    selectedStoreText: "Phoenix N Metro Parkway W Supercenter",
+    normalizedStoreKey: "phoenix-n-metro-parkway-w",
+    visibleStoreId: "2512",
+    selectedStoreConfirmed: true as const,
+    detectionSource: "header-accessible-name",
+    tabId: 44,
+    documentNonce: "product-doc",
+    observedAt: "2026-07-31T00:00:00.000Z"
+  };
 }
 
 describe("Walmart product page add gate", () => {
@@ -104,7 +123,12 @@ describe("Walmart product page add gate", () => {
       recommendationClicks += 1;
     });
 
-    const result = await addApprovedItem(approvedPeanutButter("cand-pb-live"), true);
+    const result = await addApprovedItem(
+      approvedPeanutButter("cand-pb-live"),
+      true,
+      expectedPhoenixStore(),
+      "product-doc"
+    );
 
     expect(result.status).toBe("added");
     expect(mainClicks).toBe(1);

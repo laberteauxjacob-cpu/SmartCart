@@ -215,6 +215,11 @@ button:disabled {
   line-height: 1.35;
 }
 
+.proposal-header .store-context-line {
+  color: #30415f;
+  font-weight: 700;
+}
+
 .proposal-total {
   display: grid;
   justify-items: end;
@@ -386,6 +391,38 @@ button:disabled {
   background: #fff8e3;
   color: #765000;
   font-size: 13px;
+}
+
+.store-verification-report {
+  display: grid;
+  gap: 8px;
+  padding: 10px 14px 14px;
+  border-top: 1px solid #ebe5dc;
+}
+
+.store-verification-line {
+  display: grid;
+  gap: 3px;
+  border: 1px solid #d9e2f2;
+  border-radius: 8px;
+  background: #f7f9fd;
+  padding: 9px 10px;
+  font-size: 12px;
+}
+
+.store-verification-line.confirmed_same_store {
+  border-color: #b9dfcd;
+  background: #f2fbf6;
+}
+
+.store-verification-line.confirmed_different_store,
+.store-verification-line.fulfillment_changed,
+.store-verification-line.store_context_unconfirmed,
+.store-verification-line.store_context_temporarily_unavailable,
+.store-verification-line.store_not_selected,
+.store-verification-line.stale_store_context {
+  border-color: #f1c5c1;
+  background: #fff7f6;
 }
 
 .composer {
