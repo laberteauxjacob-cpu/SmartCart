@@ -11,6 +11,20 @@ export function normalizeWalmartUrl(rawUrl: string, base = window.location.href)
   }
 }
 
+export function canonicalizeWalmartProductUrl(rawUrl: string, base = window.location.href): string | null {
+  const normalized = normalizeWalmartUrl(rawUrl, base);
+  if (!normalized) {
+    return null;
+  }
+  const url = new URL(normalized);
+  if (!url.pathname.includes("/ip/")) {
+    return null;
+  }
+  url.search = "";
+  url.hash = "";
+  return url.toString();
+}
+
 export function buildWalmartSearchUrl(query: string): string {
   const url = new URL("https://www.walmart.com/search");
   url.searchParams.set("q", query.trim().slice(0, 120));
@@ -18,7 +32,7 @@ export function buildWalmartSearchUrl(query: string): string {
 }
 
 export function deriveWalmartItemId(productUrl: string): string | null {
-  const normalized = normalizeWalmartUrl(productUrl, "https://www.walmart.com");
+  const normalized = canonicalizeWalmartProductUrl(productUrl, "https://www.walmart.com");
   if (!normalized) {
     return null;
   }

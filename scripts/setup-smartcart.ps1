@@ -22,6 +22,9 @@ try {
 
   $envPath = Ensure-EnvFile -Root $root
   $generatedSecret = Ensure-ApprovalSecret -EnvPath $envPath
+  if ([string]::IsNullOrWhiteSpace((Get-EnvValue -EnvPath $envPath -Name 'SMARTCART_LIVE_WRITES_ENABLED'))) {
+    Set-EnvValue -EnvPath $envPath -Name 'SMARTCART_LIVE_WRITES_ENABLED' -Value 'false'
+  }
   if ($generatedSecret) {
     Write-Host 'Generated a local approval secret.'
   } else {

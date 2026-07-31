@@ -33,7 +33,9 @@ export function normalizeProposalItems(proposal: CartProposal): ApprovedCartPlan
     candidateId: item.candidateId,
     itemId: item.itemId,
     title: item.title,
+    sizeText: item.sizeText ?? null,
     productUrl: item.productUrl,
+    canonicalProductUrl: item.productUrl,
     quantity: item.quantity,
     unitPrice: roundNullableMoney(item.unitPrice),
     estimatedLineTotal: roundNullableMoney(item.estimatedLineTotal)

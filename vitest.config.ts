@@ -8,7 +8,8 @@ export default defineConfig({
     alias: {
       "@smartcart/contracts": path.resolve(__dirname, "packages/contracts/src/index.ts"),
       "@smartcart/retailer-core": path.resolve(__dirname, "packages/retailer-core/src/index.ts"),
-      "@smartcart/test-fixtures": path.resolve(__dirname, "packages/test-fixtures/src/index.ts")
+      "@smartcart/test-fixtures": path.resolve(__dirname, "packages/test-fixtures/src/index.ts"),
+      jsdom: path.resolve(__dirname, "packages/retailer-core/node_modules/jsdom")
     }
   },
   test: {

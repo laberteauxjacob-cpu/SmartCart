@@ -14,12 +14,14 @@ describe("server environment resolution", () => {
       OPENAI_MODEL: "",
       SMARTCART_SERVER_PORT: "4317",
       SMARTCART_ALLOWED_ORIGIN: "",
-      SMARTCART_APPROVAL_SECRET: ""
+      SMARTCART_APPROVAL_SECRET: "",
+      SMARTCART_LIVE_WRITES_ENABLED: ""
     });
 
     expect(config.openAiApiKey).toBeNull();
     expect(config.openAiModel).toBeTruthy();
     expect(config.allowedOrigin).toBeNull();
+    expect(config.liveWritesEnabled).toBe(false);
     expect(config.usingDevelopmentApprovalSecret).toBe(true);
   });
 });

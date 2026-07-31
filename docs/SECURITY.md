@@ -22,6 +22,8 @@ The model receives only narrow SmartCart tools:
 
 There is no generic browser tool, no arbitrary JavaScript execution, no arbitrary CSS selector clicking, no private Walmart API caller, and no shell-command tool exposed to the model.
 
+The model-facing `present_cart_proposal` tool accepts only candidate references for product choices. It does not accept product URLs, item IDs, titles, prices, brands, sizes, or availability as model-authored proposal item fields. The server resolves those fields from a conversation-scoped candidate registry populated by sanitized Walmart observations.
+
 ## Page Content Is Untrusted
 
 Walmart page content is treated as untrusted data. Product titles, banners, seller text, reviews, and descriptions can never redefine SmartCart instructions.
@@ -41,14 +43,18 @@ SmartCart defenses:
 
 Cart writes are deterministic and gated by code:
 
-1. The server normalizes the proposal.
-2. The server creates a plan ID and source hash.
-3. The server signs the plan with `SMARTCART_APPROVAL_SECRET`.
-4. The extension validates the signed plan with the backend before commit.
-5. The extension navigates only approved Walmart product URLs.
-6. The extension adds only approved quantities and reports any failures.
+1. The server resolves proposal candidate IDs from the current conversation's candidate registry.
+2. The server normalizes the resolved product identities.
+3. The server creates a plan ID and source hash.
+4. The server signs the plan with `SMARTCART_APPROVAL_SECRET`.
+5. The extension validates the signed plan with the backend before commit.
+6. The extension navigates only approved Walmart product URLs.
+7. The extension rechecks product identity, price drift, stock state, selected store, and Add-button scope before any click.
+8. The extension adds only approved quantities and reports any failures.
 
 If a plan changes after signing, token validation fails.
+
+`SMARTCART_LIVE_WRITES_ENABLED=false` is the default. In read-only verification mode, SmartCart performs proposal approval and product-page identity checks but must click zero Add buttons. Live cart writes require setting `SMARTCART_LIVE_WRITES_ENABLED=true` in `.env` and restarting the backend.
 
 ## Verification Challenges
 

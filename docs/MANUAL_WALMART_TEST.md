@@ -44,11 +44,17 @@ Automated tests use local fixtures only. Do not claim live Walmart behavior is v
 
 13. Review the proposal and confirm the Walmart cart has not changed yet.
 
-14. Click **Build Walmart Cart**.
+14. Confirm the SmartCart side panel shows `Read-only verification mode`.
 
-15. Confirm that approved products appear in the Walmart cart.
+15. Click **Verify Approved Items**.
 
-16. Confirm SmartCart does not proceed to checkout.
+16. Confirm the item-level report says the approved items are ready to add.
+
+17. Confirm the Walmart cart is still unchanged.
+
+18. Confirm SmartCart does not proceed to checkout.
+
+For an intentional live-cart test, set `SMARTCART_LIVE_WRITES_ENABLED=true` in `.env`, restart SmartCart, reload the extension, and test only one low-risk item first. Set it back to `false` after the test.
 
 ## Troubleshooting
 
@@ -66,7 +72,7 @@ If SmartCart reports that product candidates cannot be found, Walmart may have c
 
 ### Add Button Cannot Be Found
 
-SmartCart looks for visible Add buttons and avoids checkout or buy-now actions. If Walmart changes button text or placement, update `walmartProductPage.ts`.
+SmartCart looks for a single visible Add button scoped to the main product purchase area and avoids checkout, buy-now, recommendation, sponsored, and related-product areas. If Walmart changes button text or placement, update `walmartProductPage.ts`.
 
 ### Product Became Unavailable
 

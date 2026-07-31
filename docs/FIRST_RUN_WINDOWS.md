@@ -97,7 +97,9 @@ Use this message:
 
 Before approval, confirm the Walmart cart has not changed.
 
-After approval, confirm only the approved bread and peanut butter were added.
+The side panel should show `Read-only verification mode`. After approval, click **Verify Approved Items** and confirm SmartCart reports the exact approved bread and peanut butter are ready to add without changing the Walmart cart.
+
+For a later one-item live-cart retest, set `SMARTCART_LIVE_WRITES_ENABLED=true` in `.env`, restart SmartCart, reload the extension, and approve exactly one low-risk item. Set it back to `false` after the test.
 
 Checkout is never part of this test.
 
@@ -132,5 +134,5 @@ Stop the test. Run `SMARTCART_DOCTOR.cmd`, then collect a failure report using `
 - SmartCart never places an order.
 - SmartCart never proceeds to checkout.
 - SmartCart never asks for Walmart credentials.
-- SmartCart does not add anything until you click **Build Walmart Cart**.
+- SmartCart does not add anything unless `SMARTCART_LIVE_WRITES_ENABLED=true` and you explicitly approve the proposal.
 - If Walmart shows a CAPTCHA or verification challenge, SmartCart should stop and report it.

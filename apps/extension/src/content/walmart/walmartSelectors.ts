@@ -8,7 +8,11 @@ export function isVisible(element: Element | null): boolean {
     return false;
   }
   const style = window.getComputedStyle(element);
-  if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+  if (
+    style.display === "none" ||
+    style.visibility === "hidden" ||
+    (style.opacity !== "" && Number(style.opacity) === 0)
+  ) {
     return false;
   }
   const rect = element.getBoundingClientRect();

@@ -41,7 +41,7 @@ try {
           $health.OpenAiConfigured -and
           $health.AllowedOriginConfigured -and
           !$health.UsingDevelopmentApprovalSecret -and
-          $health.ToolSchemaRevision -eq 'no-url-format-keywords-v1'
+          $health.ToolSchemaRevision -eq 'candidate-registry-v1'
         if ($configurationLoaded) {
           Write-Host "SmartCart backend is already running on http://127.0.0.1:4317 (PID $($process.ProcessId))."
           Write-Host 'To stop it, close the SmartCart Server window that owns it.'

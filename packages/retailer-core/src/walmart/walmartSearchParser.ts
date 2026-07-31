@@ -9,7 +9,7 @@ import {
   sanitizeText,
   stableId
 } from "./walmartText.js";
-import { deriveWalmartItemId, normalizeWalmartUrl } from "./walmartUrls.js";
+import { canonicalizeWalmartProductUrl, deriveWalmartItemId } from "./walmartUrls.js";
 
 function elementText(element: Element | null, maxLength = 180): string {
   return sanitizeText(element?.textContent ?? "", maxLength);
@@ -35,13 +35,7 @@ function visible(element: Element | null): boolean {
 }
 
 function candidateCards(document: Document): Element[] {
-  const selectors = [
-    "[data-smartcart-product]",
-    "[data-testid='item-card']",
-    "[data-item-id]",
-    "article",
-    ".product-card"
-  ];
+  const selectors = ["[data-smartcart-product]", "[data-testid='item-card']", ".product-card", "article"];
   const seen = new Set<Element>();
   const cards: Element[] = [];
   for (const selector of selectors) {
@@ -53,6 +47,24 @@ function candidateCards(document: Document): Element[] {
     }
   }
   return cards;
+}
+
+function coherentProductUrl(root: Element): string | null {
+  const urls = Array.from(root.querySelectorAll("a[href*='/ip/']"))
+    .map((link) => link.getAttribute("href"))
+    .filter((href): href is string => Boolean(href))
+    .map((href) => canonicalizeWalmartProductUrl(href))
+    .filter((href): href is string => Boolean(href));
+  const itemIds = new Set(urls.map((url) => deriveWalmartItemId(url)).filter(Boolean));
+  if (urls.length === 0 || itemIds.size > 1) {
+    return null;
+  }
+  const dataItemId = nullableText(root.getAttribute("data-item-id"), 80);
+  const derivedItemId = deriveWalmartItemId(urls[0]!);
+  if (dataItemId && derivedItemId && dataItemId !== derivedItemId) {
+    return null;
+  }
+  return urls[0]!;
 }
 
 export interface ParseProductCandidatesOptions {
@@ -73,7 +85,7 @@ export function parseVisibleProductCandidates(
   const candidates: ProductCandidate[] = [];
   const maximumResults = Math.min(Math.max(options.maximumResults ?? 8, 1), 12);
 
-  for (const [index, card] of candidateCards(document).entries()) {
+  for (const card of candidateCards(document)) {
     const title =
       firstText(
         card,
@@ -87,8 +99,7 @@ export function parseVisibleProductCandidates(
         ],
         180
       ) || nullableText(card.getAttribute("aria-label"), 180);
-    const link = card.querySelector("a[href*='/ip/']")?.getAttribute("href");
-    const productUrl = link ? normalizeWalmartUrl(link) : null;
+    const productUrl = coherentProductUrl(card);
     if (!title || !productUrl) {
       continue;
     }
@@ -111,9 +122,9 @@ export function parseVisibleProductCandidates(
       /add/i.test(elementText(button, 60))
     );
     const outOfStock = /out of stock|not available|currently unavailable/i.test(allText);
-    const itemId = nullableText(card.getAttribute("data-item-id"), 80) ?? deriveWalmartItemId(productUrl);
+    const itemId = deriveWalmartItemId(productUrl);
     const candidate: ProductCandidate = {
-      candidateId: stableId(`${itemId ?? productUrl}-${title}-${index}`),
+      candidateId: stableId(`${itemId ?? ""}:${productUrl}`),
       itemId,
       title,
       brand:

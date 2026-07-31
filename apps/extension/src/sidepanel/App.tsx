@@ -31,6 +31,11 @@ interface WalmartStatus {
   selectedStoreText: string | null;
 }
 
+interface BackendHealth {
+  ok: boolean;
+  liveWritesEnabled: boolean;
+}
+
 function messageId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
@@ -67,7 +72,10 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [backendOk, setBackendOk] = useState(false);
+  const [backendHealth, setBackendHealth] = useState<BackendHealth>({
+    ok: false,
+    liveWritesEnabled: false
+  });
   const [walmartStatus, setWalmartStatus] = useState<WalmartStatus>({
     ok: false,
     text: "No Walmart tab checked",
@@ -99,9 +107,13 @@ export function App() {
   async function refreshBackend() {
     try {
       const response = await fetch(`${SERVER_URL}/health`);
-      setBackendOk(response.ok);
+      const health = (await response.json()) as Partial<BackendHealth>;
+      setBackendHealth({
+        ok: response.ok && Boolean(health.ok),
+        liveWritesEnabled: health.liveWritesEnabled === true
+      });
     } catch {
-      setBackendOk(false);
+      setBackendHealth({ ok: false, liveWritesEnabled: false });
     }
   }
 
@@ -277,7 +289,12 @@ export function App() {
           })
         ).approvedPlan;
       setApprovedPlan(approved);
-      appendMessage("status", `Adding approved item 1 of ${approved.items.length}...`);
+      appendMessage(
+        "status",
+        backendHealth.liveWritesEnabled
+          ? `Adding approved item 1 of ${approved.items.length}...`
+          : "Verifying approved Walmart items in read-only mode..."
+      );
       const report = (await chrome.runtime.sendMessage({
         type: "SMARTCART_COMMIT_PLAN",
         approvedPlan: approved,
@@ -285,9 +302,11 @@ export function App() {
       })) as CartExecutionReport;
       setExecutionReport(report);
       appendMessage(
-        report.status === "completed" ? "assistant" : "error",
+        report.status === "completed" || report.status === "read_only" ? "assistant" : "error",
         report.status === "completed"
           ? "The approved items were added and the cart was verified as accurately as possible."
+          : report.status === "read_only"
+            ? "Read-only verification finished. SmartCart did not click Add or change the Walmart cart."
           : "SmartCart finished with issues. Review the item-level report below."
       );
     } catch (error) {
@@ -314,8 +333,11 @@ export function App() {
       </header>
 
       <section className="status-row" aria-label="Connection status">
-        <span className={backendOk ? "status-pill ok" : "status-pill warn"}>
-          Backend {backendOk ? "ready" : "offline"}
+        <span className={backendHealth.ok ? "status-pill ok" : "status-pill warn"}>
+          Backend {backendHealth.ok ? "ready" : "offline"}
+        </span>
+        <span className={backendHealth.liveWritesEnabled ? "status-pill warn" : "status-pill ok"}>
+          {backendHealth.liveWritesEnabled ? "Live cart writes enabled" : "Read-only verification mode"}
         </span>
         <button type="button" className="status-pill button-pill" onClick={refreshWalmartStatus}>
           {walmartStatus.text}
@@ -441,7 +463,7 @@ export function App() {
                 Cancel proposal
               </button>
               <button type="button" className="primary-button" disabled={busy} onClick={buildWalmartCart}>
-                Build Walmart Cart
+                {backendHealth.liveWritesEnabled ? "Build Walmart Cart" : "Verify Approved Items"}
               </button>
             </div>
           </section>
@@ -461,6 +483,11 @@ export function App() {
                 <span>
                   {result.status}: {result.message}
                 </span>
+              </div>
+            ))}
+            {executionReport.warnings.map((warning) => (
+              <div key={warning} className="report-warning">
+                {warning}
               </div>
             ))}
           </section>

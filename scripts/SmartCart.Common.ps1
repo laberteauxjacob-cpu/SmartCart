@@ -166,6 +166,9 @@ function Get-EnvStatus {
   if ($Name -eq 'SMARTCART_ALLOWED_ORIGIN' -and $value -notmatch '^chrome-extension://[a-p]{32}$') {
     return 'invalid'
   }
+  if ($Name -eq 'SMARTCART_LIVE_WRITES_ENABLED' -and $value -notin @('true', 'false')) {
+    return 'invalid'
+  }
   return 'configured'
 }
 
@@ -221,6 +224,7 @@ function Get-BackendHealth {
       Ok = [bool]$health.ok
       OpenAiConfigured = [bool]$health.openAiConfigured
       AllowedOriginConfigured = [bool]$health.allowedOriginConfigured
+      LiveWritesEnabled = [bool]$health.liveWritesEnabled
       ToolSchemaRevision = $schemaRevision
       UsingDevelopmentApprovalSecret = [bool]$health.usingDevelopmentApprovalSecret
     }
@@ -230,6 +234,7 @@ function Get-BackendHealth {
       Ok = $false
       OpenAiConfigured = $false
       AllowedOriginConfigured = $false
+      LiveWritesEnabled = $false
       ToolSchemaRevision = ''
       UsingDevelopmentApprovalSecret = $false
     }

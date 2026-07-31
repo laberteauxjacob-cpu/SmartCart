@@ -9,18 +9,12 @@ import {
   sanitizeText,
   stableId
 } from "./walmartText.js";
-import { deriveWalmartItemId, normalizeWalmartUrl } from "./walmartUrls.js";
+import { canonicalizeWalmartProductUrl, deriveWalmartItemId } from "./walmartUrls.js";
 
 const CANDIDATE_MAP_KEY = "smartcart:candidateMap";
 
 function candidateCards(): Element[] {
-  const selectors = [
-    "[data-smartcart-product]",
-    "[data-testid='item-card']",
-    "[data-item-id]",
-    "article",
-    ".product-card"
-  ];
+  const selectors = ["[data-smartcart-product]", "[data-testid='item-card']", ".product-card", "article"];
   const seen = new Set<Element>();
   const cards: Element[] = [];
   for (const selector of selectors) {
@@ -34,6 +28,24 @@ function candidateCards(): Element[] {
   return cards;
 }
 
+function coherentProductUrl(root: Element): string | null {
+  const urls = Array.from(root.querySelectorAll("a[href*='/ip/']"))
+    .map((link) => link.getAttribute("href"))
+    .filter((href): href is string => Boolean(href))
+    .map((href) => canonicalizeWalmartProductUrl(href))
+    .filter((href): href is string => Boolean(href));
+  const itemIds = new Set(urls.map((url) => deriveWalmartItemId(url)).filter(Boolean));
+  if (urls.length === 0 || itemIds.size > 1) {
+    return null;
+  }
+  const dataItemId = nullableText(root.getAttribute("data-item-id"), 80);
+  const derivedItemId = deriveWalmartItemId(urls[0]!);
+  if (dataItemId && derivedItemId && dataItemId !== derivedItemId) {
+    return null;
+  }
+  return urls[0]!;
+}
+
 export function getVisibleProductCandidates(
   requestedItem: string,
   maximumResults = 8
@@ -42,7 +54,7 @@ export function getVisibleProductCandidates(
     return { requestedItem, candidates: [], challengeDetected: true };
   }
   const candidates: ProductCandidate[] = [];
-  for (const [index, card] of candidateCards().entries()) {
+  for (const card of candidateCards()) {
     const title =
       firstText(card, [
         "[data-automation-id='product-title']",
@@ -52,8 +64,7 @@ export function getVisibleProductCandidates(
         "h2",
         "h3"
       ], 180) || nullableText(card.getAttribute("aria-label"), 180);
-    const link = card.querySelector("a[href*='/ip/']")?.getAttribute("href");
-    const productUrl = link ? normalizeWalmartUrl(link) : null;
+    const productUrl = coherentProductUrl(card);
     if (!title || !productUrl) {
       continue;
     }
@@ -72,7 +83,7 @@ export function getVisibleProductCandidates(
       /add/i.test(sanitizeText(button.textContent ?? "", 60))
     );
     const outOfStock = /out of stock|not available|currently unavailable/i.test(allText);
-    const itemId = nullableText(card.getAttribute("data-item-id"), 80) ?? deriveWalmartItemId(productUrl);
+    const itemId = deriveWalmartItemId(productUrl);
     const brand =
       (nullableText(card.getAttribute("data-brand"), 80) ?? firstText(card, [".brand"], 80)) ||
       null;
@@ -80,7 +91,7 @@ export function getVisibleProductCandidates(
       (nullableText(card.getAttribute("data-size"), 80) ?? firstText(card, [".size"], 80)) ||
       null;
     candidates.push({
-      candidateId: stableId(`${itemId ?? productUrl}-${title}-${index}`),
+      candidateId: stableId(`${itemId ?? ""}:${productUrl}`),
       itemId,
       title,
       brand,

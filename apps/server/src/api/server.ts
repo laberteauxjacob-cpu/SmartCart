@@ -9,7 +9,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import type { SmartCartConfig } from "../config.js";
 import { SmartCartAgent } from "../agent/smartCartAgent.js";
 import { SMARTCART_TOOL_SCHEMA_REVISION } from "../openai/toolDefinitions.js";
-import { createApprovedCartPlan, validateApprovedCartPlan } from "../security/approval.js";
+import { validateApprovedCartPlan } from "../security/approval.js";
 
 export async function buildServer(config: SmartCartConfig): Promise<FastifyInstance> {
   const fastify = Fastify({
@@ -43,6 +43,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     model: config.openAiModel,
     openAiConfigured: Boolean(config.openAiApiKey),
     allowedOriginConfigured: Boolean(config.allowedOrigin),
+    liveWritesEnabled: config.liveWritesEnabled,
     toolSchemaRevision: SMARTCART_TOOL_SCHEMA_REVISION,
     usingDevelopmentApprovalSecret: config.usingDevelopmentApprovalSecret
   }));
@@ -67,7 +68,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.message });
     }
-    const approvedPlan = createApprovedCartPlan(parsed.data.proposal, config.approvalSecret);
+    const approvedPlan = agent.approveProposal(parsed.data.conversationId, parsed.data.proposal);
     return { approvedPlan };
   });
 
@@ -78,7 +79,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     }
     try {
       const plan: ApprovedCartPlan = validateApprovedCartPlan(parsed.data, config.approvalSecret);
-      return { valid: true, planId: plan.planId };
+      return { valid: true, planId: plan.planId, liveWritesEnabled: config.liveWritesEnabled };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Invalid approval token.";
       return reply.code(400).send({ valid: false, error: message });

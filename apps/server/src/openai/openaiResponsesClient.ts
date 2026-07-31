@@ -1,19 +1,21 @@
 import type {
-  CartProposal,
   ChatRequest,
   ChatResponse,
+  ModelCartProposal,
   SmartCartToolName,
   ToolCall
 } from "@smartcart/contracts";
 import {
-  CartProposalSchema,
+  GetVisibleProductCandidatesOutputSchema,
   getToolInputSchema,
   getToolOutputSchema,
+  ModelCartProposalSchema,
   ToolCallSchema
 } from "@smartcart/contracts";
 import OpenAI from "openai";
 import { SMARTCART_SYSTEM_PROMPT } from "../agent/smartcartSystemPrompt.v1.js";
 import type { ConversationSession } from "../sessions/conversationStore.js";
+import { registerCandidate } from "../sessions/conversationStore.js";
 import { smartCartToolDefinitions } from "./toolDefinitions.js";
 
 export interface OpenAiResponsesConfig {
@@ -25,7 +27,7 @@ export interface ResponsesStepResult {
   responseId: string | null;
   assistantText: string | null;
   toolCalls: ToolCall[];
-  cartProposal: CartProposal | null;
+  cartProposal: ModelCartProposal | null;
 }
 
 export class OpenAiResponsesClient {
@@ -41,7 +43,7 @@ export class OpenAiResponsesClient {
     session: ConversationSession,
     request: ChatRequest
   ): Promise<ResponsesStepResult> {
-    const input = this.buildInput(request, session.pendingToolCalls);
+    const input = this.buildInput(request, session);
     const response = await this.client.responses.create({
       model: this.model,
       instructions: SMARTCART_SYSTEM_PROMPT,
@@ -53,7 +55,7 @@ export class OpenAiResponsesClient {
     return this.parseResponse(response);
   }
 
-  private buildInput(request: ChatRequest, pendingToolCalls: ToolCall[]): any[] {
+  private buildInput(request: ChatRequest, session: ConversationSession): any[] {
     const input: any[] = [];
     if (request.message?.trim()) {
       input.push({
@@ -62,7 +64,7 @@ export class OpenAiResponsesClient {
       });
     }
     for (const output of request.toolOutputs) {
-      const pending = pendingToolCalls.find((toolCall) => toolCall.id === output.id);
+      const pending = session.pendingToolCalls.find((toolCall) => toolCall.id === output.id);
       if (!pending) {
         throw new Error(`Unexpected tool output ${output.id}.`);
       }
@@ -71,6 +73,13 @@ export class OpenAiResponsesClient {
       }
       const schema = getToolOutputSchema(output.name);
       const validated = schema.parse(output.output);
+      if (output.name === "get_visible_product_candidates") {
+        const candidatesOutput = GetVisibleProductCandidatesOutputSchema.parse(validated);
+        const sourceQuery = String(pending.arguments.requestedItem ?? candidatesOutput.requestedItem);
+        for (const candidate of candidatesOutput.candidates) {
+          registerCandidate(session, candidate, sourceQuery);
+        }
+      }
       input.push({
         type: "function_call_output",
         call_id: output.id,
@@ -82,7 +91,7 @@ export class OpenAiResponsesClient {
 
   private parseResponse(response: any): ResponsesStepResult {
     const toolCalls: ToolCall[] = [];
-    let cartProposal: CartProposal | null = null;
+    let cartProposal: ModelCartProposal | null = null;
     const outputItems = Array.isArray(response.output) ? response.output : [];
 
     for (const item of outputItems) {
@@ -93,7 +102,7 @@ export class OpenAiResponsesClient {
       const rawArgs = typeof item.arguments === "string" ? JSON.parse(item.arguments) : item.arguments ?? {};
       const args = getToolInputSchema(toolName).parse(rawArgs);
       if (toolName === "present_cart_proposal") {
-        cartProposal = CartProposalSchema.parse(args);
+        cartProposal = ModelCartProposalSchema.parse(args);
         continue;
       }
       toolCalls.push(

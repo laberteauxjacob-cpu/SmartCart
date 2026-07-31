@@ -98,6 +98,55 @@ export const walmartUnexpectedLayoutFixtureHtml = `
   </body>
 </html>`;
 
+export const walmartBreadChipsAdversarialFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <article data-smartcart-product data-item-id="1111" data-brand="Great Value" data-size="20 oz">
+        <a href="/ip/Great-Value-White-Sandwich-Bread-20-oz/1111">
+          <span data-automation-id="product-title">Great Value White Sandwich Bread, 20 oz</span>
+        </a>
+        <a href="/ip/Great-Value-Tortilla-Chips-13-oz/9101">Great Value Tortilla Chips, 13 oz</a>
+        <span data-automation-id="product-price">$1.42</span>
+        <button>Add</button>
+      </article>
+    </main>
+  </body>
+</html>`;
+
+export const walmartPeanutButterAdversarialFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <article data-smartcart-product data-item-id="2222" data-brand="Great Value" data-size="18 oz">
+        <a href="/ip/Justins-Classic-Peanut-Butter-16-oz/3333">
+          <span data-automation-id="product-title">Great Value Creamy Peanut Butter, 18 oz</span>
+        </a>
+        <span data-automation-id="product-price">$1.94</span>
+        <button>Add</button>
+      </article>
+      <article data-smartcart-product data-item-id="2222" data-brand="Great Value" data-size="18 oz">
+        <a href="/ip/Great-Value-Creamy-Peanut-Butter-18-oz/2222">
+          <span data-automation-id="product-title">Great Value Creamy Peanut Butter, 18 oz</span>
+        </a>
+        <span data-automation-id="product-price">$1.94</span>
+        <span class="fulfillment">Pickup today</span>
+        <button>Add</button>
+      </article>
+      <article data-smartcart-product data-item-id="3333" data-brand="Justin's" data-size="16 oz">
+        <a href="/ip/Justins-Classic-Peanut-Butter-16-oz/3333">
+          <span data-automation-id="product-title">Justin's Classic Peanut Butter, 16 oz</span>
+        </a>
+        <span data-automation-id="product-price">$6.98</span>
+        <span class="fulfillment">Pickup today</span>
+        <button>Add</button>
+      </article>
+    </main>
+  </body>
+</html>`;
+
 export const mockCandidates: ProductCandidate[] = [
   {
     candidateId: "cand-ground-beef",

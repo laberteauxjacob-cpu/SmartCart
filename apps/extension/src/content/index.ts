@@ -37,7 +37,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       if (message?.type === "SMARTCART_ADD_APPROVED_ITEM") {
-        sendResponse(await addApprovedItem(message.item));
+        sendResponse(await addApprovedItem(message.item, Boolean(message.liveWritesEnabled)));
         return;
       }
       if (message?.type === "SMARTCART_RECONCILE_CART") {

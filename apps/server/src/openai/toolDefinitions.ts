@@ -1,10 +1,4 @@
-const openAiWalmartProductUrlSchema = {
-  type: "string",
-  description:
-    "An absolute HTTPS Walmart product URL. The application validates the URL before use."
-} as const;
-
-export const SMARTCART_TOOL_SCHEMA_REVISION = "no-url-format-keywords-v1";
+export const SMARTCART_TOOL_SCHEMA_REVISION = "candidate-registry-v1";
 
 export const smartCartToolDefinitions = [
   {
@@ -87,7 +81,6 @@ export const smartCartToolDefinitions = [
       properties: {
         summary: { type: "string", minLength: 1, maxLength: 240 },
         budget: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
-        estimatedSubtotal: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
         items: {
           type: "array",
           minItems: 1,
@@ -98,70 +91,23 @@ export const smartCartToolDefinitions = [
               requestId: { type: "string", minLength: 1, maxLength: 80 },
               requestedItem: { type: "string", minLength: 1, maxLength: 120 },
               candidateId: { type: "string", minLength: 6, maxLength: 80 },
-              itemId: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-              title: { type: "string", minLength: 1, maxLength: 180 },
-              brand: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-              sizeText: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-              productUrl: openAiWalmartProductUrlSchema,
               quantity: { type: "integer", minimum: 1, maximum: 99 },
-              unitPrice: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
-              estimatedLineTotal: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
               reason: { type: "string", minLength: 1, maxLength: 400 },
               confidence: { type: "string", enum: ["high", "medium", "low"] },
-              availability: { anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }] },
-              alternatives: {
+              alternativeCandidateIds: {
                 type: "array",
                 maxItems: 8,
-                items: {
-                  type: "object",
-                  properties: {
-                    candidateId: { type: "string", minLength: 6, maxLength: 80 },
-                    itemId: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-                    title: { type: "string", minLength: 1, maxLength: 180 },
-                    brand: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-                    sizeText: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-                    currentPrice: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
-                    unitPriceText: { anyOf: [{ type: "string", maxLength: 80 }, { type: "null" }] },
-                    inStock: { type: "boolean" },
-                    fulfillmentText: {
-                      anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }]
-                    },
-                    productUrl: openAiWalmartProductUrlSchema,
-                    addButtonVisible: { type: "boolean" }
-                  },
-                  required: [
-                    "candidateId",
-                    "itemId",
-                    "title",
-                    "brand",
-                    "sizeText",
-                    "currentPrice",
-                    "unitPriceText",
-                    "inStock",
-                    "fulfillmentText",
-                    "productUrl",
-                    "addButtonVisible"
-                  ],
-                  additionalProperties: false
-                }
+                items: { type: "string", minLength: 6, maxLength: 80 }
               }
             },
             required: [
               "requestId",
               "requestedItem",
               "candidateId",
-              "itemId",
-              "title",
-              "brand",
-              "sizeText",
-              "productUrl",
               "quantity",
-              "unitPrice",
-              "estimatedLineTotal",
               "reason",
               "confidence",
-              "availability",
-              "alternatives"
+              "alternativeCandidateIds"
             ],
             additionalProperties: false
           }
@@ -180,7 +126,6 @@ export const smartCartToolDefinitions = [
       required: [
         "summary",
         "budget",
-        "estimatedSubtotal",
         "items",
         "estimatedSavingsNotes",
         "warnings"

@@ -19,6 +19,10 @@ const EnvSchema = z.object({
   SMARTCART_SERVER_PORT: z.coerce.number().int().min(1024).max(65535).default(4317),
   SMARTCART_ALLOWED_ORIGIN: z.preprocess(blankToUndefined, z.string().optional()),
   SMARTCART_APPROVAL_SECRET: z.preprocess(blankToUndefined, z.string().min(32).optional()),
+  SMARTCART_LIVE_WRITES_ENABLED: z.preprocess(
+    blankToUndefined,
+    z.enum(["true", "false"]).default("false")
+  ),
   NODE_ENV: z.string().optional()
 });
 
@@ -28,6 +32,7 @@ export interface SmartCartConfig {
   port: number;
   allowedOrigin: string | null;
   approvalSecret: string;
+  liveWritesEnabled: boolean;
   usingDevelopmentApprovalSecret: boolean;
 }
 
@@ -46,6 +51,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): SmartC
     port: parsed.SMARTCART_SERVER_PORT,
     allowedOrigin: parsed.SMARTCART_ALLOWED_ORIGIN ?? null,
     approvalSecret,
+    liveWritesEnabled: parsed.SMARTCART_LIVE_WRITES_ENABLED === "true",
     usingDevelopmentApprovalSecret: !parsed.SMARTCART_APPROVAL_SECRET,
   };
 }

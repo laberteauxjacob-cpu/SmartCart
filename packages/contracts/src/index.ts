@@ -116,6 +116,30 @@ export const CartProposalAlternativeSchema = ProductCandidateSchema.pick({
 });
 export type CartProposalAlternative = z.infer<typeof CartProposalAlternativeSchema>;
 
+export const ModelCartProposalItemSchema = z
+  .object({
+    requestId: z.string().min(1).max(80),
+    requestedItem: z.string().min(1).max(120),
+    candidateId: z.string().min(6).max(80),
+    quantity: z.number().int().min(1).max(99),
+    reason: z.string().min(1).max(400),
+    confidence: ConfidenceSchema,
+    alternativeCandidateIds: z.array(z.string().min(6).max(80)).max(8).default([])
+  })
+  .strict();
+export type ModelCartProposalItem = z.infer<typeof ModelCartProposalItemSchema>;
+
+export const ModelCartProposalSchema = z
+  .object({
+    summary: z.string().min(1).max(240),
+    budget: z.number().nonnegative().nullable(),
+    items: z.array(ModelCartProposalItemSchema).min(1).max(80),
+    estimatedSavingsNotes: z.array(z.string().max(240)).max(20).default([]),
+    warnings: z.array(z.string().max(240)).max(20).default([])
+  })
+  .strict();
+export type ModelCartProposal = z.infer<typeof ModelCartProposalSchema>;
+
 export const CartProposalItemSchema = z.object({
   requestId: z.string().min(1).max(80),
   requestedItem: z.string().min(1).max(120),
@@ -151,7 +175,9 @@ export const ApprovedCartPlanItemSchema = z.object({
   candidateId: z.string().min(6).max(80),
   itemId: z.string().max(80).nullable(),
   title: z.string().min(1).max(180),
+  sizeText: z.string().max(80).nullable().optional(),
   productUrl: WalmartSafeUrlSchema,
+  canonicalProductUrl: WalmartSafeUrlSchema,
   quantity: z.number().int().min(1).max(99),
   unitPrice: z.number().nonnegative().nullable(),
   estimatedLineTotal: z.number().nonnegative().nullable()
@@ -175,14 +201,14 @@ export const CartExecutionItemResultSchema = z.object({
   title: z.string().max(180),
   requestedQuantity: z.number().int().min(1).max(99),
   verifiedQuantity: z.number().int().min(0).max(99).nullable(),
-  status: z.enum(["added", "already_present", "failed", "skipped"]),
+  status: z.enum(["added", "already_present", "failed", "skipped", "ready_to_add"]),
   message: z.string().max(300)
 });
 export type CartExecutionItemResult = z.infer<typeof CartExecutionItemResultSchema>;
 
 export const CartExecutionReportSchema = z.object({
   planId: z.string().uuid(),
-  status: z.enum(["completed", "partial", "failed", "blocked"]),
+  status: z.enum(["completed", "partial", "failed", "blocked", "read_only"]),
   checkoutInvoked: z.literal(false),
   results: z.array(CartExecutionItemResultSchema),
   finalCart: CartSnapshotSchema.nullable(),
@@ -253,7 +279,7 @@ export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
     case "get_visible_product_candidates":
       return CandidateRequestSchema.strict();
     case "present_cart_proposal":
-      return CartProposalSchema.strict();
+      return ModelCartProposalSchema.strict();
   }
 }
 

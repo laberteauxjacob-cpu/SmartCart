@@ -161,14 +161,40 @@ async function commitApprovedPlan(
   approvedPlan: ApprovedCartPlan,
   serverUrl: string
 ): Promise<CartExecutionReport> {
-  await validatePlanWithServer(approvedPlan, serverUrl);
+  const validation = await validatePlanWithServer(approvedPlan, serverUrl);
   const tab = await ensureWalmartTab();
   if (!tab.id) {
     throw new Error("No usable Walmart tab is available.");
   }
 
   const addResults: CartExecutionItemResult[] = [];
+  await navigateTab(tab.id, "https://www.walmart.com/cart");
+  const baselineCart = await sendToContent<CartSnapshot>(tab.id, { type: "SMARTCART_CART_SNAPSHOT" });
+  const context = await sendToContent<{ selectedStoreText: string | null }>(tab.id, {
+    type: "SMARTCART_TOOL",
+    toolCall: { id: "commit-context", name: "get_walmart_context", arguments: {} }
+  });
+  if (validation.liveWritesEnabled && !context.selectedStoreText) {
+    return {
+      planId: approvedPlan.planId,
+      status: "blocked",
+      checkoutInvoked: false,
+      results: approvedPlan.items.map((item) => ({
+        requestId: item.requestId,
+        itemId: item.itemId,
+        title: item.title,
+        requestedQuantity: item.quantity,
+        verifiedQuantity: 0,
+        status: "failed",
+        message: "Live writes are blocked because SmartCart could not confirm the selected Walmart store."
+      })),
+      finalCart: baselineCart,
+      subtotalVerified: baselineCart.subtotal !== null,
+      warnings: ["Confirm your Walmart store and fulfillment method, refresh Walmart, then try again."]
+    };
+  }
   let blocked = false;
+  let previousCart = baselineCart;
 
   for (const [index, item] of approvedPlan.items.entries()) {
     if (!isApprovedWalmartProductUrl(item.productUrl)) {
@@ -186,16 +212,49 @@ async function commitApprovedPlan(
     await navigateTab(tab.id, item.productUrl);
     const result = await sendToContent<CartExecutionItemResult>(tab.id, {
       type: "SMARTCART_ADD_APPROVED_ITEM",
-      item
+      item,
+      liveWritesEnabled: validation.liveWritesEnabled
     });
     addResults.push(result);
-    if (/verification challenge|captcha/i.test(result.message)) {
+    if (/verification challenge|captcha/i.test(result.message) || result.status === "failed") {
       blocked = true;
       break;
+    }
+    if (validation.liveWritesEnabled) {
+      await navigateTab(tab.id, "https://www.walmart.com/cart");
+      const postClickCart = await sendToContent<CartSnapshot>(tab.id, { type: "SMARTCART_CART_SNAPSHOT" });
+      const unexpected = unexpectedNewCartLines(previousCart, postClickCart, item);
+      if (unexpected.length > 0) {
+        addResults[addResults.length - 1] = {
+          ...result,
+          status: "failed",
+          verifiedQuantity: 0,
+          message: `Unexpected cart item appeared after Add: ${unexpected[0]!.title}. SmartCart stopped.`
+        };
+        previousCart = postClickCart;
+        blocked = true;
+        break;
+      }
+      previousCart = postClickCart;
     }
     if (index < approvedPlan.items.length - 1) {
       await delay(900);
     }
+  }
+
+  if (!validation.liveWritesEnabled) {
+    const verificationFailed = addResults.some((result) => result.status === "failed");
+    return {
+      planId: approvedPlan.planId,
+      status: verificationFailed ? "failed" : "read_only",
+      checkoutInvoked: false,
+      results: addResults,
+      finalCart: baselineCart,
+      subtotalVerified: baselineCart.subtotal !== null,
+      warnings: verificationFailed
+        ? ["Read-only verification failed for at least one approved item. No Add buttons were clicked."]
+        : ["Read-only verification mode is enabled. No Add buttons were clicked."]
+    };
   }
 
   await navigateTab(tab.id, "https://www.walmart.com/cart");
@@ -219,6 +278,30 @@ async function commitApprovedPlan(
   };
 }
 
+function cartLineKey(item: { itemId: string | null; productUrl: string | null; title: string }): string {
+  return item.itemId ?? item.productUrl ?? item.title.toLowerCase();
+}
+
+function unexpectedNewCartLines(
+  before: CartSnapshot,
+  after: CartSnapshot,
+  approvedItem: ApprovedCartPlan["items"][number]
+): CartSnapshot["items"] {
+  const beforeKeys = new Set(before.items.map(cartLineKey));
+  const approvedKeys = new Set([
+    approvedItem.itemId,
+    approvedItem.productUrl,
+    approvedItem.canonicalProductUrl
+  ].filter((value): value is string => Boolean(value)));
+  return after.items.filter((line) => {
+    const key = cartLineKey(line);
+    if (beforeKeys.has(key)) {
+      return false;
+    }
+    return !approvedKeys.has(line.itemId ?? "") && !approvedKeys.has(line.productUrl ?? "");
+  });
+}
+
 function mergeResults(
   addResults: CartExecutionItemResult[],
   reconciled: CartExecutionItemResult[]
@@ -235,7 +318,10 @@ function mergeResults(
   });
 }
 
-async function validatePlanWithServer(plan: ApprovedCartPlan, serverUrl: string): Promise<void> {
+async function validatePlanWithServer(
+  plan: ApprovedCartPlan,
+  serverUrl: string
+): Promise<{ liveWritesEnabled: boolean }> {
   const response = await fetch(`${serverUrl}/api/plans/validate`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -244,10 +330,11 @@ async function validatePlanWithServer(plan: ApprovedCartPlan, serverUrl: string)
   if (!response.ok) {
     throw new Error("The approved cart plan failed server validation.");
   }
-  const result = (await response.json()) as { valid?: boolean };
+  const result = (await response.json()) as { valid?: boolean; liveWritesEnabled?: boolean };
   if (!result.valid) {
     throw new Error("The approved cart plan token is invalid.");
   }
+  return { liveWritesEnabled: Boolean(result.liveWritesEnabled) };
 }
 
 function isApprovedWalmartProductUrl(productUrl: string): boolean {

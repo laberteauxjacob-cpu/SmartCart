@@ -4,6 +4,7 @@ import type { SmartCartConfig } from "../config.js";
 import { createApprovedCartPlan } from "../security/approval.js";
 import { ConversationStore } from "../sessions/conversationStore.js";
 import { makeErrorChatResponse, OpenAiResponsesClient } from "../openai/openaiResponsesClient.js";
+import { resolveEditableCartProposal, resolveModelCartProposal } from "./proposalResolver.js";
 
 export class SmartCartAgent {
   private readonly conversations = new ConversationStore();
@@ -30,7 +31,9 @@ export class SmartCartAgent {
       this.conversations.update(session);
 
       if (result.cartProposal) {
-        const cartProposal = CartProposalSchema.parse(result.cartProposal);
+        const cartProposal = CartProposalSchema.parse(
+          resolveModelCartProposal(session, result.cartProposal)
+        );
         return {
           conversationId: session.id,
           assistantText:
@@ -63,5 +66,11 @@ export class SmartCartAgent {
 
   public deleteConversation(id: string): boolean {
     return this.conversations.delete(id);
+  }
+
+  public approveProposal(conversationId: string | undefined, proposal: unknown) {
+    const session = this.conversations.getOrCreate(conversationId);
+    const resolved = resolveEditableCartProposal(session, CartProposalSchema.parse(proposal));
+    return createApprovedCartPlan(resolved, this.config.approvalSecret);
   }
 }

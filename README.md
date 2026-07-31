@@ -1,6 +1,6 @@
 # SmartCart
 
-SmartCart is a local proof-of-concept conversational shopping assistant for Walmart.com. It lets a user describe a grocery or household shopping goal in a Chrome side panel, reviews real visible Walmart product results through the user's existing browser session, presents an editable cart proposal, and only adds products after the user clicks **Build Walmart Cart**.
+SmartCart is a local proof-of-concept conversational shopping assistant for Walmart.com. It lets a user describe a grocery or household shopping goal in a Chrome side panel, reviews real visible Walmart product results through the user's existing browser session, presents an editable cart proposal, and defaults to read-only product-page verification. Live Add clicks require both explicit user approval and `SMARTCART_LIVE_WRITES_ENABLED=true`.
 
 This proof-of-concept never checks out, never selects payment, never reserves delivery, and never places an order.
 
@@ -12,9 +12,10 @@ This proof-of-concept never checks out, never selects payment, never reserves de
 - Strict schema-validated SmartCart tool calls.
 - Read-only Walmart context/search/product/cart inspection through the extension.
 - Sanitized visible product candidate extraction.
-- AI-produced cart proposal with deterministic server approval token.
-- Editable proposal UI with remove, quantity change, alternatives, cheaper replacement request, cancellation, and one explicit **Build Walmart Cart** approval button.
-- Deterministic extension-side cart commit that navigates approved Walmart product URLs only.
+- AI-produced cart proposal resolved through a server-side candidate registry with deterministic server approval token.
+- Editable proposal UI with remove, quantity change, alternatives, cheaper replacement request, cancellation, and one explicit approval button.
+- Read-only verification mode by default; live cart writes require `SMARTCART_LIVE_WRITES_ENABLED=true`.
+- Deterministic extension-side cart commit that navigates approved Walmart product URLs only after product identity is rechecked on the product page.
 - Cart snapshot verification and visible success/failure report.
 - Fixture-based parser, approval, and acceptance tests.
 
@@ -105,14 +106,14 @@ The extension never reads Walmart passwords, cookies, payment details, checkout 
 
 ## Approval Model
 
-1. The model may inspect Walmart through read-only tools and may produce a proposal.
-2. The server normalizes the proposal and signs it with `SMARTCART_APPROVAL_SECRET`.
+1. The model may inspect Walmart through read-only tools and may produce a proposal that references observed `candidateId` values only.
+2. The server resolves candidate IDs from the current conversation's candidate registry, then normalizes and signs the resulting product identities with `SMARTCART_APPROVAL_SECRET`.
 3. The UI lets the user review and edit the proposal.
-4. Clicking **Build Walmart Cart** locks the reviewed plan and validates it with the backend.
-5. The extension commits only the exact approved product URLs and quantities.
+4. Clicking the approval button locks the reviewed plan and validates it with the backend.
+5. The extension verifies it is on the exact approved Walmart product page before any Add click.
 6. If the plan payload changes after signing, validation fails.
 
-No product is added before the explicit approval button is clicked.
+No product is added before the explicit approval button is clicked. By default, `.env` sets `SMARTCART_LIVE_WRITES_ENABLED=false`, so the approval button performs read-only product-page verification and clicks zero Add buttons. Set it to `true` only for an intentional live-cart test after reloading/restarting SmartCart.
 
 ## Manual Acceptance Request
 
@@ -127,7 +128,8 @@ Expected behavior:
 - Products are searched on live Walmart pages in the user's selected store context.
 - A complete under-budget proposal is shown when available.
 - The Walmart cart remains unchanged before approval.
-- Only approved products are added.
+- In read-only verification mode, no products are added after approval.
+- In live-write mode, only approved products are added.
 - Checkout is never opened.
 
 ## Tests
@@ -138,7 +140,7 @@ pnpm test
 
 The automated suite uses sanitized local fixtures and a mock Walmart connector. It does not run against live Walmart.com.
 
-Coverage includes page-type detection, challenge detection, product extraction, price parsing, sponsored detection, out-of-stock detection, Walmart URL validation, cart-line parsing, proposal normalization, approval-token validation, modified-plan rejection, arbitrary URL rejection, failure reporting, cancellation-before-approval behavior, budget calculations, and the sample grocery-trip acceptance flow.
+Coverage includes page-type detection, challenge detection, product extraction, product-card coherence, stable candidate IDs, price parsing, sponsored detection, out-of-stock detection, Walmart URL validation, cart-line parsing, proposal registry resolution, approval-token validation, modified-plan rejection, arbitrary URL rejection, read-only zero-click behavior, product-page identity gates, scoped Add-button selection, failure reporting, cancellation-before-approval behavior, budget calculations, and the sample grocery-trip acceptance flow.
 
 ## Known Fragility
 

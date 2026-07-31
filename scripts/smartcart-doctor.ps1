@@ -17,6 +17,7 @@ $envExists = Test-Path -LiteralPath $envPath
 $openAiStatus = if ($envExists) { Get-EnvStatus -EnvPath $envPath -Name 'OPENAI_API_KEY' } else { 'missing' }
 $secretStatus = if ($envExists) { Get-EnvStatus -EnvPath $envPath -Name 'SMARTCART_APPROVAL_SECRET' } else { 'missing' }
 $originStatus = if ($envExists) { Get-EnvStatus -EnvPath $envPath -Name 'SMARTCART_ALLOWED_ORIGIN' } else { 'missing' }
+$liveWritesStatus = if ($envExists) { Get-EnvStatus -EnvPath $envPath -Name 'SMARTCART_LIVE_WRITES_ENABLED' } else { 'missing' }
 $originValid = ($originStatus -eq 'configured')
 
 Write-Host 'SmartCart Doctor'
@@ -29,6 +30,7 @@ Write-Host ".env exists: $(if ($envExists) { 'yes' } else { 'no' })"
 Write-Host "OPENAI_API_KEY configured: $(if ($openAiStatus -eq 'configured') { 'yes' } else { 'no' })"
 Write-Host "SMARTCART_APPROVAL_SECRET configured: $(if ($secretStatus -eq 'configured') { 'yes' } else { 'no' })"
 Write-Host "SMARTCART_ALLOWED_ORIGIN configured: $(if ($originStatus -eq 'configured') { 'yes' } else { 'no' })"
+Write-Host "SMARTCART_LIVE_WRITES_ENABLED: $(if ((Get-EnvValue -EnvPath $envPath -Name 'SMARTCART_LIVE_WRITES_ENABLED') -eq 'true') { 'yes' } else { 'no' })"
 Write-Host "Allowed origin format valid: $(if ($originValid) { 'yes' } else { 'no' })"
 Write-Host "Extension build exists: $(if (Test-Path -LiteralPath $distPath) { 'yes' } else { 'no' })"
 Write-Host "Extension manifest exists: $(if (Test-Path -LiteralPath (Join-Path $distPath 'manifest.json')) { 'yes' } else { 'no' })"
@@ -42,7 +44,8 @@ if ($portProcess) {
 Write-Host "Backend health status: $(if ($health.Responds -and $health.Ok) { 'healthy' } else { 'not running' })"
 Write-Host "Backend OpenAI configured status: $(if ($health.OpenAiConfigured) { 'yes' } else { 'no' })"
 Write-Host "Backend extension origin configured status: $(if ($health.AllowedOriginConfigured) { 'yes' } else { 'no' })"
-Write-Host "Backend tool schema current: $(if ($health.ToolSchemaRevision -eq 'no-url-format-keywords-v1') { 'yes' } else { 'no' })"
+Write-Host "Backend live cart writes enabled: $(if ($health.LiveWritesEnabled) { 'yes' } else { 'no' })"
+Write-Host "Backend tool schema current: $(if ($health.ToolSchemaRevision -eq 'candidate-registry-v1') { 'yes' } else { 'no' })"
 Write-Host "Latest check/build result: $(Get-CheckResultText -Root $root)"
 
 $exitCode = 0
@@ -56,7 +59,7 @@ if (!$nodeCommand -or !$pnpmCommand -or !(Test-Path -LiteralPath (Join-Path $roo
 } elseif ($originStatus -ne 'configured') {
   $exitCode = 10
   $nextAction = 'Load the extension in Chrome, then run SET_EXTENSION_ID.cmd.'
-} elseif ($health.Responds -and $health.ToolSchemaRevision -ne 'no-url-format-keywords-v1') {
+} elseif ($health.Responds -and $health.ToolSchemaRevision -ne 'candidate-registry-v1') {
   $exitCode = 20
   $nextAction = 'Close any old SmartCart Server window. If none is visible, restart Windows, then run START_SMARTCART.cmd.'
 } elseif (!$health.Responds -and !$AllowServerStopped) {

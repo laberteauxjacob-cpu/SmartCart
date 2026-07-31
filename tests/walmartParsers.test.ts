@@ -12,8 +12,10 @@ import {
 import {
   walmartCartFixtureHtml,
   walmartChallengeFixtureHtml,
+  walmartBreadChipsAdversarialFixtureHtml,
   walmartLoginFixtureHtml,
   walmartOutOfStockFixtureHtml,
+  walmartPeanutButterAdversarialFixtureHtml,
   walmartProductPageFixtureHtml,
   walmartSearchFixtureHtml,
   walmartUnexpectedLayoutFixtureHtml
@@ -85,5 +87,62 @@ describe("Walmart fixture parsers", () => {
         maximumResults: 8
       })
     ).toEqual([]);
+  });
+
+  it("discards search cards whose visible product links disagree", () => {
+    expect(
+      parseVisibleProductCandidates(walmartBreadChipsAdversarialFixtureHtml, {
+        requestedItem: "white sandwich bread",
+        maximumResults: 8
+      })
+    ).toEqual([]);
+
+    const peanutButterCandidates = parseVisibleProductCandidates(
+      walmartPeanutButterAdversarialFixtureHtml,
+      {
+        requestedItem: "creamy peanut butter",
+        maximumResults: 8
+      }
+    );
+
+    expect(peanutButterCandidates.map((candidate) => candidate.itemId)).toEqual(["2222", "3333"]);
+    expect(peanutButterCandidates[0]?.title).toBe("Great Value Creamy Peanut Butter, 18 oz");
+    expect(peanutButterCandidates[0]?.productUrl).toBe(
+      "https://www.walmart.com/ip/Great-Value-Creamy-Peanut-Butter-18-oz/2222"
+    );
+    expect(JSON.stringify(peanutButterCandidates)).not.toContain("Great Value Creamy Peanut Butter, 18 oz/3333");
+  });
+
+  it("keeps candidate IDs stable when Walmart reorders result cards", () => {
+    const greatValueCard = `
+      <article data-smartcart-product data-item-id="2222">
+        <a href="/ip/Great-Value-Creamy-Peanut-Butter-18-oz/2222">
+          <span data-automation-id="product-title">Great Value Creamy Peanut Butter, 18 oz</span>
+        </a>
+        <span data-automation-id="product-price">$1.94</span>
+        <button>Add</button>
+      </article>`;
+    const justinsCard = `
+      <article data-smartcart-product data-item-id="3333">
+        <a href="/ip/Justins-Classic-Peanut-Butter-16-oz/3333">
+          <span data-automation-id="product-title">Justin's Classic Peanut Butter, 16 oz</span>
+        </a>
+        <span data-automation-id="product-price">$6.98</span>
+        <button>Add</button>
+      </article>`;
+    const wrap = (cards: string) => `<!doctype html><html><body><main>${cards}</main></body></html>`;
+    const original = parseVisibleProductCandidates(wrap(`${greatValueCard}${justinsCard}`), {
+      requestedItem: "creamy peanut butter",
+      maximumResults: 8
+    });
+    const reordered = parseVisibleProductCandidates(wrap(`${justinsCard}${greatValueCard}`), {
+      requestedItem: "creamy peanut butter",
+      maximumResults: 8
+    });
+    const idsByItemId = new Map(original.map((candidate) => [candidate.itemId, candidate.candidateId]));
+
+    for (const candidate of reordered) {
+      expect(candidate.candidateId).toBe(idsByItemId.get(candidate.itemId));
+    }
   });
 });

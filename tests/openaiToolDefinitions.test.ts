@@ -26,20 +26,17 @@ function walkSchema(schema: unknown, visit: (node: Record<string, unknown>, path
   }
 }
 
-function getPresentCartProposalProductUrlSchema(): Record<string, unknown> {
+function getPresentCartProposalItemProperties(): Record<string, unknown> {
   const tool = smartCartToolDefinitions.find((definition) => definition.name === "present_cart_proposal");
   if (!tool) {
     throw new Error("present_cart_proposal tool definition missing");
   }
-  return (((tool.parameters.properties.items as any).items.properties.productUrl) ?? {}) as Record<
-    string,
-    unknown
-  >;
+  return ((tool.parameters.properties.items as any).items.properties ?? {}) as Record<string, unknown>;
 }
 
 describe("OpenAI tool definition compatibility", () => {
   it("declares the schema revision that live health checks use to detect stale servers", () => {
-    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("no-url-format-keywords-v1");
+    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("candidate-registry-v1");
   });
 
   it("contains no unsupported format keywords in any SmartCart tool schema", () => {
@@ -84,13 +81,23 @@ describe("OpenAI tool definition compatibility", () => {
     expect(failures).toEqual([]);
   });
 
-  it("exposes present_cart_proposal productUrl as a plain model-facing string", () => {
-    const productUrlSchema = getPresentCartProposalProductUrlSchema();
+  it("keeps model-facing proposal items limited to candidate references", () => {
+    const properties = getPresentCartProposalItemProperties();
 
-    expect(productUrlSchema).toMatchObject({
-      type: "string"
-    });
-    expect(productUrlSchema).not.toHaveProperty("format");
+    expect(Object.keys(properties).sort()).toEqual([
+      "alternativeCandidateIds",
+      "candidateId",
+      "confidence",
+      "quantity",
+      "reason",
+      "requestId",
+      "requestedItem"
+    ]);
+    expect(properties).not.toHaveProperty("productUrl");
+    expect(properties).not.toHaveProperty("itemId");
+    expect(properties).not.toHaveProperty("title");
+    expect(properties).not.toHaveProperty("unitPrice");
+    expect(properties).not.toHaveProperty("estimatedLineTotal");
   });
 
   it("keeps runtime Walmart URL validation strict after model-facing schema simplification", () => {

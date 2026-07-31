@@ -341,13 +341,22 @@ button:disabled {
 }
 
 .report-line.added,
-.report-line.already_present {
+.report-line.already_present,
+.report-line.ready_to_add {
   border-left: 4px solid #4b9b6e;
 }
 
 .report-line.failed,
 .report-line.skipped {
   border-left: 4px solid #c6533a;
+}
+
+.report-warning {
+  padding: 10px 14px;
+  border-top: 1px solid #ebe5dc;
+  background: #fff8e3;
+  color: #765000;
+  font-size: 13px;
 }
 
 .composer {
