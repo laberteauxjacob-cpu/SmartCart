@@ -1,9 +1,13 @@
 import type { ApprovedCartPlan, CartExecutionItemResult } from "@smartcart/contracts";
+import { cartLineMatchesApprovedItem } from "@smartcart/retailer-core/walmart-cart-extraction";
 import { getCurrentCartSnapshot } from "./walmartCartParser.js";
 import { detectChallenge } from "./walmartChallengeDetector.js";
 import { waitForStablePage } from "./walmartWaitForStablePage.js";
 
-export async function reconcileCartQuantities(plan: ApprovedCartPlan): Promise<CartExecutionItemResult[]> {
+export async function reconcileCartQuantities(
+  plan: ApprovedCartPlan,
+  expectedFinalQuantities: Record<string, number> = {}
+): Promise<CartExecutionItemResult[]> {
   await waitForStablePage();
   if (detectChallenge()) {
     return plan.items.map((item) => ({
@@ -18,12 +22,8 @@ export async function reconcileCartQuantities(plan: ApprovedCartPlan): Promise<C
   }
   const snapshot = getCurrentCartSnapshot();
   return plan.items.map((item) => {
-    const line = snapshot.items.find(
-      (cartItem) =>
-        (item.itemId && cartItem.itemId === item.itemId) ||
-        cartItem.productUrl === item.productUrl ||
-        cartItem.title.toLowerCase().includes(item.title.toLowerCase().slice(0, 24))
-    );
+    const line = snapshot.items.find((cartItem) => cartLineMatchesApprovedItem(cartItem, item));
+    const expectedQuantity = expectedFinalQuantities[item.requestId] ?? item.quantity;
     if (!line) {
       return {
         requestId: item.requestId,
@@ -35,7 +35,7 @@ export async function reconcileCartQuantities(plan: ApprovedCartPlan): Promise<C
         message: "The approved item was not found in the cart snapshot."
       };
     }
-    if (line.quantity === item.quantity) {
+    if (line.quantity === expectedQuantity) {
       return {
         requestId: item.requestId,
         itemId: item.itemId,

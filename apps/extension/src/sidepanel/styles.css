@@ -417,12 +417,16 @@ button:disabled {
 
 .store-verification-line.confirmed_different_store,
 .store-verification-line.fulfillment_changed,
-.store-verification-line.store_context_unconfirmed,
-.store-verification-line.store_context_temporarily_unavailable,
 .store-verification-line.store_not_selected,
 .store-verification-line.stale_store_context {
   border-color: #f1c5c1;
   background: #fff7f6;
+}
+
+.store-verification-line.store_context_unconfirmed,
+.store-verification-line.store_context_temporarily_unavailable {
+  border-color: #ead08b;
+  background: #fff9e8;
 }
 
 .composer {

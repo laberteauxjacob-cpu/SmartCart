@@ -293,7 +293,7 @@ export const walmartPhoenixCartFulfillmentStoreFixtureHtml = `
     </header>
     <main>
       <section data-testid="cart-fulfillment-controls">
-        <button aria-label="Pickup at Phoenix N Metro Parkway W Supercenter store #2512">
+        <button role="tab" aria-selected="true" aria-label="Pickup at Phoenix N Metro Parkway W Supercenter store #2512">
           <span>Pickup</span>
           <span>Phoenix N Metro Parkway W Supercenter</span>
         </button>
@@ -404,6 +404,137 @@ export const walmartCartFixtureHtml = `
     </section>
     <div data-testid="cart-subtotal">Subtotal $14.50</div>
     <div data-testid="cart-item-count">3 items</div>
+  </body>
+</html>`;
+
+export const walmartLiveBreadCartFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup">Pickup</button>
+    </header>
+    <main>
+      <section data-testid="cart-fulfillment-controls" role="tablist">
+        <button
+          role="tab"
+          aria-selected="true"
+          data-testid="fulfillment-pickup-tab"
+          aria-label="Pickup at Phoenix N Metro Parkway W Supercenter store #2512"
+        >
+          <span>Pickup</span>
+          <span>Phoenix N Metro Parkway W Supercenter</span>
+        </button>
+        <button
+          role="tab"
+          aria-selected="false"
+          data-testid="fulfillment-delivery-tab"
+          aria-label="Delivery"
+        >
+          Delivery
+        </button>
+      </section>
+      <section data-testid="cart-item">
+        <a href="/ip/Great-Value-White-Sandwich-Bread-20-oz/10315752">
+          <span data-testid="cart-item-title">10K+ bought since yesterday Great Value White Sandwich Bread, 20 oz</span>
+        </a>
+        <div data-testid="item-price" aria-label="Price $1.62">$1.62</div>
+        <div data-testid="quantity-stepper" aria-label="Quantity controls">
+          <button aria-label="Decrease quantity">-</button>
+          <span aria-label="Current quantity 1">1</span>
+          <button aria-label="Increase quantity">+</button>
+        </div>
+        <button aria-label="Remove Great Value White Sandwich Bread, 20 oz">Remove</button>
+        <button aria-label="Save for later Great Value White Sandwich Bread, 20 oz">Save for later</button>
+      </section>
+      <section data-testid="wplus-promotion">
+        <h2>Become a member to get free same-day delivery</h2>
+        <p>Walmart+ members can save on delivery offers.</p>
+      </section>
+      <section data-testid="recommendation-carousel" aria-label="Don't forget your usuals">
+        <article>
+          <a href="/ip/Great-Value-Tortilla-Chips-13-oz/9101">
+            <span>Great Value Tortilla Chips, 13 oz</span>
+          </a>
+          <span data-testid="item-price">$2.24</span>
+          <button>Add</button>
+        </article>
+      </section>
+      <aside data-testid="cart-summary">
+        <div data-testid="cart-subtotal">Subtotal $1.62</div>
+        <div>Below order minimum pickup fee $6.99</div>
+        <div>Estimated total $8.61</div>
+      </aside>
+      <div data-testid="cart-item-count">1 item</div>
+    </main>
+  </body>
+</html>`;
+
+export const walmartLiveBreadCartStoreUnavailableFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup">Pickup</button>
+    </header>
+    <main>
+      <section data-testid="cart-item">
+        <a href="/ip/Great-Value-White-Sandwich-Bread-20-oz/10315752">
+          <span data-testid="cart-item-title">Great Value White Sandwich Bread, 20 oz</span>
+        </a>
+        <div data-testid="item-price">$1.62</div>
+        <div data-testid="quantity-stepper" aria-label="Current quantity 1">1</div>
+        <button>Remove</button>
+        <button>Save for later</button>
+      </section>
+      <section data-testid="wplus-promotion">
+        Become a member to get free same-day delivery
+      </section>
+      <div data-testid="cart-item-count">1 item</div>
+    </main>
+  </body>
+</html>`;
+
+export const walmartLiveBreadCartDifferentStoreFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <section data-testid="cart-fulfillment-controls" role="tablist">
+        <button
+          role="tab"
+          aria-selected="true"
+          data-testid="fulfillment-pickup-tab"
+          aria-label="Pickup at Mesa Riverview Supercenter store #3799"
+        >
+          <span>Pickup</span>
+          <span>Mesa Riverview Supercenter</span>
+        </button>
+      </section>
+    </main>
+  </body>
+</html>`;
+
+export const walmartLiveBreadCartDeliverySelectedFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <section data-testid="cart-fulfillment-controls" role="tablist">
+        <button role="tab" aria-selected="false" data-testid="fulfillment-pickup-tab" aria-label="Pickup">
+          Pickup
+        </button>
+        <button
+          role="tab"
+          aria-selected="true"
+          data-testid="fulfillment-delivery-tab"
+          aria-label="Delivery from Phoenix N Metro Parkway W Supercenter store #2512"
+        >
+          <span>Delivery</span>
+          <span>Phoenix N Metro Parkway W Supercenter</span>
+        </button>
+      </section>
+    </main>
   </body>
 </html>`;
 

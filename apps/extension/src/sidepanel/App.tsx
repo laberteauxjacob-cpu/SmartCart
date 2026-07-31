@@ -8,6 +8,7 @@ import type {
   StoreVerificationResult,
   ToolOutput
 } from "@smartcart/contracts";
+import type { WalmartCartParserDiagnostics } from "@smartcart/retailer-core/walmart-cart-extraction";
 import type { WalmartSearchParserDiagnostics } from "@smartcart/retailer-core/walmart-search-extraction";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EXTENSION_BUILD_IDENTITY, type SmartCartBuildIdentity } from "../buildIdentity.js";
@@ -62,6 +63,28 @@ interface SearchPageParserAnalysis {
   documentNonce: string;
   navigationIdSuffix: string | null;
   diagnostics: WalmartSearchParserDiagnostics;
+}
+
+interface CartPageParserAnalysis {
+  extensionBuildIdentity: SmartCartBuildIdentity;
+  pageType: string;
+  currentUrlPath: string | null;
+  documentNonce: string;
+  cart: {
+    itemCount: number;
+    subtotal: number | null;
+    challengeDetected: boolean;
+  };
+  diagnostics: WalmartCartParserDiagnostics & {
+    selectedFulfillmentMode: string;
+    selectedFulfillmentDetectionSource: string;
+    selectedStoreText: string | null;
+    selectedStoreDetectionSource: string;
+    storeContextStatus: "confirmed" | "temporarily_unavailable";
+    storeContextDiagnostic: string | null;
+    zeroWriteActions: true;
+    checkoutInvoked: false;
+  };
 }
 
 interface SanitizedStoreSnapshot {
@@ -141,6 +164,7 @@ export function App() {
   const [executionReport, setExecutionReport] = useState<CartExecutionReport | null>(null);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
   const [parserAnalysis, setParserAnalysis] = useState<SearchPageParserAnalysis | null>(null);
+  const [cartParserAnalysis, setCartParserAnalysis] = useState<CartPageParserAnalysis | null>(null);
   const [storeContinuityAnalysis, setStoreContinuityAnalysis] =
     useState<StoreContinuityPreflightAnalysis | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -458,6 +482,48 @@ export function App() {
       appendMessage("status", "Copied sanitized parser diagnostics.");
     } catch {
       appendMessage("error", "Could not copy parser diagnostics to the clipboard.");
+    }
+  }
+
+  async function analyzeCurrentCart() {
+    try {
+      const response = await chrome.runtime.sendMessage({
+        type: "SMARTCART_ANALYZE_WALMART_CART"
+      });
+      if (response?.error) {
+        throw new Error(String(response.error));
+      }
+      setCartParserAnalysis({
+        extensionBuildIdentity: EXTENSION_BUILD_IDENTITY,
+        pageType: String(response?.pageType ?? "unknown"),
+        currentUrlPath: response?.currentUrlPath ?? null,
+        documentNonce: String(response?.documentNonce ?? "unknown"),
+        cart: {
+          itemCount: Number(response?.cart?.itemCount ?? 0),
+          subtotal: response?.cart?.subtotal ?? null,
+          challengeDetected: Boolean(response?.cart?.challengeDetected)
+        },
+        diagnostics: response?.diagnostics as CartPageParserAnalysis["diagnostics"]
+      });
+      appendMessage("status", "Analyzed the current Walmart cart without writes.");
+      await refreshWalmartStatus();
+    } catch (error) {
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Could not analyze the current Walmart cart."
+      );
+    }
+  }
+
+  async function copyCartParserDiagnostics() {
+    if (!cartParserAnalysis) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(cartParserAnalysis, null, 2));
+      appendMessage("status", "Copied sanitized cart parser diagnostics.");
+    } catch {
+      appendMessage("error", "Could not copy cart parser diagnostics to the clipboard.");
     }
   }
 
@@ -784,6 +850,26 @@ export function App() {
         </div>
         <div className="parser-diagnostics">
           <div className="parser-diagnostics-actions">
+            <button type="button" className="secondary-button" onClick={analyzeCurrentCart}>
+              Analyze Current Walmart Cart
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={!cartParserAnalysis}
+              onClick={copyCartParserDiagnostics}
+            >
+              Copy Cart Parser Diagnostics
+            </button>
+          </div>
+          {cartParserAnalysis ? (
+            <pre>{JSON.stringify(cartParserAnalysis, null, 2)}</pre>
+          ) : (
+            <p>Cart parser diagnostics have not been collected for the current Walmart cart.</p>
+          )}
+        </div>
+        <div className="parser-diagnostics">
+          <div className="parser-diagnostics-actions">
             <button type="button" className="secondary-button" onClick={verifyStoreContinuity}>
               Verify Store Continuity
             </button>
@@ -811,14 +897,22 @@ export function App() {
 function StoreVerificationLine({ verification }: { verification: StoreVerificationResult }) {
   return (
     <div className={`store-verification-line ${verification.status.toLowerCase()}`}>
-      <strong>
-        Current {verification.pageType}-page verification: {formatStoreVerificationStatus(verification.status)}
-      </strong>
+      <strong>{formatStoreVerificationHeading(verification)}</strong>
       <span>Expected store: {verification.expectedStore?.selectedStoreText ?? "unknown"}</span>
       <span>Current observed store: {verification.observedStore?.selectedStoreText ?? "unavailable"}</span>
-      <span>Fulfillment mode: {verification.observedFulfillmentMode}</span>
+      <span>Fulfillment observation: {verification.observedFulfillmentMode}</span>
     </div>
   );
+}
+
+function formatStoreVerificationHeading(verification: StoreVerificationResult): string {
+  const label =
+    verification.pageType === "product"
+      ? "Product-page store result"
+      : verification.pageType === "cart"
+        ? "Cart-page store observation"
+        : `${verification.pageType}-page store observation`;
+  return `${label}: ${formatStoreVerificationStatus(verification.status)}`;
 }
 
 function formatStoreVerificationStatus(status: string): string {

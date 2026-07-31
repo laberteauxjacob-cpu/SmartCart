@@ -1,5 +1,5 @@
 import type { ApprovedCartPlan, ToolCall } from "@smartcart/contracts";
-import { getCurrentCartSnapshot } from "./walmart/walmartCartParser.js";
+import { analyzeCurrentCartPage, getCurrentCartSnapshot } from "./walmart/walmartCartParser.js";
 import { reconcileCartQuantities } from "./walmart/walmartCartReconciler.js";
 import { detectChallenge } from "./walmart/walmartChallengeDetector.js";
 import { detectPageType, getWalmartContext } from "./walmart/walmartPageDetector.js";
@@ -99,6 +99,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         );
         return;
       }
+      if (message?.type === "SMARTCART_ANALYZE_CART_PAGE") {
+        sendResponse(analyzeCurrentCartPage(CONTENT_DOCUMENT_NONCE));
+        return;
+      }
       if (message?.type === "SMARTCART_TOOL") {
         sendResponse(await executeTool(message.toolCall as ToolCall));
         return;
@@ -115,7 +119,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
       if (message?.type === "SMARTCART_RECONCILE_CART") {
-        sendResponse(await reconcileCartQuantities(message.approvedPlan as ApprovedCartPlan));
+        sendResponse(
+          await reconcileCartQuantities(
+            message.approvedPlan as ApprovedCartPlan,
+            isExpectedQuantityMap(message.expectedFinalQuantities) ? message.expectedFinalQuantities : {}
+          )
+        );
         return;
       }
       if (message?.type === "SMARTCART_CART_SNAPSHOT") {
@@ -129,3 +138,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   })();
   return true;
 });
+
+function isExpectedQuantityMap(value: unknown): value is Record<string, number> {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  return Object.values(value).every(
+    (quantity) => typeof quantity === "number" && Number.isInteger(quantity) && quantity >= 0 && quantity <= 99
+  );
+}

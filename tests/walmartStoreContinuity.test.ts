@@ -164,7 +164,7 @@ describe("Walmart store continuity", () => {
       expectedDocumentNonce: "cart-doc"
     });
 
-    expect(verification.status).toBe("STORE_CONTEXT_UNCONFIRMED");
+    expect(verification.status).toBe("STORE_CONTEXT_TEMPORARILY_UNAVAILABLE");
     expect(verification.expectedStore?.normalizedStoreKey).toBe(expectedStore.normalizedStoreKey);
     expect(verification.observedStore).toBeNull();
   });

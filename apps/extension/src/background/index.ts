@@ -10,6 +10,11 @@ import type {
   ToolCall
 } from "@smartcart/contracts";
 import {
+  cartQuantityDeltaForApprovedItem,
+  cartQuantityForApprovedItem,
+  unexpectedNewCartLines
+} from "@smartcart/retailer-core/walmart-cart-extraction";
+import {
   compareStoreContextToExpected,
   confirmedStoreSnapshotFromContext,
   isStoreVerificationReadyToAdd,
@@ -67,6 +72,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         case "SMARTCART_ANALYZE_WALMART_SEARCH_PAGE":
           sendResponse(await analyzeCurrentWalmartSearchPage());
+          return;
+        case "SMARTCART_ANALYZE_WALMART_CART":
+          sendResponse(await analyzeCurrentWalmartCart());
           return;
         case "SMARTCART_VERIFY_STORE_CONTINUITY":
           sendResponse(await verifyStoreContinuityPreflight());
@@ -483,6 +491,18 @@ async function analyzeCurrentWalmartSearchPage(): Promise<unknown> {
   });
 }
 
+async function analyzeCurrentWalmartCart(): Promise<unknown> {
+  const tab = await getActiveWalmartTab();
+  if (!tab?.id) {
+    return { error: "Open Walmart.com before analyzing the cart." };
+  }
+  await navigateTab(tab.id, "https://www.walmart.com/cart");
+  await waitForContentReady(tab.id, 8000, (snapshot) => snapshot.pageType === "cart");
+  return sendToContent(tab.id, {
+    type: "SMARTCART_ANALYZE_CART_PAGE"
+  });
+}
+
 async function runWalmartSearchDiagnostic(): Promise<{
   context: RetailerContext | null;
   search: SearchStatus;
@@ -665,6 +685,7 @@ async function commitApprovedPlan(
   }
   let blocked = false;
   let previousCart = baselineCart;
+  const expectedFinalQuantities: Record<string, number> = {};
 
   for (const [index, item] of approvedPlan.items.entries()) {
     if (!isApprovedWalmartProductUrl(item.productUrl)) {
@@ -733,6 +754,21 @@ async function commitApprovedPlan(
         blocked = true;
         break;
       }
+      const quantityDelta = cartQuantityDeltaForApprovedItem(previousCart, postClickCart, item);
+      if (quantityDelta !== item.quantity) {
+        const verifiedQuantity = cartQuantityForApprovedItem(postClickCart, item);
+        addResults[addResults.length - 1] = {
+          ...result,
+          status: "failed",
+          verifiedQuantity,
+          message:
+            "The approved item was not verified at the expected quantity after Add. SmartCart stopped."
+        };
+        previousCart = postClickCart;
+        blocked = true;
+        break;
+      }
+      expectedFinalQuantities[item.requestId] = cartQuantityForApprovedItem(postClickCart, item);
       previousCart = postClickCart;
     }
     if (index < approvedPlan.items.length - 1) {
@@ -769,12 +805,15 @@ async function commitApprovedPlan(
   }
   const reconciled = await sendToContent<CartExecutionItemResult[]>(tab.id, {
     type: "SMARTCART_RECONCILE_CART",
-    approvedPlan
+    approvedPlan,
+    expectedFinalQuantities
   });
   const finalCart = await sendToContent<CartSnapshot>(tab.id, { type: "SMARTCART_CART_SNAPSHOT" });
   const mergedResults = mergeResults(addResults, reconciled);
   const allAdded = mergedResults.every((result) => result.status === "added");
   const anyAdded = mergedResults.some((result) => result.status === "added");
+  const warnings = blocked ? [blockedWarningText(addResults)] : [];
+  warnings.push(...cartStoreContextWarnings(storeVerification, anyAdded));
 
   return {
     planId: approvedPlan.planId,
@@ -783,7 +822,7 @@ async function commitApprovedPlan(
     results: mergedResults,
     finalCart,
     subtotalVerified: finalCart.subtotal !== null,
-    warnings: blocked ? ["Stopped because Walmart displayed a verification challenge."] : [],
+    warnings,
     ...(storeVerification.length > 0 ? { storeVerification } : {})
   };
 }
@@ -852,30 +891,6 @@ function truncateMessage(value: string, maxLength = 240): string {
   return value.length <= maxLength ? value : `${value.slice(0, maxLength - 1)}...`;
 }
 
-function cartLineKey(item: { itemId: string | null; productUrl: string | null; title: string }): string {
-  return item.itemId ?? item.productUrl ?? item.title.toLowerCase();
-}
-
-function unexpectedNewCartLines(
-  before: CartSnapshot,
-  after: CartSnapshot,
-  approvedItem: ApprovedCartPlan["items"][number]
-): CartSnapshot["items"] {
-  const beforeKeys = new Set(before.items.map(cartLineKey));
-  const approvedKeys = new Set([
-    approvedItem.itemId,
-    approvedItem.productUrl,
-    approvedItem.canonicalProductUrl
-  ].filter((value): value is string => Boolean(value)));
-  return after.items.filter((line) => {
-    const key = cartLineKey(line);
-    if (beforeKeys.has(key)) {
-      return false;
-    }
-    return !approvedKeys.has(line.itemId ?? "") && !approvedKeys.has(line.productUrl ?? "");
-  });
-}
-
 function mergeResults(
   addResults: CartExecutionItemResult[],
   reconciled: CartExecutionItemResult[]
@@ -890,6 +905,41 @@ function mergeResults(
     }
     return verified;
   });
+}
+
+function cartStoreContextWarnings(
+  storeVerification: StoreVerificationResult[],
+  itemWriteVerified: boolean
+): string[] {
+  if (!itemWriteVerified) {
+    return [];
+  }
+  const productPageConfirmed = storeVerification.some(
+    (verification) => verification.pageType === "product" && verification.status === "CONFIRMED_SAME_STORE"
+  );
+  const cartPageUnavailable = storeVerification.some(
+    (verification) =>
+      verification.pageType === "cart" &&
+      (verification.status === "STORE_CONTEXT_TEMPORARILY_UNAVAILABLE" ||
+        verification.status === "STORE_CONTEXT_UNCONFIRMED")
+  );
+  if (!productPageConfirmed || !cartPageUnavailable) {
+    return [];
+  }
+  return [
+    "Walmart's cart page did not expose a reliable store label, but the exact approved item was verified and the product page confirmed the selected pickup store before the add."
+  ];
+}
+
+function blockedWarningText(addResults: CartExecutionItemResult[]): string {
+  const lastFailure = [...addResults].reverse().find((result) => result.status === "failed");
+  if (/verification challenge|captcha/i.test(lastFailure?.message ?? "")) {
+    return "Stopped because Walmart displayed a verification challenge.";
+  }
+  if (/unexpected cart item/i.test(lastFailure?.message ?? "")) {
+    return "Stopped because an unexpected cart item appeared after Add.";
+  }
+  return "Stopped because post-write cart verification did not match the approved plan.";
 }
 
 async function validatePlanWithServer(

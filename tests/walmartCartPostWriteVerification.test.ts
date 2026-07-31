@@ -1,0 +1,309 @@
+import type { ApprovedCartPlanItem, CartSnapshot, RetailerContext, WalmartStoreSnapshot } from "@smartcart/contracts";
+import { JSDOM } from "jsdom";
+import { describe, expect, it } from "vitest";
+import {
+  cartQuantityDeltaForApprovedItem,
+  cartQuantityForApprovedItem,
+  extractWalmartCartSnapshot,
+  normalizeCartProductTitle,
+  parseCartSnapshot,
+  unexpectedNewCartLines
+} from "../packages/retailer-core/src/index.js";
+import { loadConfig } from "../apps/server/src/config.js";
+import { compareStoreContextToExpected, confirmedStoreSnapshotFromContext } from "../apps/extension/src/background/walmartStoreContinuity.js";
+import { analyzeCurrentCartPage } from "../apps/extension/src/content/walmart/walmartCartParser.js";
+import { reconcileCartQuantities } from "../apps/extension/src/content/walmart/walmartCartReconciler.js";
+import { detectWalmartStoreContext } from "../apps/extension/src/content/walmart/walmartStoreContext.js";
+import {
+  walmartLiveBreadCartDeliverySelectedFixtureHtml,
+  walmartLiveBreadCartDifferentStoreFixtureHtml,
+  walmartLiveBreadCartFixtureHtml,
+  walmartLiveBreadCartStoreUnavailableFixtureHtml,
+  walmartPhoenixSearchStoreFixtureHtml
+} from "../packages/test-fixtures/src/index.js";
+
+const productUrl = "https://www.walmart.com/ip/Great-Value-White-Sandwich-Bread-20-oz/10315752";
+
+describe("Walmart post-write cart verification", () => {
+  it("extracts the live-cart bread item by item ID, canonical URL, quantity, and price", () => {
+    const result = parseCartSnapshot(walmartLiveBreadCartFixtureHtml);
+
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]).toMatchObject({
+      itemId: "10315752",
+      productUrl,
+      title: "Great Value White Sandwich Bread, 20 oz",
+      quantity: 1,
+      unitPrice: 1.62,
+      lineTotal: 1.62
+    });
+    expect(result.itemCount).toBe(1);
+    expect(result.subtotal).toBe(1.62);
+  });
+
+  it("keeps order fees, estimated totals, and popularity badges out of item fields", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveBreadCartFixtureHtml));
+
+    expect(extraction.snapshot.items[0]?.unitPrice).toBe(1.62);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(6.99);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(8.61);
+    expect(extraction.snapshot.items[0]?.title).toBe("Great Value White Sandwich Bread, 20 oz");
+    expect(normalizeCartProductTitle("10K+ bought since yesterday Great Value White Sandwich Bread, 20 oz")).toBe(
+      "Great Value White Sandwich Bread, 20 oz"
+    );
+  });
+
+  it("excludes recommended products and reports sanitized cart parser diagnostics", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveBreadCartFixtureHtml));
+
+    expect(extraction.snapshot.items.map((item) => item.itemId)).toEqual(["10315752"]);
+    expect(extraction.snapshot.items.map((item) => item.itemId)).not.toContain("9101");
+    expect(extraction.diagnostics.acceptedCartItemCount).toBe(1);
+    expect(extraction.diagnostics.recommendationCardCountExcluded).toBeGreaterThan(0);
+    expect(extraction.diagnostics.promotionalPanelsExcluded).toBeGreaterThan(0);
+    expect(extraction.diagnostics.canonicalProductUrlPaths).toEqual([
+      "/ip/Great-Value-White-Sandwich-Bread-20-oz/10315752"
+    ]);
+    expect(JSON.stringify(extraction.diagnostics)).not.toContain("<section");
+  });
+
+  it("does not interpret Walmart+ same-day promotional copy or an unselected Delivery tab as fulfillment delivery", () => {
+    const context = retailerContextFromFixture(walmartLiveBreadCartFixtureHtml, "cart-doc", "cart");
+
+    expect(context.fulfillmentMode).toBe("pickup");
+    expect(context.selectedStoreText).toBe("Phoenix N Metro Parkway W Supercenter");
+    expect(context.storeDetectionSource).not.toMatch(/promotion|recommend/i);
+  });
+
+  it("returns temporarily unavailable when the cart page lacks an authoritative store label", () => {
+    const expectedStore = storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc");
+    const cartContext = retailerContextFromFixture(
+      walmartLiveBreadCartStoreUnavailableFixtureHtml,
+      "cart-doc",
+      "cart"
+    );
+    const verification = compareStoreContextToExpected(expectedStore, cartContext, {
+      tabId: 44,
+      expectedDocumentNonce: "cart-doc"
+    });
+
+    expect(cartContext.fulfillmentMode).toBe("unknown");
+    expect(verification.status).toBe("STORE_CONTEXT_TEMPORARILY_UNAVAILABLE");
+    expect(verification.observedStore).toBeNull();
+  });
+
+  it("does not make an exact item write fail when cart-page store context is unavailable", async () => {
+    await withDom(walmartLiveBreadCartStoreUnavailableFixtureHtml, "https://www.walmart.com/cart", async () => {
+      const results = await reconcileCartQuantities({
+        planId: "00000000-0000-4000-8000-000000000001",
+        summary: "One loaf.",
+        budget: null,
+        estimatedSubtotal: 1.62,
+        items: [approvedBreadItem()],
+        expectedStore: storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc"),
+        sourceHash: "0".repeat(64),
+        approvalToken: "signed-token-not-validated-in-content"
+      });
+
+      expect(results[0]).toMatchObject({
+        requestId: "bread",
+        status: "added",
+        verifiedQuantity: 1,
+        message: "Verified final cart quantity."
+      });
+    });
+  });
+
+  it("still fails actual selected-store and selected-fulfillment changes", () => {
+    const expectedStore = storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc");
+    const storeMismatch = compareStoreContextToExpected(
+      expectedStore,
+      retailerContextFromFixture(walmartLiveBreadCartDifferentStoreFixtureHtml, "cart-doc", "cart"),
+      { tabId: 44, expectedDocumentNonce: "cart-doc" }
+    );
+    const fulfillmentChange = compareStoreContextToExpected(
+      expectedStore,
+      retailerContextFromFixture(walmartLiveBreadCartDeliverySelectedFixtureHtml, "delivery-doc", "cart"),
+      { tabId: 44, expectedDocumentNonce: "delivery-doc" }
+    );
+
+    expect(storeMismatch.status).toBe("CONFIRMED_DIFFERENT_STORE");
+    expect(fulfillmentChange.status).toBe("FULFILLMENT_CHANGED");
+  });
+
+  it("verifies approved quantity delta and keeps existing cart items distinct", () => {
+    const before = cartSnapshot([
+      { itemId: "9101", title: "Great Value Tortilla Chips, 13 oz", quantity: 1, productUrl: "https://www.walmart.com/ip/Great-Value-Tortilla-Chips-13-oz/9101" }
+    ]);
+    const after = cartSnapshot([
+      { itemId: "9101", title: "Great Value Tortilla Chips, 13 oz", quantity: 1, productUrl: "https://www.walmart.com/ip/Great-Value-Tortilla-Chips-13-oz/9101" },
+      { itemId: "10315752", title: "Great Value White Sandwich Bread, 20 oz", quantity: 1, productUrl }
+    ]);
+
+    expect(cartQuantityDeltaForApprovedItem(before, after, approvedBreadItem())).toBe(1);
+    expect(cartQuantityForApprovedItem(after, approvedBreadItem())).toBe(1);
+    expect(unexpectedNewCartLines(before, after, approvedBreadItem())).toEqual([]);
+  });
+
+  it("verifies exact delta when the same approved item already existed before Add", () => {
+    const before = cartSnapshot([
+      { itemId: "10315752", title: "Great Value White Sandwich Bread, 20 oz", quantity: 1, productUrl }
+    ]);
+    const after = cartSnapshot([
+      { itemId: "10315752", title: "Great Value White Sandwich Bread, 20 oz", quantity: 2, productUrl }
+    ]);
+
+    expect(cartQuantityDeltaForApprovedItem(before, after, approvedBreadItem())).toBe(1);
+    expect(unexpectedNewCartLines(before, after, approvedBreadItem())).toEqual([]);
+  });
+
+  it("keeps unexpected item detection active", () => {
+    const before = cartSnapshot([]);
+    const after = cartSnapshot([
+      { itemId: "10315752", title: "Great Value White Sandwich Bread, 20 oz", quantity: 1, productUrl },
+      { itemId: "9101", title: "Great Value Tortilla Chips, 13 oz", quantity: 1, productUrl: "https://www.walmart.com/ip/Great-Value-Tortilla-Chips-13-oz/9101" }
+    ]);
+
+    expect(unexpectedNewCartLines(before, after, approvedBreadItem()).map((item) => item.itemId)).toEqual([
+      "9101"
+    ]);
+  });
+
+  it("analyzes the current cart without clicks, quantity changes, removals, or checkout", () => {
+    const html = walmartLiveBreadCartFixtureHtml.replace(
+      "</aside>",
+      "<button id=\"checkout\">Checkout</button></aside>"
+    );
+    return withDom(html, "https://www.walmart.com/cart", () => {
+      let clicks = 0;
+      for (const control of Array.from(document.querySelectorAll("button"))) {
+        control.addEventListener("click", () => {
+          clicks += 1;
+        });
+      }
+
+      const analysis = analyzeCurrentCartPage("cart-doc");
+
+      expect(clicks).toBe(0);
+      expect(analysis.diagnostics.zeroWriteActions).toBe(true);
+      expect(analysis.diagnostics.checkoutInvoked).toBe(false);
+      expect(analysis.diagnostics.itemIds).toEqual(["10315752"]);
+      expect(analysis.diagnostics.selectedFulfillmentMode).toBe("pickup");
+      });
+  });
+
+  it("keeps SMARTCART_LIVE_WRITES_ENABLED=false enforced in config parsing", () => {
+    const config = loadConfig({
+      OPENAI_API_KEY: "configured",
+      SMARTCART_ALLOWED_ORIGIN: "chrome-extension://smartcart",
+      SMARTCART_APPROVAL_SECRET: "approval-secret-with-more-than-thirty-two-characters",
+      SMARTCART_LIVE_WRITES_ENABLED: "false"
+    } as NodeJS.ProcessEnv);
+
+    expect(config.liveWritesEnabled).toBe(false);
+  });
+});
+
+function documentFromHtml(html: string): Document {
+  return new JSDOM(html, { url: "https://www.walmart.com/cart", pretendToBeVisual: true }).window.document;
+}
+
+async function withDom<T>(html: string, url: string, run: () => Promise<T> | T): Promise<T> {
+  const dom = new JSDOM(html, { url, pretendToBeVisual: true });
+  const previous = {
+    window: (globalThis as any).window,
+    document: (globalThis as any).document,
+    MutationObserver: (globalThis as any).MutationObserver,
+    NodeFilter: (globalThis as any).NodeFilter
+  };
+  Object.defineProperty(dom.window.document, "readyState", {
+    value: "complete",
+    configurable: true
+  });
+  (globalThis as any).window = dom.window;
+  (globalThis as any).document = dom.window.document;
+  (globalThis as any).MutationObserver = dom.window.MutationObserver;
+  (globalThis as any).NodeFilter = dom.window.NodeFilter;
+  try {
+    return await run();
+  } finally {
+    (globalThis as any).window = previous.window;
+    (globalThis as any).document = previous.document;
+    (globalThis as any).MutationObserver = previous.MutationObserver;
+    (globalThis as any).NodeFilter = previous.NodeFilter;
+    dom.window.close();
+  }
+}
+
+function retailerContextFromFixture(
+  html: string,
+  documentNonce: string,
+  pageType: RetailerContext["pageType"]
+): RetailerContext {
+  const dom = new JSDOM(html, { url: "https://www.walmart.com/cart", pretendToBeVisual: true });
+  try {
+    const store = detectWalmartStoreContext(dom.window.document, {
+      documentNonce,
+      observedAt: "2026-07-31T00:00:00.000Z",
+      pageType
+    });
+    return {
+      isWalmart: true,
+      pageType,
+      fulfillmentMode: store.fulfillmentMode,
+      selectedStoreText: store.selectedStoreText,
+      selectedStoreConfirmed: store.selectedStoreConfirmed,
+      storeDetectionSource: store.storeDetectionSource,
+      normalizedStoreKey: store.normalizedStoreKey,
+      visibleStoreId: store.visibleStoreId,
+      storeContext: store.storeContext,
+      documentNonce,
+      signedInHint: true,
+      challengeDetected: false,
+      currentUrl: "https://www.walmart.com/cart",
+      ...(store.diagnostic ? { diagnostic: store.diagnostic } : {})
+    };
+  } finally {
+    dom.window.close();
+  }
+}
+
+function storeFromFixture(html: string, documentNonce: string): WalmartStoreSnapshot {
+  const context = retailerContextFromFixture(html, documentNonce, "search");
+  const store = confirmedStoreSnapshotFromContext(context, 44);
+  if (!store) {
+    throw new Error("Fixture did not produce a confirmed store.");
+  }
+  return store;
+}
+
+function approvedBreadItem(): ApprovedCartPlanItem {
+  return {
+    requestId: "bread",
+    requestedItem: "white bread",
+    candidateId: "cand-bread",
+    itemId: "10315752",
+    title: "Great Value White Sandwich Bread, 20 oz",
+    sizeText: "20 oz",
+    productUrl,
+    canonicalProductUrl: productUrl,
+    quantity: 1,
+    unitPrice: 1.62,
+    estimatedLineTotal: 1.62
+  };
+}
+
+function cartSnapshot(
+  items: Array<{ itemId: string | null; title: string; quantity: number; productUrl: string | null }>
+): CartSnapshot {
+  return {
+    items: items.map((item) => ({
+      ...item,
+      unitPrice: item.itemId === "10315752" ? 1.62 : 2.24,
+      lineTotal: item.itemId === "10315752" ? 1.62 * item.quantity : 2.24 * item.quantity
+    })),
+    subtotal: null,
+    itemCount: items.reduce((sum, item) => sum + item.quantity, 0),
+    challengeDetected: false
+  };
+}

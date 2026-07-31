@@ -29,11 +29,12 @@ export function detectPageType(): WalmartPageType {
 }
 
 export async function getWalmartContext(documentNonce: string | null = null): Promise<RetailerContext> {
-  const storeContext = await waitForWalmartStoreContext(4500, 150, documentNonce);
+  const pageType = detectPageType();
+  const storeContext = await waitForWalmartStoreContext(4500, 150, documentNonce, pageType);
   const text = sanitizeText(document.body?.textContent ?? "", 2500);
   return {
     isWalmart: window.location.hostname === "www.walmart.com",
-    pageType: detectPageType(),
+    pageType,
     fulfillmentMode: storeContext.fulfillmentMode,
     selectedStoreText: storeContext.selectedStoreText,
     selectedStoreConfirmed: storeContext.selectedStoreConfirmed,

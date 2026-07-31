@@ -18,6 +18,12 @@
     "paths": {
       "@smartcart/contracts": ["packages/contracts/src/index.ts"],
       "@smartcart/retailer-core": ["packages/retailer-core/src/index.ts"],
+      "@smartcart/retailer-core/walmart-cart-extraction": [
+        "packages/retailer-core/src/walmart/walmartCartExtraction.ts"
+      ],
+      "@smartcart/retailer-core/walmart-search-extraction": [
+        "packages/retailer-core/src/walmart/walmartSearchExtraction.ts"
+      ],
       "@smartcart/test-fixtures": ["packages/test-fixtures/src/index.ts"]
     }
   }

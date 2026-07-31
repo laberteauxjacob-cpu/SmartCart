@@ -1,58 +1,81 @@
-import type { CartLine, CartSnapshot } from "@smartcart/contracts";
+import type { CartSnapshot } from "@smartcart/contracts";
+import {
+  extractWalmartCartSnapshot,
+  type WalmartCartParserDiagnostics
+} from "@smartcart/retailer-core/walmart-cart-extraction";
 import { detectChallenge } from "./walmartChallengeDetector.js";
-import { firstText } from "./walmartSelectors.js";
-import { nullableText, parsePrice, parseQuantity } from "./walmartText.js";
-import { deriveWalmartItemId, normalizeWalmartUrl } from "./walmartUrls.js";
+import { detectPageType } from "./walmartPageDetector.js";
+import { detectWalmartStoreContext } from "./walmartStoreContext.js";
+import { normalizeWalmartUrl } from "./walmartUrls.js";
+
+export interface CurrentCartPageAnalysis {
+  pageType: string;
+  currentUrlPath: string | null;
+  documentNonce: string;
+  cart: {
+    itemCount: number;
+    subtotal: number | null;
+    challengeDetected: boolean;
+  };
+  diagnostics: WalmartCartParserDiagnostics & {
+    selectedFulfillmentMode: string;
+    selectedFulfillmentDetectionSource: string;
+    selectedStoreText: string | null;
+    selectedStoreDetectionSource: string;
+    storeContextStatus: "confirmed" | "temporarily_unavailable";
+    storeContextDiagnostic: string | null;
+    zeroWriteActions: true;
+    checkoutInvoked: false;
+  };
+}
 
 export function getCurrentCartSnapshot(): CartSnapshot {
   if (detectChallenge()) {
     return { items: [], subtotal: null, itemCount: 0, challengeDetected: true };
   }
-  const lineElements = Array.from(
-    document.querySelectorAll("[data-smartcart-cart-line], [data-testid='cart-item'], .cart-item")
-  );
-  const items: CartLine[] = [];
-  for (const line of lineElements) {
-    const title =
-      firstText(line, ["[data-testid='cart-item-title']", "a[href*='/ip/']", ".title"], 180) ||
-      nullableText(line.getAttribute("data-title"), 180);
-    if (!title) {
-      continue;
-    }
-    const link = line.querySelector("a[href*='/ip/']")?.getAttribute("href");
-    const productUrl = link ? normalizeWalmartUrl(link) : null;
-    const quantity =
-      parseQuantity(line.getAttribute("data-quantity")) ??
-      parseQuantity(line.querySelector("input[aria-label*='quantity' i]")?.getAttribute("value")) ??
-      parseQuantity(firstText(line, [".quantity", "[data-testid='quantity']"], 60)) ??
-      1;
-    const unitPrice =
-      parsePrice(line.getAttribute("data-unit-price")) ??
-      parsePrice(firstText(line, ["[data-testid='unit-price']", ".unit-price"], 80));
-    const lineTotal =
-      parsePrice(line.getAttribute("data-line-total")) ??
-      parsePrice(firstText(line, ["[data-testid='line-total']", ".line-total"], 80)) ??
-      (unitPrice === null ? null : Math.round(unitPrice * quantity * 100) / 100);
-    items.push({
-      itemId: productUrl ? deriveWalmartItemId(productUrl) : nullableText(line.getAttribute("data-item-id"), 80),
-      title,
-      quantity,
-      unitPrice,
-      lineTotal,
-      productUrl
-    });
-  }
-  const subtotal =
-    parsePrice(document.querySelector("[data-testid='cart-subtotal']")?.textContent) ??
-    parsePrice(document.querySelector("[data-smartcart-subtotal]")?.textContent) ??
-    parsePrice(document.querySelector(".subtotal")?.textContent);
-  const declaredCount =
-    parseQuantity(document.querySelector("[data-testid='cart-item-count']")?.textContent) ??
-    parseQuantity(document.querySelector("[data-smartcart-item-count]")?.textContent);
+  return extractWalmartCartSnapshot(document, { pageUrl: window.location.href }).snapshot;
+}
+
+export function analyzeCurrentCartPage(documentNonce: string): CurrentCartPageAnalysis {
+  const pageType = detectPageType();
+  const extraction = detectChallenge()
+    ? {
+        snapshot: { items: [], subtotal: null, itemCount: 0, challengeDetected: true },
+        diagnostics: extractWalmartCartSnapshot(document, { pageUrl: window.location.href }).diagnostics
+      }
+    : extractWalmartCartSnapshot(document, { pageUrl: window.location.href });
+  const store = detectWalmartStoreContext(document, {
+    documentNonce,
+    observedAt: new Date().toISOString(),
+    pageType
+  });
   return {
-    items,
-    subtotal,
-    itemCount: declaredCount ?? items.reduce((sum, item) => sum + item.quantity, 0),
-    challengeDetected: false
+    pageType,
+    currentUrlPath: sanitizedCurrentPath(),
+    documentNonce: documentNonce.slice(-8),
+    cart: {
+      itemCount: extraction.snapshot.itemCount,
+      subtotal: extraction.snapshot.subtotal,
+      challengeDetected: extraction.snapshot.challengeDetected
+    },
+    diagnostics: {
+      ...extraction.diagnostics,
+      selectedFulfillmentMode: store.fulfillmentMode,
+      selectedFulfillmentDetectionSource: store.fulfillmentMode === "unknown" ? "none" : store.storeDetectionSource,
+      selectedStoreText: store.selectedStoreText,
+      selectedStoreDetectionSource: store.storeDetectionSource,
+      storeContextStatus: store.selectedStoreConfirmed ? "confirmed" : "temporarily_unavailable",
+      storeContextDiagnostic: store.diagnostic ?? null,
+      zeroWriteActions: true,
+      checkoutInvoked: false
+    }
   };
+}
+
+function sanitizedCurrentPath(): string | null {
+  const normalized = normalizeWalmartUrl(window.location.href);
+  if (!normalized) {
+    return null;
+  }
+  return new URL(normalized).pathname;
 }

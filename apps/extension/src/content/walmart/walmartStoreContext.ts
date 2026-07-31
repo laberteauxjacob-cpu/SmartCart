@@ -1,4 +1,4 @@
-import type { WalmartFulfillmentMode, WalmartStoreSnapshot } from "@smartcart/contracts";
+import type { WalmartFulfillmentMode, WalmartPageType, WalmartStoreSnapshot } from "@smartcart/contracts";
 import { sanitizeText } from "./walmartText.js";
 
 export interface WalmartStoreContext {
@@ -16,6 +16,12 @@ export interface WalmartStoreContext {
 interface CandidateText {
   text: string;
   source: string;
+}
+
+interface StoreContextDetectionOptions {
+  documentNonce?: string | null;
+  observedAt?: string;
+  pageType?: WalmartPageType;
 }
 
 const CONTROL_SELECTORS = [
@@ -53,6 +59,32 @@ const HEADER_SELECTORS = [
   "[data-automation-id*='header' i]",
   "nav"
 ] as const;
+
+const CART_AUTHORITATIVE_CONTROL_SELECTORS = [
+  "[data-testid*='cart' i][data-testid*='fulfillment' i]",
+  "[data-testid*='fulfillment' i]",
+  "[data-testid*='pickup' i]",
+  "[data-testid*='delivery' i]",
+  "[data-testid*='store' i]",
+  "[data-testid*='location' i]",
+  "[data-automation-id*='cart' i][data-automation-id*='fulfillment' i]",
+  "[data-automation-id*='fulfillment' i]",
+  "[data-automation-id*='pickup' i]",
+  "[data-automation-id*='delivery' i]",
+  "[data-automation-id*='store' i]",
+  "[data-automation-id*='location' i]",
+  "button[aria-label*='pickup' i]",
+  "button[aria-label*='delivery' i]",
+  "button[aria-label*='store' i]",
+  "button[aria-label*='location' i]",
+  "[role='tab']",
+  "[role='button']",
+  "input[type='radio']",
+  "input[type='checkbox']"
+] as const;
+
+const PROMOTIONAL_CONTEXT_PATTERN =
+  /\b(?:become\s+a\s+member|walmart\+|free\s+same-day|membership|member\s+price|recommended|sponsored|usuals)\b/i;
 
 const LOCATION_HINT = /(?:supercenter|neighborhood market|market|parkway|metro|store\s*[#0-9]|walmart|\.{2,})/i;
 const TIME_WINDOW =
@@ -96,9 +128,10 @@ export function detectFulfillmentMode(text: string): WalmartFulfillmentMode {
 
 export function detectStoreContextFromTexts(
   texts: CandidateText[],
-  options: { documentNonce?: string | null; observedAt?: string } = {}
+  options: StoreContextDetectionOptions = {}
 ): WalmartStoreContext {
   let bestMode: WalmartFulfillmentMode = "unknown";
+  let bestLocation: { location: string; source: string } | null = null;
   let sawLocationLikeFulfillmentText = false;
 
   for (const candidate of texts) {
@@ -110,26 +143,27 @@ export function detectStoreContextFromTexts(
     if (bestMode === "unknown" && mode !== "unknown") {
       bestMode = mode;
     }
-    if (mode === "unknown") {
-      continue;
-    }
-    if (hasLocationLikeFulfillmentText(text)) {
+    if (mode !== "unknown" && hasLocationLikeFulfillmentText(text)) {
       sawLocationLikeFulfillmentText = true;
     }
 
     const fragmentLocation = extractLocationFromFragments(splitCandidateFragments(candidate.text));
     const location = fragmentLocation ?? extractLocationFromCombinedText(text);
     if (location) {
+      if (mode === "unknown" && bestMode === "unknown") {
+        bestLocation = { location, source: candidate.source };
+        continue;
+      }
       const snapshot = makeStoreSnapshot({
-        fulfillmentMode: mode,
+        fulfillmentMode: mode === "unknown" ? bestMode : mode,
         selectedStoreText: location,
         detectionSource: candidate.source,
         documentNonce: options.documentNonce ?? null,
         observedAt: options.observedAt ?? new Date().toISOString()
       });
       return {
-        fulfillmentMode: mode,
-        selectedStoreText: location,
+        fulfillmentMode: snapshot.fulfillmentMode,
+        selectedStoreText: snapshot.selectedStoreText,
         selectedStoreConfirmed: true,
         storeDetectionSource: candidate.source,
         normalizedStoreKey: snapshot.normalizedStoreKey,
@@ -138,6 +172,26 @@ export function detectStoreContextFromTexts(
         documentNonce: snapshot.documentNonce
       };
     }
+  }
+
+  if (bestLocation && bestMode !== "unknown") {
+    const snapshot = makeStoreSnapshot({
+      fulfillmentMode: bestMode,
+      selectedStoreText: bestLocation.location,
+      detectionSource: bestLocation.source,
+      documentNonce: options.documentNonce ?? null,
+      observedAt: options.observedAt ?? new Date().toISOString()
+    });
+    return {
+      fulfillmentMode: bestMode,
+      selectedStoreText: snapshot.selectedStoreText,
+      selectedStoreConfirmed: true,
+      storeDetectionSource: bestLocation.source,
+      normalizedStoreKey: snapshot.normalizedStoreKey,
+      visibleStoreId: snapshot.visibleStoreId,
+      storeContext: snapshot,
+      documentNonce: snapshot.documentNonce
+    };
   }
 
   if (bestMode !== "unknown" && bestMode !== "in-store") {
@@ -155,19 +209,22 @@ export function detectStoreContextFromTexts(
 
 export function detectWalmartStoreContext(
   root: ParentNode = document,
-  options: { documentNonce?: string | null; observedAt?: string } = {}
+  options: StoreContextDetectionOptions = {}
 ): WalmartStoreContext {
-  const texts = collectHeaderFulfillmentTexts(root);
+  const texts =
+    options.pageType === "cart" ? collectCartFulfillmentTexts(root) : collectHeaderFulfillmentTexts(root);
   return detectStoreContextFromTexts(texts, options);
 }
 
 export async function waitForWalmartStoreContext(
   timeoutMs = 4500,
   pollMs = 150,
-  documentNonce: string | null = null
+  documentNonce: string | null = null,
+  pageType?: WalmartPageType
 ): Promise<WalmartStoreContext> {
   const startedAt = Date.now();
-  let best = detectWalmartStoreContext(document, { documentNonce });
+  const detectionOptions = pageType ? { documentNonce, pageType } : { documentNonce };
+  let best = detectWalmartStoreContext(document, detectionOptions);
   if (best.selectedStoreConfirmed || best.fulfillmentMode !== "unknown" || best.diagnostic) {
     return best;
   }
@@ -190,7 +247,7 @@ export async function waitForWalmartStoreContext(
     }
 
     function check() {
-      best = detectWalmartStoreContext(document, { documentNonce });
+      best = detectWalmartStoreContext(document, detectionOptions);
       if (
         best.selectedStoreConfirmed ||
         best.fulfillmentMode !== "unknown" ||
@@ -240,15 +297,27 @@ export function collectHeaderFulfillmentTexts(root: ParentNode): CandidateText[]
   return candidates;
 }
 
+export function collectCartFulfillmentTexts(root: ParentNode): CandidateText[] {
+  const candidates: CandidateText[] = [];
+  const seen = new Set<Element>();
+
+  for (const control of findCartAuthoritativeControls(root)) {
+    if (seen.has(control) || !isLikelyVisible(control) || isPromotionalContext(control)) {
+      continue;
+    }
+    seen.add(control);
+    if (hasReliableSelectedState(control) || isStoreLocationControl(control)) {
+      candidates.push(...candidateTextsForControl(control));
+    }
+  }
+
+  return candidates;
+}
+
 function candidateTextsForControl(element: Element): CandidateText[] {
   const texts: CandidateText[] = [];
   const sourcePrefix = sourcePrefixForElement(element);
-  const accessibleName = [
-    element.getAttribute("aria-label"),
-    element.getAttribute("title"),
-    element.getAttribute("data-testid"),
-    element.getAttribute("data-automation-id")
-  ]
+  const accessibleName = [element.getAttribute("aria-label"), element.getAttribute("title")]
     .map((value) => sanitizeForContext(value ?? "", 300))
     .filter(Boolean)
     .join(" ");
@@ -308,6 +377,100 @@ function findControls(root: ParentNode): Element[] {
     }
   }
   return controls;
+}
+
+function findCartAuthoritativeControls(root: ParentNode): Element[] {
+  const controls: Element[] = [];
+  const seen = new Set<Element>();
+  for (const selector of CART_AUTHORITATIVE_CONTROL_SELECTORS) {
+    for (const element of Array.from(root.querySelectorAll(selector))) {
+      if (!seen.has(element)) {
+        seen.add(element);
+        controls.push(element);
+      }
+    }
+  }
+  return controls;
+}
+
+function hasReliableSelectedState(element: Element): boolean {
+  const selectedAttribute = [
+    element.getAttribute("aria-selected"),
+    element.getAttribute("aria-pressed"),
+    element.getAttribute("aria-checked"),
+    element.getAttribute("data-selected"),
+    element.getAttribute("data-active"),
+    element.getAttribute("checked")
+  ].some((value) => value === "true" || value === "");
+  if (selectedAttribute) {
+    return true;
+  }
+
+  const tagName = element.tagName.toLowerCase();
+  if (
+    tagName === "input" &&
+    ["radio", "checkbox"].includes((element.getAttribute("type") ?? "").toLowerCase()) &&
+    (element as HTMLInputElement).checked
+  ) {
+    return true;
+  }
+
+  const className = typeof element.className === "string" ? element.className : "";
+  return (
+    /(?:^|\s)(?:selected|active|is-selected|isActive)(?:\s|$)/i.test(className) &&
+    element.matches("button, [role='button'], [role='tab'], label")
+  );
+}
+
+function isStoreLocationControl(element: Element): boolean {
+  if (element.getAttribute("role") === "tablist") {
+    return false;
+  }
+  if (!hasReliableSelectedState(element) && element.querySelectorAll("[role='tab'], button, [role='button']").length > 1) {
+    return false;
+  }
+  const label = [
+    element.getAttribute("aria-label"),
+    element.getAttribute("title"),
+    element.getAttribute("data-testid"),
+    element.getAttribute("data-automation-id"),
+    collectVisibleTextFragments(element).join(" ")
+  ]
+    .map((value) => sanitizeForContext(value ?? "", 260))
+    .filter(Boolean)
+    .join(" ");
+  if (PROMOTIONAL_CONTEXT_PATTERN.test(label)) {
+    return false;
+  }
+  const hasStoreAttribute =
+    /(?:store|location|pickup|fulfillment)/i.test(element.getAttribute("data-testid") ?? "") ||
+    /(?:store|location|pickup|fulfillment)/i.test(element.getAttribute("data-automation-id") ?? "") ||
+    /(?:store|location|pickup|fulfillment)/i.test(element.getAttribute("aria-label") ?? "");
+  return hasStoreAttribute && locationLooksSpecific(cleanupLocationText(label));
+}
+
+function isPromotionalContext(element: Element): boolean {
+  let current: Element | null = element;
+  for (let depth = 0; current && depth < 6; depth += 1) {
+    if (["body", "html", "main"].includes(current.tagName.toLowerCase())) {
+      return false;
+    }
+    const label = [
+      current.getAttribute("aria-label"),
+      current.getAttribute("title"),
+      current.getAttribute("data-testid"),
+      current.getAttribute("data-automation-id"),
+      current.textContent
+    ]
+      .map((value) => sanitizeForContext(value ?? "", 220))
+      .filter(Boolean)
+      .join(" ");
+    if (PROMOTIONAL_CONTEXT_PATTERN.test(label)) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
 }
 
 function collectVisibleTextFragments(element: Element): string[] {

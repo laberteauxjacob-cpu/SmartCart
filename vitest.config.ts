@@ -7,6 +7,10 @@ export default defineConfig({
   resolve: {
     alias: {
       "@smartcart/contracts": path.resolve(__dirname, "packages/contracts/src/index.ts"),
+      "@smartcart/retailer-core/walmart-cart-extraction": path.resolve(
+        __dirname,
+        "packages/retailer-core/src/walmart/walmartCartExtraction.ts"
+      ),
       "@smartcart/retailer-core/walmart-search-extraction": path.resolve(
         __dirname,
         "packages/retailer-core/src/walmart/walmartSearchExtraction.ts"

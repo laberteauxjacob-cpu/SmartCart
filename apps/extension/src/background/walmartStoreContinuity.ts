@@ -112,8 +112,17 @@ export function compareStoreContextToExpected(
   }
 
   if (!observedStore) {
+    if (
+      expectedStore.fulfillmentMode !== "unknown" &&
+      context.fulfillmentMode !== "unknown" &&
+      expectedStore.fulfillmentMode !== context.fulfillmentMode
+    ) {
+      return makeVerificationResult("FULFILLMENT_CHANGED", expectedStore, null, context, checkedAt, {
+        diagnostic: context.diagnostic ?? "SELECTED_FULFILLMENT_MODE_CHANGED"
+      });
+    }
     const status =
-      context.fulfillmentMode === "unknown" && !context.diagnostic
+      context.pageType === "cart" || (context.fulfillmentMode === "unknown" && !context.diagnostic)
         ? "STORE_CONTEXT_TEMPORARILY_UNAVAILABLE"
         : "STORE_CONTEXT_UNCONFIRMED";
     return makeVerificationResult(status, expectedStore, null, context, checkedAt, {
