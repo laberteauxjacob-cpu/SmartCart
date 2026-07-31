@@ -8,6 +8,7 @@ import {
 import Fastify, { type FastifyInstance } from "fastify";
 import type { SmartCartConfig } from "../config.js";
 import { SmartCartAgent } from "../agent/smartCartAgent.js";
+import { BACKEND_BUILD_IDENTITY } from "../buildIdentity.js";
 import { SMARTCART_TOOL_SCHEMA_REVISION } from "../openai/toolDefinitions.js";
 import { validateApprovedCartPlan } from "../security/approval.js";
 
@@ -45,6 +46,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     allowedOriginConfigured: Boolean(config.allowedOrigin),
     liveWritesEnabled: config.liveWritesEnabled,
     toolSchemaRevision: SMARTCART_TOOL_SCHEMA_REVISION,
+    buildIdentity: BACKEND_BUILD_IDENTITY,
     usingDevelopmentApprovalSecret: config.usingDevelopmentApprovalSecret
   }));
 

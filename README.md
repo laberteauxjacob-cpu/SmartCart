@@ -98,6 +98,19 @@ pnpm typecheck
 7. Sign in manually and select your local store manually.
 8. Click the SmartCart extension action to open the side panel.
 
+## Reload After Development Changes
+
+Use this sequence whenever SmartCart code changes and Chrome may still be running a stale extension or backend:
+
+1. Rebuild the extension and backend with `pnpm build`.
+2. Restart the backend with `START_SMARTCART.cmd` or `pnpm dev:server`.
+3. Open `chrome://extensions`.
+4. Click **Reload** on the SmartCart unpacked extension.
+5. Refresh the Walmart tab.
+6. Reopen the SmartCart side panel.
+
+The side panel shows a local build label near the SmartCart header and warns when the extension build identity does not match the backend build identity.
+
 ## Selecting The Walmart Tab
 
 SmartCart works only against `https://www.walmart.com/*`. If the active tab is not Walmart, the background worker looks for an existing Walmart tab. If none exists, it opens Walmart.com.

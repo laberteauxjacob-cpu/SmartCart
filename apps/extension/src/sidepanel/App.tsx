@@ -8,6 +8,7 @@ import type {
   ToolOutput
 } from "@smartcart/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { EXTENSION_BUILD_IDENTITY, type SmartCartBuildIdentity } from "../buildIdentity.js";
 import {
   clearStoredConversationId,
   getStoredConversationId,
@@ -17,6 +18,11 @@ import {
   runSmartCartConversationLoop,
   type ChatStepRequest
 } from "./conversationLoop.js";
+import {
+  buildIdentitiesMismatch,
+  formatBuildLabel,
+  makeBuildDiagnosticsPayload
+} from "./buildDiagnostics.js";
 
 const SERVER_URL = import.meta.env.VITE_SMARTCART_SERVER_URL ?? "http://127.0.0.1:4317";
 
@@ -42,6 +48,7 @@ interface WalmartStatus {
 interface BackendHealth {
   ok: boolean;
   liveWritesEnabled: boolean;
+  buildIdentity: SmartCartBuildIdentity | null;
 }
 
 function messageId(): string {
@@ -66,7 +73,8 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({
     ok: false,
-    liveWritesEnabled: false
+    liveWritesEnabled: false,
+    buildIdentity: null
   });
   const [walmartStatus, setWalmartStatus] = useState<WalmartStatus>({
     ok: false,
@@ -92,6 +100,18 @@ export function App() {
     return Math.round((proposal.budget - proposal.estimatedSubtotal) * 100) / 100;
   }, [proposal]);
 
+  const buildMismatch = useMemo(
+    () =>
+      backendHealth.ok &&
+      buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, backendHealth.buildIdentity),
+    [backendHealth]
+  );
+
+  const buildDiagnosticsPayload = useMemo(
+    () => makeBuildDiagnosticsPayload(EXTENSION_BUILD_IDENTITY, backendHealth.buildIdentity),
+    [backendHealth.buildIdentity]
+  );
+
   useEffect(() => {
     void getStoredConversationId().then((storedConversationId) => {
       conversationIdRef.current = storedConversationId;
@@ -110,10 +130,11 @@ export function App() {
       const health = (await response.json()) as Partial<BackendHealth>;
       setBackendHealth({
         ok: response.ok && Boolean(health.ok),
-        liveWritesEnabled: health.liveWritesEnabled === true
+        liveWritesEnabled: health.liveWritesEnabled === true,
+        buildIdentity: normalizeBackendBuildIdentity(health.buildIdentity)
       });
     } catch {
-      setBackendHealth({ ok: false, liveWritesEnabled: false });
+      setBackendHealth({ ok: false, liveWritesEnabled: false, buildIdentity: null });
     }
   }
 
@@ -337,17 +358,40 @@ export function App() {
     }
   }
 
+  async function copyBuildDiagnostics() {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(buildDiagnosticsPayload, null, 2));
+      appendMessage("status", "Copied sanitized build diagnostics.");
+    } catch {
+      appendMessage("error", "Could not copy diagnostics to the clipboard.");
+    }
+  }
+
   return (
     <main className="app-shell">
       <header className="app-header">
         <div>
-          <h1>SmartCart</h1>
+          <div className="header-title-row">
+            <h1>SmartCart</h1>
+            <span
+              className="build-label"
+              title={`Built ${EXTENSION_BUILD_IDENTITY.buildTime} (${EXTENSION_BUILD_IDENTITY.buildMode})`}
+            >
+              {formatBuildLabel(EXTENSION_BUILD_IDENTITY)}
+            </span>
+          </div>
           <p>Conversational Walmart cart builder</p>
         </div>
         <button type="button" className="ghost-button" onClick={startNewConversation}>
           New conversation
         </button>
       </header>
+
+      {buildMismatch ? (
+        <section className="build-mismatch-warning" role="alert">
+          SmartCart build mismatch. Reload the extension and restart the backend.
+        </section>
+      ) : null}
 
       <section className="status-row" aria-label="Connection status">
         <span className={backendHealth.ok ? "status-pill ok" : "status-pill warn"}>
@@ -548,8 +592,48 @@ export function App() {
 
       <details className="diagnostics">
         <summary>Developer diagnostics</summary>
+        <div className="build-diagnostics">
+          <dl>
+            <div>
+              <dt>Extension version</dt>
+              <dd>{EXTENSION_BUILD_IDENTITY.extensionVersion}</dd>
+            </div>
+            <div>
+              <dt>Extension commit</dt>
+              <dd>{EXTENSION_BUILD_IDENTITY.commit}</dd>
+            </div>
+            <div>
+              <dt>Extension build time</dt>
+              <dd>{EXTENSION_BUILD_IDENTITY.buildTime}</dd>
+            </div>
+            <div>
+              <dt>Backend commit</dt>
+              <dd>{backendHealth.buildIdentity?.commit ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Backend build time</dt>
+              <dd>{backendHealth.buildIdentity?.buildTime ?? "unknown"}</dd>
+            </div>
+          </dl>
+          <button type="button" className="secondary-button" onClick={copyBuildDiagnostics}>
+            Copy diagnostics
+          </button>
+        </div>
         <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
       </details>
     </main>
   );
+}
+
+function normalizeBackendBuildIdentity(value: unknown): SmartCartBuildIdentity | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const record = value as Partial<Record<keyof SmartCartBuildIdentity, unknown>>;
+  return {
+    commit: String(record.commit ?? "unknown"),
+    buildTime: String(record.buildTime ?? "unknown"),
+    extensionVersion: String(record.extensionVersion ?? "unknown"),
+    buildMode: String(record.buildMode ?? "unknown")
+  };
 }

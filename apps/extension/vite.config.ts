@@ -1,5 +1,5 @@
 import react from "@vitejs/plugin-react";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
@@ -13,7 +13,28 @@ function copyManifestPlugin() {
   };
 }
 
-export default defineConfig({
+function loadBuildIdentity(mode: string): Record<string, string> {
+  const manifest = JSON.parse(readFileSync(resolve(__dirname, "manifest.json"), "utf8")) as {
+    version?: string;
+  };
+  try {
+    return JSON.parse(
+      readFileSync(resolve(__dirname, "../../.smartcart-build-metadata.json"), "utf8")
+    ) as Record<string, string>;
+  } catch {
+    return {
+      commit: "unknown",
+      buildTime: "unknown",
+      extensionVersion: manifest.version ?? "unknown",
+      buildMode: mode
+    };
+  }
+}
+
+export default defineConfig(({ mode }) => ({
+  define: {
+    __SMARTCART_EXTENSION_BUILD_IDENTITY__: JSON.stringify(loadBuildIdentity(mode))
+  },
   plugins: [react(), copyManifestPlugin()],
   build: {
     outDir: "dist",
@@ -31,4 +52,4 @@ export default defineConfig({
       }
     }
   }
-});
+}));

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SmartCart",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local conversational Walmart cart builder proof-of-concept.",
   "permissions": ["sidePanel", "storage", "tabs", "scripting"],
   "host_permissions": [
