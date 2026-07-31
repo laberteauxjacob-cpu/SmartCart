@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { createContext, runInContext } from "node:vm";
 import { describe, expect, it } from "vitest";
@@ -291,6 +291,27 @@ describe("Walmart content-script connection state machine", () => {
     expect(deps.injections).toHaveLength(0);
   });
 
+  it("rejects runtime build mismatches before reporting connector ready", async () => {
+    const deps = makeConnectionDeps({
+      pingResponses: [
+        readyPing({
+          runtimeBuildIdentity: buildIdentity("old9999", extensionBuild.buildTime)
+        })
+      ]
+    });
+
+    await expect(ensureWalmartContentScript(1103, { operation: "analyze_cart" }, deps)).rejects.toMatchObject({
+      code: "CONTENT_SCRIPT_BUILD_MISMATCH",
+      diagnostics: {
+        status: "build_mismatch",
+        finalState: "CONNECTOR_FAILED"
+      }
+    });
+    expect(deps.sentMessages.map((entry) => (entry.message as { type?: string }).type)).toEqual([
+      "SMARTCART_PING"
+    ]);
+  });
+
   it("rejects stale document replies after runtime readiness", async () => {
     const deps = makeConnectionDeps({
       pingResponses: [readyPing({ documentId: "old-doc" })]
@@ -387,6 +408,20 @@ describe("classic content-script bootstrap source and build output", () => {
     expect(harness.listeners).toHaveLength(1);
   });
 
+  it("refreshes stale bootstrap state with the current generated identity on duplicate injection", async () => {
+    const harness = runBootstrapHarness();
+    const currentBuild = buildIdentity("new4567", "2026-07-31T19:00:00.000Z");
+
+    harness.runAgain(currentBuild);
+    const ping = (await invokeBootstrapListener(harness.listeners[0]!, {
+      type: "SMARTCART_PING"
+    })) as ContentScriptPingResponse;
+
+    expect(harness.listeners).toHaveLength(1);
+    expect(ping.buildIdentity).toEqual(currentBuild);
+    expect(ping.extensionCommit).toBe("new4567");
+  });
+
   it("keeps ping available after a runtime initialization failure", async () => {
     const harness = runBootstrapHarness();
 
@@ -456,6 +491,35 @@ describe("classic content-script bootstrap source and build output", () => {
     const builtBootstrap = readFileSync(distBootstrapPath, "utf8");
     assertClassicScript(builtBootstrap);
     expect(builtBootstrap).not.toContain("assets/");
+  });
+
+  it("audits production dist build identity across background, bootstrap, runtime, and side panel chunks", () => {
+    const metadataPath = resolve(".smartcart-build-metadata.json");
+    const distManifestPath = resolve("apps/extension/dist/manifest.json");
+    if (!existsSync(metadataPath) || !existsSync(distManifestPath)) {
+      expect(existsSync(bootstrapSourcePath)).toBe(true);
+      return;
+    }
+    const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as SmartCartBuildIdentity;
+    const requiredFiles = [
+      resolve("apps/extension/dist/content/bootstrap.js"),
+      resolve("apps/extension/dist/content/runtime.js")
+    ];
+    const allDistJs = listDistJavaScriptFiles(resolve("apps/extension/dist"));
+    const allSource = allDistJs.map((filePath) => readFileSync(filePath, "utf8")).join("\n");
+
+    for (const filePath of requiredFiles) {
+      const source = readFileSync(filePath, "utf8");
+      expect(source).toContain(metadata.commit);
+      expect(source).toContain(metadata.buildTime);
+      expect(source).toContain(metadata.extensionVersion);
+      expect(source).toContain(metadata.buildMode);
+    }
+    expect(allSource).toContain(metadata.commit);
+    const commitValues = new Set(
+      Array.from(allSource.matchAll(/commit["']?\s*:\s*["']([0-9a-f]{7,40})["']/gi)).map((match) => match[1])
+    );
+    expect(commitValues).toEqual(new Set([metadata.commit]));
   });
 });
 
@@ -657,7 +721,10 @@ function runBootstrapHarness() {
   };
   sandbox.globalThis = sandbox;
   const context = createContext(sandbox);
-  const runAgain = () => runInContext(source, context);
+  const runAgain = (identity: SmartCartBuildIdentity = extensionBuild) => {
+    sandbox.__SMARTCART_EXTENSION_BUILD_IDENTITY__ = identity;
+    return runInContext(source, context);
+  };
   runAgain();
   return { listeners, runAgain };
 }
@@ -673,4 +740,15 @@ function assertClassicScript(source: string): void {
   expect(source).not.toMatch(/(^|[;{}\s])import\s*(?:[({]|["'\w*{])/m);
   expect(source).not.toMatch(/(^|[;{}\s])export\s/m);
   expect(source).not.toMatch(/\bimport\s*\(/m);
+}
+
+function listDistJavaScriptFiles(rootDir: string): string[] {
+  return readdirSync(rootDir).flatMap((entry) => {
+    const absolute = resolve(rootDir, entry);
+    const stats = statSync(absolute);
+    if (stats.isDirectory()) {
+      return listDistJavaScriptFiles(absolute);
+    }
+    return absolute.endsWith(".js") ? [absolute] : [];
+  });
 }

@@ -5,12 +5,40 @@ import { canonicalizeWalmartProductUrl, deriveWalmartItemId } from "./walmartUrl
 export type CartItemRejectionReason =
   | "excluded recommendation"
   | "excluded promotion"
+  | "excluded saved for later"
   | "excluded summary"
+  | "hidden or inactive"
   | "missing product link"
   | "missing title"
   | "missing quantity"
   | "not cart item root"
   | "conflicting product identities";
+
+export interface WalmartCartAncestorDiagnostic {
+  level: number;
+  tagName: string;
+  role: string | null;
+  safeAttributes: Record<string, string>;
+  visible: boolean;
+  boundingBox: {
+    width: number;
+    height: number;
+  };
+  itemIds: Array<string | null>;
+  hasTitle: boolean;
+  hasPriceLikeContent: boolean;
+  currencyCandidates: number[];
+  hasRemoveControl: boolean;
+  hasSaveForLaterControl: boolean;
+  hasDecrementControl: boolean;
+  hasIncrementControl: boolean;
+  quantityCandidates: number[];
+  sectionHeading: string | null;
+  insideAuthoritativeActiveCartContainer: boolean;
+  parserScore: number;
+  selected: boolean;
+  reason: string | null;
+}
 
 export interface WalmartCartItemDiagnosticSample {
   itemId: string | null;
@@ -31,14 +59,40 @@ export interface WalmartCartItemDiagnosticSample {
   priceCandidates: number[];
   selectedItemPrice: number | null;
   priceDetectionSource: string | null;
+  visible: boolean;
+  insideAuthoritativeActiveCartContainer: boolean;
+  sectionAncestry: string[];
+  ancestorLadder: WalmartCartAncestorDiagnostic[];
+  parserScore: number;
+  selectedRootReason: string | null;
+}
+
+export interface WalmartExcludedProductDiagnostic {
+  itemId: string | null;
+  canonicalProductPath: string | null;
+  normalizedTitle: string | null;
+  rejectionReason: CartItemRejectionReason;
+  visible: boolean;
+  sectionAncestry: string[];
+  hasRemoveControl: boolean;
+  hasSaveForLaterControl: boolean;
+  hasDecrementControl: boolean;
+  hasIncrementControl: boolean;
+  quantityCandidates: number[];
+  priceCandidates: number[];
+  ancestorLadder: WalmartCartAncestorDiagnostic[];
 }
 
 export interface WalmartCartSummaryDiagnostics {
   parsedItemCount: number | null;
   parsedSubtotal: number | null;
   subtotalSource: string | null;
+  subtotalRowLabel: string | null;
+  subtotalCurrencyCandidates: number[];
+  itemCountSource: string | null;
   estimatedTotal: number | null;
   estimatedTotalSource: string | null;
+  estimatedTotalCurrencyCandidates: number[];
 }
 
 export interface WalmartCartParserDiagnostics {
@@ -53,6 +107,7 @@ export interface WalmartCartParserDiagnostics {
   promotionalPanelsExcluded: number;
   rejectionReasons: Record<CartItemRejectionReason, number>;
   samples: WalmartCartItemDiagnosticSample[];
+  excludedProductSamples: WalmartExcludedProductDiagnostic[];
   summary: WalmartCartSummaryDiagnostics;
 }
 
@@ -81,17 +136,22 @@ interface RootDiscovery {
 interface CartRootSignals {
   chosenRootStrategy: string;
   uniqueProductIdentitiesInRoot: number;
+  visible: boolean;
+  insideAuthoritativeActiveCartContainer: boolean;
   hasRemoveControl: boolean;
   hasSaveForLaterControl: boolean;
   hasDecrementControl: boolean;
   hasIncrementControl: boolean;
   quantity: QuantityExtraction;
   price: PriceExtraction;
+  parserScore: number;
+  selectedRootReason: string | null;
 }
 
 interface QuantityExtraction {
   value: number | null;
   source: string | null;
+  candidates: number[];
 }
 
 interface PriceExtraction {
@@ -115,7 +175,9 @@ export type ApprovedCartIdentity = Pick<
 const REJECTION_REASONS: CartItemRejectionReason[] = [
   "excluded recommendation",
   "excluded promotion",
+  "excluded saved for later",
   "excluded summary",
+  "hidden or inactive",
   "missing product link",
   "missing title",
   "missing quantity",
@@ -215,22 +277,44 @@ const RECOMMENDATION_SELECTOR = [
   "[aria-label*='usual' i]"
 ].join(",");
 
+const SAVED_FOR_LATER_SELECTOR = [
+  "[data-testid*='saved' i]",
+  "[data-testid*='save-for-later' i]",
+  "[data-automation-id*='saved' i]",
+  "[data-automation-id*='save-for-later' i]",
+  "[aria-label*='saved for later' i]"
+].join(",");
+
 const BADGE_PREFIX_PATTERN =
   /^(?:(?:\d+(?:\.\d+)?\s*[kmb]?\+?\s+bought\s+since\s+(?:yesterday|last\s+week|last\s+month))|best\s+seller|overall\s+pick|sponsored|ad|rollback|popular\s+pick|in\s+\d+\+\s+carts)\s*[-:|,]?\s*/i;
 const PACKAGE_SIZE_PATTERN =
   /\b\d+(?:\.\d+)?\s*(?:fl\s*oz|fluid\s*ounces?|oz|ounces?|lb|lbs|pounds?|count|ct|pack|pk)\b/gi;
 const PRICE_CONTEXT_EXCLUSION =
   /\b(?:subtotal|estimated\s+total|order\s+minimum|minimum|fee|fees|tax|taxes|savings|unit\s+price|per\s+|\/\s*(?:oz|lb|ct|count|each|ea)|cents?\s*\/|cents?\s+per)\b/i;
-const CART_REMOVE_PATTERN = /\b(?:remove|delete)\b/i;
+const CART_REMOVE_PATTERN = /\b(?:remove(?!\s+one)|delete)\b/i;
 const CART_SAVE_FOR_LATER_PATTERN = /\b(?:save\s+for\s+later|move\s+to\s+cart)\b/i;
-const CART_ACTION_PATTERN = /\b(?:remove|delete|save\s+for\s+later|move\s+to\s+cart)\b/i;
-const DECREMENT_PATTERN = /\b(?:decrease|decrement|remove\s+one|minus|less|lower)\b/i;
-const INCREMENT_PATTERN = /\b(?:increase|increment|add\s+one|plus|more)\b/i;
+const CART_ACTION_PATTERN = /\b(?:remove(?!\s+one)|delete|save\s+for\s+later|move\s+to\s+cart)\b/i;
+const DECREMENT_PATTERN = /(?:\b(?:decrease|decrement|remove\s+one|minus|less|lower)\b|^\s*[-\u2212]\s*$)/i;
+const INCREMENT_PATTERN = /(?:\b(?:increase|increment|add\s+one|plus|more)\b|^\s*\+\s*$)/i;
 const ADD_ONLY_PATTERN = /^\s*(?:add|add\s+to\s+cart|options)\s*$/i;
 const RECOMMENDATION_TEXT_PATTERN =
   /\b(?:don't\s+forget\s+your\s+usuals|recommended|recommendations?|sponsored|customers\s+also|you\s+may\s+also\s+like|frequently\s+bought|inspired\s+by\s+your\s+cart|recently\s+viewed|similar\s+items|more\s+to\s+consider)\b/i;
 const PROMOTION_TEXT_PATTERN = /\b(?:become\s+a\s+member|walmart\+|free\s+same-day|membership|member\s+prices?)\b/i;
+const SAVED_FOR_LATER_TEXT_PATTERN = /\b(?:saved\s+for\s+later|previously\s+purchased|buy\s+again|your\s+items|history)\b/i;
 const CURRENCY_PATTERN = /\$\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)/g;
+const INTERACTIVE_SELECTOR = [
+  "button",
+  "a",
+  "input",
+  "select",
+  "[role='button']",
+  "[role='spinbutton']",
+  "[tabindex]",
+  "[aria-label]",
+  "[title]",
+  "[data-testid]",
+  "[data-automation-id]"
+].join(",");
 
 export function extractWalmartCartSnapshot(
   root: ParentNode,
@@ -367,11 +451,16 @@ function discoverCartItemRoots(
   const discoveries: RootDiscovery[] = [];
   const seen = new Set<Element>();
 
+  for (const candidate of findProductIdentityRootDiscoveries(root, options, diagnostics)) {
+    addDiscovery(discoveries, seen, candidate);
+  }
+
   for (const control of findCartActionControls(root)) {
     const excludedReason = exclusionReason(control);
     if (excludedReason) {
       diagnostics.rejectionReasons[excludedReason] += 1;
       incrementExclusion(diagnostics, excludedReason);
+      recordExcludedProductDiagnostics(diagnostics, control, options.pageUrl, excludedReason);
       continue;
     }
     const candidate = findBestCartItemRoot(control, options.pageUrl, "cart-action-ancestor");
@@ -383,6 +472,7 @@ function discoverCartItemRoots(
     if (excludedReason) {
       diagnostics.rejectionReasons[excludedReason] += 1;
       incrementExclusion(diagnostics, excludedReason);
+      recordExcludedProductDiagnostics(diagnostics, explicitRoot, options.pageUrl, excludedReason);
       continue;
     }
     addDiscovery(discoveries, seen, makeRootDiscovery(explicitRoot, options.pageUrl, "explicit-cart-line"));
@@ -393,6 +483,7 @@ function discoverCartItemRoots(
     if (excludedAncestor) {
       diagnostics.rejectionReasons[excludedAncestor] += 1;
       incrementExclusion(diagnostics, excludedAncestor);
+      recordExcludedProductDiagnostics(diagnostics, link.element, options.pageUrl, excludedAncestor);
       continue;
     }
     const itemRoot = findBestCartItemRoot(link.element, options.pageUrl, "product-link-ancestor");
@@ -417,7 +508,13 @@ function discoverCartItemRoots(
           quantityDetectionSource: null,
           priceCandidates: [],
           selectedItemPrice: null,
-          priceDetectionSource: null
+          priceDetectionSource: null,
+          visible: isElementVisible(link.element),
+          insideAuthoritativeActiveCartContainer: false,
+          sectionAncestry: sectionAncestry(link.element),
+          ancestorLadder: ancestorLadderForElement(link.element, options.pageUrl, null, "not cart item root"),
+          parserScore: 0,
+          selectedRootReason: "product link ancestor did not contain active cart controls, quantity, and price"
         });
       }
       continue;
@@ -426,6 +523,39 @@ function discoverCartItemRoots(
   }
 
   return dedupeDiscoveriesByIdentity(discoveries, options.pageUrl);
+}
+
+function findProductIdentityRootDiscoveries(
+  root: ParentNode,
+  options: WalmartCartExtractionOptions,
+  diagnostics: WalmartCartParserDiagnostics
+): RootDiscovery[] {
+  const grouped = new Map<string, ProductLinkInfo[]>();
+  for (const link of collectProductLinks(root, options.pageUrl)) {
+    const identity = link.itemId ?? link.canonicalUrl;
+    if (!identity) {
+      continue;
+    }
+    const excluded = exclusionReason(link.element);
+    if (excluded) {
+      diagnostics.rejectionReasons[excluded] += 1;
+      incrementExclusion(diagnostics, excluded);
+      recordExcludedProductDiagnostics(diagnostics, link.element, options.pageUrl, excluded);
+      continue;
+    }
+    if (!isElementVisible(link.element)) {
+      diagnostics.rejectionReasons["hidden or inactive"] += 1;
+      recordExcludedProductDiagnostics(diagnostics, link.element, options.pageUrl, "hidden or inactive");
+      continue;
+    }
+    const existing = grouped.get(identity) ?? [];
+    existing.push(link);
+    grouped.set(identity, existing);
+  }
+
+  return Array.from(grouped.values())
+    .map((links) => findBestCartItemRootForProductIdentity(links, options.pageUrl))
+    .filter((discovery): discovery is RootDiscovery => Boolean(discovery));
 }
 
 function analyzeCartItemRoot(
@@ -501,7 +631,10 @@ function analyzeCartItemRoot(
       parsedQuantity: quantity,
       accepted: true,
       rejectionReason: null,
-      ...sampleSignals(signals)
+      ...sampleSignals(signals),
+      sectionAncestry: sectionAncestry(root),
+      ancestorLadder: ancestorLadderForElement(link?.element ?? root, options.pageUrl, root, "selected active cart root"),
+      selectedRootReason: "selected active cart root"
     }
   };
 }
@@ -535,14 +668,21 @@ function rejectedSample(
       parsedQuantity: signals.quantity.value,
       accepted: false,
       rejectionReason: reason,
-      ...sampleSignals(signals)
+      ...sampleSignals(signals),
+      sectionAncestry: sectionAncestry(discovery.root),
+      ancestorLadder: ancestorLadderForElement(
+        link?.element ?? discovery.root,
+        undefined,
+        discovery.root,
+        reason
+      )
     }
   };
 }
 
 function findCartActionControls(root: ParentNode): Element[] {
-  return Array.from(root.querySelectorAll("button, a, [role='button']")).filter((control) =>
-    CART_ACTION_PATTERN.test(accessibleText(control, 140))
+  return Array.from(root.querySelectorAll(INTERACTIVE_SELECTOR)).filter(
+    (control) => isElementVisible(control) && CART_ACTION_PATTERN.test(accessibleText(control, 140))
   );
 }
 
@@ -567,8 +707,44 @@ function makeRootDiscovery(
     root,
     link: firstProductLink(root, pageUrl),
     strategy,
-    score: cartRootScore(signals)
+    score: signals.parserScore
   };
+}
+
+function findBestCartItemRootForProductIdentity(
+  links: ProductLinkInfo[],
+  pageUrl: string | undefined
+): RootDiscovery | null {
+  let best: RootDiscovery | null = null;
+  const visited = new Set<Element>();
+  for (const link of links) {
+    let current: Element | null = link.element;
+    for (let depth = 0; current && depth < 20; depth += 1) {
+      if (isDocumentBoundary(current) || visited.has(current)) {
+        break;
+      }
+      visited.add(current);
+      const excluded = exclusionReason(current);
+      if (excluded || !isElementVisible(current)) {
+        break;
+      }
+      const signals = cartRootSignals(current, pageUrl, "product-identity-lca");
+      if (signals.uniqueProductIdentitiesInRoot > 1) {
+        break;
+      }
+      const candidate = makeRootDiscovery(current, pageUrl, "product-identity-lca");
+      if (
+        candidate &&
+        (!best ||
+          candidate.score > best.score ||
+          (candidate.score === best.score && rootElementSize(candidate.root) < rootElementSize(best.root)))
+      ) {
+        best = candidate;
+      }
+      current = current.parentElement;
+    }
+  }
+  return best;
 }
 
 function findBestCartItemRoot(
@@ -578,11 +754,11 @@ function findBestCartItemRoot(
 ): RootDiscovery | null {
   let current: Element | null = seed;
   let best: RootDiscovery | null = null;
-  for (let depth = 0; current && depth < 10; depth += 1) {
+  for (let depth = 0; current && depth < 20; depth += 1) {
     if (isDocumentBoundary(current)) {
       break;
     }
-    if (exclusionReason(current)) {
+    if (exclusionReason(current) || !isElementVisible(current)) {
       return null;
     }
     const candidate = makeRootDiscovery(current, pageUrl, strategy);
@@ -631,6 +807,9 @@ function isCartSemanticRoot(
   if (ADD_ONLY_PATTERN.test(text(root, 80))) {
     return false;
   }
+  if (!signals.visible || !signals.insideAuthoritativeActiveCartContainer) {
+    return false;
+  }
   const productLinks = collectProductLinks(root, pageUrl);
   const uniqueProductIdentities = uniqueProductIdentityCount(productLinks);
   if (uniqueProductIdentities !== 1) {
@@ -641,27 +820,44 @@ function isCartSemanticRoot(
   const hasCartAction = signals.hasRemoveControl || signals.hasSaveForLaterControl;
   const hasStepper = signals.hasDecrementControl && signals.hasIncrementControl;
   const hasQuantity = signals.quantity.value !== null;
-  return hasProductTitle && signals.price.value !== null && (hasCartAction || hasStepper || hasQuantity);
+  if (root.matches("[data-smartcart-cart-line]")) {
+    return hasProductTitle && signals.price.value !== null && hasQuantity;
+  }
+  return hasProductTitle && signals.price.value !== null && hasCartAction && (hasStepper || hasQuantity);
 }
 
 function cartRootSignals(root: Element, pageUrl: string | undefined, strategy: string): CartRootSignals {
-  const controls = Array.from(root.querySelectorAll("button, a, [role='button']"));
+  const controls = Array.from(root.querySelectorAll(INTERACTIVE_SELECTOR)).filter((control) => isElementVisible(control));
   const labels = controls.map((control) => accessibleText(control, 140));
-  return {
+  const quantity = extractCartQuantity(root);
+  const price = extractCartItemPrice(root);
+  const partialSignals = {
     chosenRootStrategy: strategy,
     uniqueProductIdentitiesInRoot: uniqueProductIdentityCount(collectProductLinks(root, pageUrl)),
+    visible: isElementVisible(root),
+    insideAuthoritativeActiveCartContainer: isInsideAuthoritativeActiveCartContainer(root),
     hasRemoveControl: labels.some((label) => CART_REMOVE_PATTERN.test(label)),
     hasSaveForLaterControl: labels.some((label) => CART_SAVE_FOR_LATER_PATTERN.test(label)),
     hasDecrementControl: labels.some((label) => DECREMENT_PATTERN.test(label)),
     hasIncrementControl: labels.some((label) => INCREMENT_PATTERN.test(label)),
-    quantity: extractCartQuantity(root),
-    price: extractCartItemPrice(root)
+    quantity,
+    price,
+    parserScore: 0,
+    selectedRootReason: null
+  };
+  const parserScore = cartRootScore(partialSignals);
+  return {
+    ...partialSignals,
+    parserScore,
+    selectedRootReason: rootSelectionReason(partialSignals, parserScore)
   };
 }
 
 function cartRootScore(signals: CartRootSignals): number {
   return (
-    signals.uniqueProductIdentitiesInRoot * 8 +
+    (signals.insideAuthoritativeActiveCartContainer ? 12 : -20) +
+    (signals.visible ? 4 : -20) +
+    (signals.uniqueProductIdentitiesInRoot === 1 ? 10 : -10) +
     (signals.hasRemoveControl ? 6 : 0) +
     (signals.hasSaveForLaterControl ? 4 : 0) +
     (signals.hasDecrementControl ? 3 : 0) +
@@ -686,7 +882,13 @@ function sampleSignals(signals: CartRootSignals): Omit<
     quantityDetectionSource: signals.quantity.source,
     priceCandidates: signals.price.candidates,
     selectedItemPrice: signals.price.value,
-    priceDetectionSource: signals.price.source
+    priceDetectionSource: signals.price.source,
+    visible: signals.visible,
+    insideAuthoritativeActiveCartContainer: signals.insideAuthoritativeActiveCartContainer,
+    sectionAncestry: [],
+    ancestorLadder: [],
+    parserScore: signals.parserScore,
+    selectedRootReason: signals.selectedRootReason
   };
 }
 
@@ -701,7 +903,7 @@ function rootElementSize(root: Element): number {
 function extractCartQuantity(root: Element): QuantityExtraction {
   const explicit = parseQuantity(root.getAttribute("data-quantity"));
   if (explicit !== null) {
-    return { value: explicit, source: "data-quantity" };
+    return { value: explicit, source: "data-quantity", candidates: [explicit] };
   }
   for (const element of Array.from(root.querySelectorAll(QUANTITY_SELECTOR))) {
     const quantity = parseQuantityFromControl(element);
@@ -713,7 +915,7 @@ function extractCartQuantity(root: Element): QuantityExtraction {
   if (stepper.value !== null) {
     return stepper;
   }
-  return { value: null, source: null };
+  return { value: null, source: null, candidates: [] };
 }
 
 function parseQuantityFromControl(element: Element): QuantityExtraction {
@@ -735,25 +937,25 @@ function parseQuantityFromControl(element: Element): QuantityExtraction {
     if (!sanitized || /increase|decrease|remove|save|add\s+one/i.test(sanitized)) {
       continue;
     }
-    const explicit = sanitized.match(/\b(?:qty|quantity|current\s+quantity)\D*([0-9]{1,2})\b/i);
+    const explicit = sanitized.match(/\b(?:qty|quantity|current\s+quantity|in\s+cart)\D*([0-9]{1,2})\b/i);
     const standalone = sanitized.match(/^([0-9]{1,2})$/);
     const parsed = explicit?.[1] ?? standalone?.[1];
     if (parsed) {
       const quantity = Number(parsed);
       if (Number.isInteger(quantity) && quantity >= 0 && quantity <= 99) {
-        return { value: quantity, source: quantitySourceForElement(element) };
+        return { value: quantity, source: quantitySourceForElement(element), candidates: [quantity] };
       }
     }
   }
-  return { value: null, source: null };
+  return { value: null, source: null, candidates: [] };
 }
 
 function parseQuantityFromStepper(root: Element): QuantityExtraction {
-  const controls = Array.from(root.querySelectorAll("button, [role='button']"));
+  const controls = Array.from(root.querySelectorAll(INTERACTIVE_SELECTOR)).filter((control) => isElementVisible(control));
   const decrement = controls.find((control) => DECREMENT_PATTERN.test(accessibleText(control, 140)));
   const increment = controls.find((control) => INCREMENT_PATTERN.test(accessibleText(control, 140)));
   if (!decrement || !increment) {
-    return { value: null, source: null };
+    return { value: null, source: null, candidates: [] };
   }
   const scope = smallestCommonAncestor(decrement, increment, root);
   const values = Array.from(scope.querySelectorAll("input, select, [aria-valuenow], [aria-label], span, div"))
@@ -762,7 +964,7 @@ function parseQuantityFromStepper(root: Element): QuantityExtraction {
     .find((quantity) => quantity.value !== null);
   return values?.value !== null && values?.value !== undefined
     ? { ...values, source: `stepper:${values.source}` }
-    : { value: null, source: null };
+    : { value: null, source: null, candidates: [] };
 }
 
 function quantitySourceForElement(element: Element): string {
@@ -822,13 +1024,19 @@ function priceCandidatesFromElement(element: Element): number[] {
   if (contentPrice !== null && !PRICE_CONTEXT_EXCLUSION.test(accessibleText(element, 120))) {
     return [contentPrice];
   }
+  const split = parseSplitPrice(element);
+  if (split !== null) {
+    return [split];
+  }
   const label = accessibleText(element, 180);
+  if (isPartialDollarFragment(element, label)) {
+    return [];
+  }
   const currencyPrices = parseCurrencyPrices(label);
   if (currencyPrices.length > 0) {
     return currencyPrices;
   }
-  const split = parseSplitPrice(element);
-  return split === null ? [] : [split];
+  return [];
 }
 
 function parseCurrencyPrices(value: string): number[] {
@@ -845,7 +1053,7 @@ function parseCurrencyPrices(value: string): number[] {
 }
 
 function parseSplitPrice(element: Element): number | null {
-  const fragments = Array.from(element.children)
+  const fragments = Array.from(element.querySelectorAll("*"))
     .map((child) => sanitizeText(child.textContent ?? "", 20))
     .filter(Boolean);
   const dollarFragment = fragments.find((fragment) => /^\$\s*\d{1,4}$/.test(fragment));
@@ -856,6 +1064,13 @@ function parseSplitPrice(element: Element): number | null {
   const dollars = Number(dollarFragment.replace(/[^0-9]/g, ""));
   const cents = Number(centsFragment);
   return Number.isFinite(dollars) && Number.isInteger(cents) ? roundMoney(dollars + cents / 100) : null;
+}
+
+function isPartialDollarFragment(element: Element, label: string): boolean {
+  if (!/^\$\s*\d{1,4}$/.test(label)) {
+    return false;
+  }
+  return Boolean(element.parentElement && parseSplitPrice(element.parentElement) !== null);
 }
 
 function priceSourceForElement(element: Element, selector: string): string {
@@ -908,8 +1123,12 @@ function extractCartSummary(root: ParentNode): SummaryExtraction {
       parsedItemCount: itemCount,
       parsedSubtotal: subtotal.value,
       subtotalSource: subtotal.source,
+      subtotalRowLabel: subtotal.rowLabel,
+      subtotalCurrencyCandidates: subtotal.candidates,
+      itemCountSource: itemCount === null ? null : "subtotal parenthetical item count",
       estimatedTotal: estimatedTotal.value,
-      estimatedTotalSource: estimatedTotal.source
+      estimatedTotalSource: estimatedTotal.source,
+      estimatedTotalCurrencyCandidates: estimatedTotal.candidates
     }
   };
 }
@@ -918,16 +1137,21 @@ function findSummaryCurrency(
   root: ParentNode,
   selectors: string[],
   labelPattern: "subtotal" | "estimated total"
-): { value: number | null; source: string | null } {
+): { value: number | null; source: string | null; rowLabel: string | null; candidates: number[] } {
   for (const selector of selectors) {
     for (const element of Array.from(root.querySelectorAll(selector))) {
       const label = accessibleText(element, 200);
       if (!new RegExp(labelPattern.replace(" ", "\\s+"), "i").test(label)) {
         continue;
       }
-      const prices = parseCurrencyPrices(label);
+      const prices = summaryCurrencyCandidates(element);
       if (prices.length > 0) {
-        return { value: prices[prices.length - 1] ?? null, source: `${labelPattern}:${selector}` };
+        return {
+          value: prices[prices.length - 1] ?? null,
+          source: `${labelPattern}:${selector}`,
+          rowLabel: summaryRowLabel(element),
+          candidates: prices
+        };
       }
     }
   }
@@ -935,15 +1159,39 @@ function findSummaryCurrency(
     new RegExp(labelPattern.replace(" ", "\\s+"), "i").test(ownAccessibleText(element, 200))
   );
   for (const element of candidates) {
-    if (labelPattern === "subtotal" && /\b(?:estimated\s+total|fee|tax|savings)\b/i.test(accessibleText(element, 200))) {
+    const rowLabel = summaryRowLabel(element);
+    if (labelPattern === "subtotal" && /\b(?:estimated\s+total|fee|tax|savings)\b/i.test(rowLabel)) {
       continue;
     }
-    const prices = parseCurrencyPrices(accessibleText(element, 200));
+    const prices = summaryCurrencyCandidates(element);
     if (prices.length > 0) {
-      return { value: prices[prices.length - 1] ?? null, source: `${labelPattern}:visible-row` };
+      return {
+        value: prices[prices.length - 1] ?? null,
+        source: `${labelPattern}:visible-row`,
+        rowLabel,
+        candidates: prices
+      };
     }
   }
-  return { value: null, source: null };
+  return { value: null, source: null, rowLabel: null, candidates: [] };
+}
+
+function summaryCurrencyCandidates(element: Element): number[] {
+  const direct = priceCandidatesFromElement(element);
+  if (direct.length > 0) {
+    return direct;
+  }
+  return uniqueMoney([
+    ...parseCurrencyPrices(accessibleText(element, 240)),
+    ...Array.from(element.querySelectorAll("*")).flatMap((child) => priceCandidatesFromElement(child))
+  ]);
+}
+
+function summaryRowLabel(element: Element): string {
+  return sanitizeText(
+    ownAccessibleText(element, 120).replace(CURRENCY_PATTERN, " ").replace(/\(\d{1,3}\s+items?\)/gi, " "),
+    120
+  );
 }
 
 function findSummaryItemCount(root: ParentNode): number | null {
@@ -968,7 +1216,11 @@ function findSummaryItemCount(root: ParentNode): number | null {
 
 function collectProductLinks(root: ParentNode, pageUrl = "https://www.walmart.com/cart"): ProductLinkInfo[] {
   const links: ProductLinkInfo[] = [];
-  for (const anchor of Array.from(root.querySelectorAll("a[href*='/ip/']"))) {
+  const anchors = [
+    ...(isElementNode(root) && root.matches("a[href*='/ip/']") ? [root] : []),
+    ...Array.from(root.querySelectorAll("a[href*='/ip/']"))
+  ];
+  for (const anchor of anchors) {
     const rawHref = anchor.getAttribute("href");
     if (!rawHref) {
       continue;
@@ -986,11 +1238,18 @@ function collectProductLinks(root: ParentNode, pageUrl = "https://www.walmart.co
   return links;
 }
 
+function isElementNode(node: ParentNode): node is Element {
+  return typeof (node as Element).matches === "function";
+}
+
 function firstProductLink(root: ParentNode, pageUrl = "https://www.walmart.com/cart"): ProductLinkInfo | null {
   return collectProductLinks(root, pageUrl)[0] ?? null;
 }
 
 function exclusionReason(element: Element): CartItemRejectionReason | null {
+  if (!isElementVisible(element)) {
+    return "hidden or inactive";
+  }
   if (hasExcludedAncestor(element, isSummaryElement)) {
     return "excluded summary";
   }
@@ -999,6 +1258,9 @@ function exclusionReason(element: Element): CartItemRejectionReason | null {
   }
   if (hasExcludedAncestor(element, isPromotionalElement)) {
     return "excluded promotion";
+  }
+  if (hasExcludedAncestor(element, isSavedForLaterElement)) {
+    return "excluded saved for later";
   }
   return null;
 }
@@ -1025,6 +1287,10 @@ function isPromotionalElement(element: Element): boolean {
   return element.matches(PROMOTION_SELECTOR) || PROMOTION_TEXT_PATTERN.test(ownAccessibleText(element, 220));
 }
 
+function isSavedForLaterElement(element: Element): boolean {
+  return element.matches(SAVED_FOR_LATER_SELECTOR) || SAVED_FOR_LATER_TEXT_PATTERN.test(ownAccessibleText(element, 220));
+}
+
 function isSummaryElement(element: Element): boolean {
   return element.matches(SUMMARY_SELECTOR) && !element.matches(EXPLICIT_CART_LINE_SELECTOR);
 }
@@ -1040,6 +1306,185 @@ function incrementExclusion(diagnostics: WalmartCartParserDiagnostics, reason: C
   if (reason === "excluded promotion") {
     diagnostics.promotionalPanelsExcluded += 1;
   }
+}
+
+function isInsideAuthoritativeActiveCartContainer(element: Element): boolean {
+  return isElementVisible(element) &&
+    uniqueProductIdentityCount(collectProductLinks(element)) <= 1 &&
+    !hasExcludedAncestor(element, isRecommendationElement) &&
+    !hasExcludedAncestor(element, isPromotionalElement) &&
+    !hasExcludedAncestor(element, isSavedForLaterElement) &&
+    !hasExcludedAncestor(element, isSummaryElement);
+}
+
+function isElementVisible(element: Element): boolean {
+  let current: Element | null = element;
+  for (let depth = 0; current && depth < 12; depth += 1) {
+    const hiddenAttribute = current.getAttribute("hidden");
+    const ariaHidden = current.getAttribute("aria-hidden");
+    const style = current.getAttribute("style") ?? "";
+    const type = current.getAttribute("type");
+    if (
+      hiddenAttribute !== null ||
+      ariaHidden === "true" ||
+      /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0/i.test(style) ||
+      (current.tagName.toLowerCase() === "input" && type === "hidden")
+    ) {
+      return false;
+    }
+    if (isDocumentBoundary(current)) {
+      break;
+    }
+    current = current.parentElement;
+  }
+  return true;
+}
+
+function rootSelectionReason(signals: CartRootSignals, score: number): string {
+  if (!signals.visible) {
+    return "hidden or inactive";
+  }
+  if (!signals.insideAuthoritativeActiveCartContainer) {
+    return "outside authoritative active cart container";
+  }
+  if (signals.uniqueProductIdentitiesInRoot !== 1) {
+    return "root does not contain exactly one active-cart product identity";
+  }
+  if (signals.price.value === null) {
+    return "missing item-local price";
+  }
+  if (!signals.hasRemoveControl && !signals.hasSaveForLaterControl) {
+    return "missing active-cart action control";
+  }
+  if (signals.quantity.value === null && !(signals.hasDecrementControl && signals.hasIncrementControl)) {
+    return "missing quantity stepper";
+  }
+  return `active cart root score ${score}`;
+}
+
+function recordExcludedProductDiagnostics(
+  diagnostics: WalmartCartParserDiagnostics,
+  element: Element,
+  pageUrl: string | undefined,
+  reason: CartItemRejectionReason
+): void {
+  if (diagnostics.excludedProductSamples.length >= 12) {
+    return;
+  }
+  const link = firstProductLink(element, pageUrl);
+  if (!link) {
+    return;
+  }
+  const signals = cartRootSignals(element, pageUrl, "excluded-product");
+  diagnostics.excludedProductSamples.push({
+    itemId: link.itemId,
+    canonicalProductPath: productPath(link.canonicalUrl),
+    normalizedTitle:
+      normalizeCartProductTitle(
+        firstText(element, TITLE_SELECTORS, 220) || text(link.element, 220) || text(element, 220)
+      ) || null,
+    rejectionReason: reason,
+    visible: isElementVisible(element),
+    sectionAncestry: sectionAncestry(element),
+    hasRemoveControl: signals.hasRemoveControl,
+    hasSaveForLaterControl: signals.hasSaveForLaterControl,
+    hasDecrementControl: signals.hasDecrementControl,
+    hasIncrementControl: signals.hasIncrementControl,
+    quantityCandidates: signals.quantity.candidates,
+    priceCandidates: signals.price.candidates,
+    ancestorLadder: ancestorLadderForElement(link.element, pageUrl, null, reason)
+  });
+}
+
+function ancestorLadderForElement(
+  element: Element,
+  pageUrl: string | undefined,
+  selectedRoot: Element | null,
+  reason: string | null
+): WalmartCartAncestorDiagnostic[] {
+  const ladder: WalmartCartAncestorDiagnostic[] = [];
+  let current: Element | null = element;
+  for (let level = 0; current && level < 10; level += 1) {
+    const signals = cartRootSignals(current, pageUrl, `ancestor-level-${level}`);
+    const ids = collectProductLinks(current, pageUrl).map((link) => link.itemId);
+    ladder.push({
+      level,
+      tagName: current.tagName.toLowerCase(),
+      role: nullableText(current.getAttribute("role"), 40),
+      safeAttributes: safeAttributeSnapshot(current),
+      visible: isElementVisible(current),
+      boundingBox: safeBoundingBox(current),
+      itemIds: Array.from(new Set(ids)),
+      hasTitle:
+        Boolean(firstText(current, TITLE_SELECTORS, 220)) ||
+        Boolean(nullableText(current.getAttribute("data-title"), 220)),
+      hasPriceLikeContent: signals.price.candidates.length > 0,
+      currencyCandidates: signals.price.candidates,
+      hasRemoveControl: signals.hasRemoveControl,
+      hasSaveForLaterControl: signals.hasSaveForLaterControl,
+      hasDecrementControl: signals.hasDecrementControl,
+      hasIncrementControl: signals.hasIncrementControl,
+      quantityCandidates: signals.quantity.candidates,
+      sectionHeading: nearestSectionHeading(current),
+      insideAuthoritativeActiveCartContainer: signals.insideAuthoritativeActiveCartContainer,
+      parserScore: signals.parserScore,
+      selected: current === selectedRoot,
+      reason: current === selectedRoot ? reason : signals.selectedRootReason
+    });
+    if (isDocumentBoundary(current)) {
+      break;
+    }
+    current = current.parentElement;
+  }
+  return ladder;
+}
+
+function safeAttributeSnapshot(element: Element): Record<string, string> {
+  const allowed = ["data-testid", "data-automation-id", "data-item-id", "aria-label"];
+  const snapshot: Record<string, string> = {};
+  for (const name of allowed) {
+    const value = nullableText(element.getAttribute(name), 80);
+    if (value) {
+      snapshot[name] = value;
+    }
+  }
+  return snapshot;
+}
+
+function safeBoundingBox(element: Element): { width: number; height: number } {
+  if (typeof element.getBoundingClientRect !== "function") {
+    return { width: 0, height: 0 };
+  }
+  const box = element.getBoundingClientRect();
+  return {
+    width: Math.max(0, Math.round(box.width)),
+    height: Math.max(0, Math.round(box.height))
+  };
+}
+
+function sectionAncestry(element: Element): string[] {
+  const ancestry: string[] = [];
+  let current: Element | null = element;
+  for (let depth = 0; current && depth < 8; depth += 1) {
+    const heading = nearestSectionHeading(current);
+    if (heading && !ancestry.includes(heading)) {
+      ancestry.push(heading);
+    }
+    if (isDocumentBoundary(current)) {
+      break;
+    }
+    current = current.parentElement;
+  }
+  return ancestry.slice(0, 6);
+}
+
+function nearestSectionHeading(element: Element): string | null {
+  const labeled = nullableText(element.getAttribute("aria-label"), 80);
+  if (labeled) {
+    return labeled;
+  }
+  const heading = element.querySelector("h1,h2,h3,[role='heading']");
+  return nullableText(heading?.textContent ?? null, 80);
 }
 
 function firstText(root: Element, selectors: string[], maxLength: number): string {
@@ -1196,12 +1641,17 @@ function emptyDiagnostics(root: ParentNode): WalmartCartParserDiagnostics {
       number
     >,
     samples: [],
+    excludedProductSamples: [],
     summary: {
       parsedItemCount: null,
       parsedSubtotal: null,
       subtotalSource: null,
+      subtotalRowLabel: null,
+      subtotalCurrencyCandidates: [],
+      itemCountSource: null,
       estimatedTotal: null,
-      estimatedTotalSource: null
+      estimatedTotalSource: null,
+      estimatedTotalCurrencyCandidates: []
     }
   };
 }

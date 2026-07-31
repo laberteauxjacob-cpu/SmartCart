@@ -1,5 +1,5 @@
 import react from "@vitejs/plugin-react";
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { build as viteBuild, defineConfig } from "vite";
 
@@ -28,6 +28,7 @@ function classicContentScriptsPlugin(mode: string) {
         outputFile: "content/runtime.js",
         buildIdentity
       });
+      validateDistBuildIdentity(buildIdentity);
     }
   };
 }
@@ -75,6 +76,49 @@ function loadBuildIdentity(mode: string): Record<string, string> {
       buildMode: mode
     };
   }
+}
+
+function validateDistBuildIdentity(buildIdentity: Record<string, string>) {
+  const distDir = resolve(__dirname, "dist");
+  const requiredFiles = ["content/bootstrap.js", "content/runtime.js"];
+  for (const file of requiredFiles) {
+    const source = readFileSync(resolve(distDir, file), "utf8");
+    assertContainsBuildIdentity(source, buildIdentity, file);
+  }
+
+  const jsFiles = listDistJavaScriptFiles(distDir);
+  const allSource = jsFiles.map((file) => readFileSync(file, "utf8")).join("\n");
+  assertContainsBuildIdentity(allSource, buildIdentity, "extension dist");
+  const commitValues = new Set(
+    Array.from(allSource.matchAll(/commit["']?\s*:\s*["']([0-9a-f]{7,40})["']/gi)).map((match) => match[1])
+  );
+  commitValues.delete("unknown");
+  if (commitValues.size !== 1 || !commitValues.has(buildIdentity.commit)) {
+    throw new Error(
+      `SmartCart extension build identity mismatch: expected only ${buildIdentity.commit}, found ${
+        Array.from(commitValues).join(", ") || "none"
+      }.`
+    );
+  }
+}
+
+function assertContainsBuildIdentity(source: string, buildIdentity: Record<string, string>, label: string) {
+  for (const field of ["commit", "buildTime", "extensionVersion", "buildMode"]) {
+    if (!source.includes(String(buildIdentity[field]))) {
+      throw new Error(`SmartCart ${label} is missing build identity field ${field}=${buildIdentity[field]}.`);
+    }
+  }
+}
+
+function listDistJavaScriptFiles(rootDir: string): string[] {
+  return readdirSync(rootDir).flatMap((entry) => {
+    const absolute = resolve(rootDir, entry);
+    const stats = statSync(absolute);
+    if (stats.isDirectory()) {
+      return listDistJavaScriptFiles(absolute);
+    }
+    return absolute.endsWith(".js") ? [absolute] : [];
+  });
 }
 
 export default defineConfig(({ mode }) => ({

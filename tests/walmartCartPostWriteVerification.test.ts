@@ -21,6 +21,7 @@ import {
   walmartLiveBreadCartStoreUnavailableFixtureHtml,
   walmartLiveOnionCartFixtureHtml,
   walmartLiveOnionCartRemoveOnlyFixtureHtml,
+  walmartLiveOnionSiblingBranchCartFixtureHtml,
   walmartPhoenixSearchStoreFixtureHtml
 } from "../packages/test-fixtures/src/index.js";
 
@@ -90,7 +91,7 @@ describe("Walmart post-write cart verification", () => {
     const onionSample = extraction.diagnostics.samples.find((sample) => sample.itemId === "10447842");
     expect(onionSample).toMatchObject({
       accepted: true,
-      chosenRootStrategy: "cart-action-ancestor",
+      chosenRootStrategy: "product-identity-lca",
       uniqueProductIdentitiesInRoot: 1,
       hasRemoveControl: true,
       hasSaveForLaterControl: true,
@@ -127,14 +128,90 @@ describe("Walmart post-write cart verification", () => {
 
   it("deduplicates onion links and excludes recommendation products from real-cart samples", () => {
     const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionCartFixtureHtml));
-    const diagnosticsText = JSON.stringify(extraction.diagnostics);
 
     expect(extraction.snapshot.items.map((item) => item.itemId)).toEqual(["10447842"]);
     expect(extraction.diagnostics.actualCartItemRootCount).toBe(1);
     expect(extraction.diagnostics.recommendationCardCountExcluded).toBeGreaterThan(0);
-    expect(diagnosticsText).not.toContain("19994265476");
-    expect(diagnosticsText).not.toContain("Pokemon TCG");
-    expect(diagnosticsText).not.toContain("9101");
+    expect(extraction.diagnostics.samples.map((sample) => sample.itemId)).toEqual(["10447842"]);
+    expect(extraction.diagnostics.samples.map((sample) => sample.normalizedTitle)).toEqual([
+      "Fresh Yellow Onions, 3 lb Bag"
+    ]);
+  });
+
+  it("resolves a live-shaped onion card across sibling identity, price, action, and quantity branches", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionSiblingBranchCartFixtureHtml));
+    const onionSample = extraction.diagnostics.samples.find((sample) => sample.itemId === "10447842");
+    const productBranchLevel = onionSample?.ancestorLadder.find(
+      (level) => level.safeAttributes["data-testid"] === "cart-product-identity-branch"
+    );
+    const selectedLevel = onionSample?.ancestorLadder.find((level) => level.selected);
+
+    expect(extraction.snapshot.items).toHaveLength(1);
+    expect(extraction.snapshot.items[0]).toMatchObject({
+      itemId: "10447842",
+      title: "Fresh Yellow Onions, 3 lb Bag",
+      quantity: 1,
+      unitPrice: 3.44,
+      lineTotal: 3.44
+    });
+    expect(extraction.snapshot.itemCount).toBe(1);
+    expect(extraction.snapshot.subtotal).toBe(3.44);
+    expect(extraction.diagnostics.acceptedCartItemCount).toBe(1);
+    expect(onionSample).toMatchObject({
+      accepted: true,
+      chosenRootStrategy: "product-identity-lca",
+      hasRemoveControl: true,
+      hasSaveForLaterControl: true,
+      hasDecrementControl: true,
+      hasIncrementControl: true,
+      parsedPrice: 3.44,
+      parsedQuantity: 1,
+      insideAuthoritativeActiveCartContainer: true
+    });
+    expect(productBranchLevel).toMatchObject({
+      hasPriceLikeContent: false,
+      hasRemoveControl: false,
+      selected: false
+    });
+    expect(selectedLevel).toMatchObject({
+      safeAttributes: { "data-testid": "cart-card" },
+      currencyCandidates: [3.44],
+      quantityCandidates: [1],
+      itemIds: ["10447842"]
+    });
+  });
+
+  it("excludes saved-for-later and hidden Pokemon products even when they expose Remove controls and prices", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionSiblingBranchCartFixtureHtml));
+    const pokemonDiagnostics = extraction.diagnostics.excludedProductSamples.filter(
+      (sample) => sample.itemId === "19994265476"
+    );
+
+    expect(extraction.snapshot.items.map((item) => item.itemId)).toEqual(["10447842"]);
+    expect(extraction.diagnostics.samples.map((sample) => sample.itemId)).toEqual(["10447842"]);
+    expect(extraction.diagnostics.samples.map((sample) => sample.normalizedTitle)).toEqual([
+      "Fresh Yellow Onions, 3 lb Bag"
+    ]);
+    expect(pokemonDiagnostics.length).toBeGreaterThan(0);
+    expect(pokemonDiagnostics.some((sample) => sample.rejectionReason === "excluded saved for later")).toBe(true);
+    expect(pokemonDiagnostics.some((sample) => sample.rejectionReason === "hidden or inactive")).toBe(true);
+    expect(JSON.stringify(pokemonDiagnostics)).toContain("Saved for later");
+  });
+
+  it("parses sibling-branch split subtotal while keeping fees and estimated total separate", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionSiblingBranchCartFixtureHtml));
+
+    expect(extraction.snapshot.itemCount).toBe(1);
+    expect(extraction.snapshot.subtotal).toBe(3.44);
+    expect(extraction.diagnostics.summary).toMatchObject({
+      parsedItemCount: 1,
+      parsedSubtotal: 3.44,
+      subtotalCurrencyCandidates: [3.44],
+      estimatedTotal: 10.43,
+      estimatedTotalCurrencyCandidates: [10.43]
+    });
+    expect(extraction.diagnostics.summary.subtotalCurrencyCandidates).not.toContain(6.99);
+    expect(extraction.diagnostics.summary.subtotalCurrencyCandidates).not.toContain(10.43);
   });
 
   it("accepts a real cart item with Remove and quantity stepper even when Save for later is omitted", () => {

@@ -657,6 +657,95 @@ export const walmartLiveOnionCartRemoveOnlyFixtureHtml = `
   </body>
 </html>`;
 
+export const walmartLiveOnionSiblingBranchCartFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <h1>Cart (1 item)</h1>
+      <section data-testid="active-cart-items" aria-label="Cart items">
+        <article data-testid="cart-card" aria-label="Fresh Yellow Onions, 3 lb Bag">
+          <div data-testid="cart-product-identity-branch">
+            <a href="/ip/seort/10447842?athbdg=L1200">
+              <img alt="Fresh Yellow Onions, 3 lb Bag" />
+            </a>
+            <a href="/ip/Fresh-Yellow-Onions-3-lb-Bag/10447842" data-testid="cart-item-title">
+              <span>Fresh Yellow Onions, 3 lb Bag</span>
+            </a>
+          </div>
+          <div data-testid="cart-price-branch">
+            <div aria-label="current price $3.44">
+              <span class="price-characteristic">$3</span>
+              <span class="price-mantissa">44</span>
+            </div>
+            <span data-testid="unit-price">7.2 cents/oz</span>
+          </div>
+          <div data-testid="cart-actions-branch">
+            <a role="button" href="#remove-onion" aria-label="Remove Fresh Yellow Onions, 3 lb Bag">Remove</a>
+            <a role="button" href="#save-onion" aria-label="Save for later Fresh Yellow Onions, 3 lb Bag">Save for later</a>
+          </div>
+          <div data-testid="quantity-stepper" aria-label="Quantity controls">
+            <div role="button" aria-label="Remove one Fresh Yellow Onions, 3 lb Bag">-</div>
+            <span aria-label="Quantity 1">1</span>
+            <div role="button" aria-label="Add one Fresh Yellow Onions, 3 lb Bag">+</div>
+          </div>
+        </article>
+      </section>
+
+      <section data-testid="saved-for-later" aria-label="Saved for later">
+        <h2>Saved for later</h2>
+        <article data-testid="saved-item-card">
+          <a href="/ip/Pokemon-TCG-Lumiose-City-Mini-Tin-Display-10-Mini-Tins/19994265476">
+            <span>Pokemon TCG: Lumiose City Mini Tin Display</span>
+          </a>
+          <div aria-label="current price $259.40">$259.40</div>
+          <a role="button" href="#remove-pokemon" aria-label="Remove Pokemon TCG: Lumiose City Mini Tin Display">Remove</a>
+        </article>
+      </section>
+
+      <section data-testid="stale-spa-tree" hidden>
+        <article>
+          <a href="/ip/Pokemon-TCG-Lumiose-City-Mini-Tin-Display-10-Mini-Tins/19994265476">
+            <span>Pokemon TCG: Lumiose City Mini Tin Display</span>
+          </a>
+          <div aria-label="current price $159.99">$159.99</div>
+          <button>Remove</button>
+        </article>
+      </section>
+
+      <section data-testid="usuals-carousel" aria-label="Don't forget your usuals">
+        <h2>Don't forget your usuals</h2>
+        <article data-testid="item-card">
+          <a href="/ip/Great-Value-Tortilla-Chips-13-oz/9101">
+            <span>Great Value Tortilla Chips, 13 oz</span>
+          </a>
+          <div data-testid="item-price">$2.24</div>
+          <button>Add</button>
+        </article>
+      </section>
+
+      <aside data-testid="checkout-summary">
+        <div data-testid="subtotal-row">
+          <span>Subtotal</span>
+          <span>(1 item)</span>
+          <span>
+            <span>$3</span>
+            <span>44</span>
+          </span>
+        </div>
+        <div>Pickup below-$35-order minimum fee $6.99</div>
+        <div data-testid="estimated-total-row">
+          <span>Estimated total</span>
+          <span>
+            <span>$10</span>
+            <span>43</span>
+          </span>
+        </div>
+      </aside>
+    </main>
+  </body>
+</html>`;
+
 export const walmartLoginFixtureHtml = `
 <!doctype html>
 <html>

@@ -33,7 +33,7 @@
     };
     runtimeGlobal[GLOBAL_KEY] = state;
   } else {
-    state.buildIdentity = sanitizeBuildIdentity(state.buildIdentity || BUILD_IDENTITY);
+    state.buildIdentity = sanitizeBuildIdentity(BUILD_IDENTITY);
     updateLocationFields(state);
   }
 
@@ -99,6 +99,7 @@
       };
     }
     if (isRuntimeReady()) {
+      updateRuntimeBuildIdentity();
       return { ok: true, runtimeStatus: "ready", documentId: state.documentId };
     }
     state.runtimeStatus = "loading";
@@ -110,6 +111,7 @@
       .then(function () {
         state.runtimeStatus = "ready";
         state.runtimeErrorCode = null;
+        updateRuntimeBuildIdentity();
         return { ok: true, runtimeStatus: "ready", documentId: state.documentId };
       })
       .catch(function (error) {
@@ -127,12 +129,15 @@
 
   function makePingResponse() {
     updateLocationFields(state);
+    updateRuntimeBuildIdentity();
     return {
       type: "SMARTCART_PING_RESPONSE",
       ready: isRuntimeReady(),
       extensionCommit: sanitizeBuildField(state.buildIdentity.commit),
       extensionVersion: sanitizeBuildField(state.buildIdentity.extensionVersion),
       buildIdentity: sanitizeBuildIdentity(state.buildIdentity),
+      bootstrapBuildIdentity: sanitizeBuildIdentity(BUILD_IDENTITY),
+      runtimeBuildIdentity: state.runtimeBuildIdentity ? sanitizeBuildIdentity(state.runtimeBuildIdentity) : null,
       documentId: state.documentId,
       currentUrl: state.currentUrl,
       pageType: getPageType(),
@@ -152,6 +157,12 @@
         state.runtimeStatus === "ready" &&
         typeof runtimeGlobal[RUNTIME_KEY].handleSmartCartContentMessage === "function"
     );
+  }
+
+  function updateRuntimeBuildIdentity() {
+    if (runtimeGlobal[RUNTIME_KEY] && runtimeGlobal[RUNTIME_KEY].buildIdentity) {
+      state.runtimeBuildIdentity = sanitizeBuildIdentity(runtimeGlobal[RUNTIME_KEY].buildIdentity);
+    }
   }
 
   function getPageType() {

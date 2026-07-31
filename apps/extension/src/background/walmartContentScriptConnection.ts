@@ -121,6 +121,8 @@ export interface ContentScriptPingResponse {
   extensionCommit: string;
   extensionVersion: string;
   buildIdentity?: SmartCartBuildIdentity;
+  bootstrapBuildIdentity?: SmartCartBuildIdentity | null;
+  runtimeBuildIdentity?: SmartCartBuildIdentity | null;
   documentId: string;
   currentUrl: string | null;
   pageType: WalmartPageType;
@@ -161,6 +163,8 @@ export interface ConnectorDiagnostics {
   validatedUrlPath: string | null;
   extensionBuild: SmartCartBuildIdentity;
   contentScriptBuild: SmartCartBuildIdentity | null;
+  bootstrapBuild: SmartCartBuildIdentity | null;
+  runtimeBuild: SmartCartBuildIdentity | null;
   permissionPreflight: PermissionPreflight | null;
   stateMachine: ConnectorStageRecord[];
   initialPingTarget: {
@@ -757,6 +761,11 @@ function validatePingForTab(
   if (!contentBuildMatchesExtension(contentBuild, deps.buildIdentity)) {
     fail(context, "CONTENT_SCRIPT_BUILD_MISMATCH", userMessageForConnectorCode("CONTENT_SCRIPT_BUILD_MISMATCH"), deps, ping);
   }
+  for (const contextBuild of [ping.bootstrapBuildIdentity, ping.runtimeBuildIdentity]) {
+    if (contextBuild && !contentBuildMatchesExtension(contextBuild, deps.buildIdentity)) {
+      fail(context, "CONTENT_SCRIPT_BUILD_MISMATCH", userMessageForConnectorCode("CONTENT_SCRIPT_BUILD_MISMATCH"), deps, ping);
+    }
+  }
   if (!ping.listenerRegistered || ping.bootstrapStatus === "failed") {
     fail(context, "BOOTSTRAP_PING_FAILED", userMessageForConnectorCode("BOOTSTRAP_PING_FAILED"), deps, ping);
   }
@@ -805,6 +814,8 @@ function makeDiagnostics(
     validatedUrlPath: sanitizeWalmartUrlPath(context.tabUrl),
     extensionBuild: sanitizeBuildIdentity(deps.buildIdentity),
     contentScriptBuild: context.contentScriptBuild ? sanitizeBuildIdentity(context.contentScriptBuild) : null,
+    bootstrapBuild: ping?.bootstrapBuildIdentity ? sanitizeBuildIdentity(ping.bootstrapBuildIdentity) : null,
+    runtimeBuild: ping?.runtimeBuildIdentity ? sanitizeBuildIdentity(ping.runtimeBuildIdentity) : null,
     permissionPreflight: context.permissionPreflight,
     stateMachine: [...context.records],
     initialPingTarget: context.initialPingTarget,

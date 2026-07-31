@@ -197,11 +197,25 @@ export function App() {
     return Math.round((proposal.budget - proposal.estimatedSubtotal) * 100) / 100;
   }, [proposal]);
 
+  const connectorBuildMismatch = useMemo(() => {
+    const diagnostics = walmartStatus.connectorDiagnostics ?? connectorTestResult?.connectorDiagnostics;
+    if (!diagnostics) {
+      return false;
+    }
+    return (
+      buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, diagnostics.extensionBuild) ||
+      buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, diagnostics.contentScriptBuild) ||
+      buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, diagnostics.bootstrapBuild) ||
+      buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, diagnostics.runtimeBuild)
+    );
+  }, [connectorTestResult?.connectorDiagnostics, walmartStatus.connectorDiagnostics]);
+
   const buildMismatch = useMemo(
     () =>
-      backendHealth.ok &&
-      buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, backendHealth.buildIdentity),
-    [backendHealth]
+      (backendHealth.ok &&
+        buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, backendHealth.buildIdentity)) ||
+      connectorBuildMismatch,
+    [backendHealth, connectorBuildMismatch]
   );
 
   const buildDiagnosticsPayload = useMemo(
@@ -917,6 +931,10 @@ export function App() {
               <dd>{EXTENSION_BUILD_IDENTITY.buildTime}</dd>
             </div>
             <div>
+              <dt>Background commit</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.extensionBuild.commit ?? "unknown"}</dd>
+            </div>
+            <div>
               <dt>Backend commit</dt>
               <dd>{backendHealth.buildIdentity?.commit ?? "unknown"}</dd>
             </div>
@@ -982,7 +1000,19 @@ export function App() {
             </div>
             <div>
               <dt>Bootstrap commit</dt>
+              <dd>
+                {walmartStatus.connectorDiagnostics?.bootstrapBuild?.commit ??
+                  walmartStatus.connectorDiagnostics?.contentScriptBuild?.commit ??
+                  "unknown"}
+              </dd>
+            </div>
+            <div>
+              <dt>Content commit</dt>
               <dd>{walmartStatus.connectorDiagnostics?.contentScriptBuild?.commit ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Runtime commit</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.runtimeBuild?.commit ?? "unknown"}</dd>
             </div>
             <div>
               <dt>Runtime initialization</dt>
@@ -1169,6 +1199,8 @@ function connectorStatusTextFromDiagnostics(diagnostics: ConnectorDiagnostics): 
     return "Walmart connector ready";
   }
   switch (diagnostics.failureCode) {
+    case "CONTENT_SCRIPT_BUILD_MISMATCH":
+      return "SmartCart build mismatch. Reload the extension and restart the backend.";
     case "HOST_PERMISSION_MISSING":
       return "Walmart access not granted";
     case "PROBE_PERMISSION_DENIED":
@@ -1215,6 +1247,8 @@ function makeConnectorDiagnosticsPayload(
           validatedUrlPath: diagnostics.validatedUrlPath,
           extensionBuild: diagnostics.extensionBuild,
           contentScriptBuild: diagnostics.contentScriptBuild,
+          bootstrapBuild: diagnostics.bootstrapBuild,
+          runtimeBuild: diagnostics.runtimeBuild,
           permissionPreflight: diagnostics.permissionPreflight,
           initialPingTarget: diagnostics.initialPingTarget,
           initialPingResult: diagnostics.initialPingResult,
