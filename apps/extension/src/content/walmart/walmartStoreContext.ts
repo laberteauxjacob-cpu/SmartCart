@@ -87,6 +87,9 @@ const PROMOTIONAL_CONTEXT_PATTERN =
   /\b(?:become\s+a\s+member|walmart\+|free\s+same-day|membership|member\s+price|recommended|sponsored|usuals)\b/i;
 
 const LOCATION_HINT = /(?:supercenter|neighborhood market|market|parkway|metro|store\s*[#0-9]|walmart|\.{2,})/i;
+const STREET_LOCATION_HINT = /\b(?:street|st|road|rd|avenue|ave|boulevard|blvd|drive|dr|lane|ln|way)\b/i;
+const GENERIC_STORE_TEXT_PATTERN =
+  /^(?:and\s+)?(?:pickup|delivery|shipping|options?|heading|change|select|selected|today|tomorrow|reservation|expired|available|fulfillment|cart|\s)+$/i;
 const TIME_WINDOW =
   /\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\s*(?:-|to|\u2013|\u2014)\s*\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b/gi;
 const TIME_WINDOW_ONCE =
@@ -523,7 +526,8 @@ function cleanupLocationText(text: string): string {
     .replace(/\b(?:pickup|delivery|deliver|shipping|ship|in\s*-?\s*store)\b/gi, " ")
     .replace(DATE_WORDS, " ")
     .replace(TIME_WINDOW, " ")
-    .replace(/\b(?:available|from|at|near|change|current|location|selected|tomorrow|today)\b/gi, " ")
+    .replace(/\b(?:available|from|at|near|change|current|location|selected|select|tomorrow|today)\b/gi, " ")
+    .replace(/\b(?:options?|heading|reservation|expired)\b/gi, " ")
     .replace(/\b(?:opens|closes|open|closed)\b\s*(?:at)?\s*\d{1,2}(?::\d{2})?\s*(?:am|pm)?/gi, " ")
     .replace(/^[-\s:;.,]+|[-\s:;.,]+$/g, " ")
     .replace(/\s+/g, " ")
@@ -538,10 +542,13 @@ function locationLooksSpecific(text: string): boolean {
   if (/^(?:in\s*-?\s*store|pickup|delivery|shipping|store|location|change|current)$/i.test(normalized)) {
     return false;
   }
+  if (GENERIC_STORE_TEXT_PATTERN.test(normalized)) {
+    return false;
+  }
   if (TIME_WINDOW_ONCE.test(normalized) || DATE_WORDS_ONCE.test(normalized)) {
     return false;
   }
-  return LOCATION_HINT.test(normalized) || normalized.split(/\s+/).length >= 3;
+  return LOCATION_HINT.test(normalized) || STREET_LOCATION_HINT.test(normalized);
 }
 
 function hasLocationLikeFulfillmentText(text: string): boolean {

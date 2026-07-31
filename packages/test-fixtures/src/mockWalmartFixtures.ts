@@ -538,6 +538,125 @@ export const walmartLiveBreadCartDeliverySelectedFixtureHtml = `
   </body>
 </html>`;
 
+export const walmartLiveOnionCartFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup">Pickup</button>
+    </header>
+    <main>
+      <section data-testid="cart-fulfillment-controls" role="tablist" aria-label="Pickup and delivery options heading">
+        <h2>Pickup and delivery options</h2>
+        <button
+          role="tab"
+          aria-selected="true"
+          data-testid="fulfillment-pickup-tab"
+          aria-label="Pickup and delivery options heading Pickup selected"
+        >
+          Pickup
+        </button>
+        <button
+          role="tab"
+          aria-selected="false"
+          data-testid="fulfillment-delivery-tab"
+          aria-label="Delivery"
+        >
+          Delivery
+        </button>
+        <p>Your pickup reservation expired.</p>
+      </section>
+
+      <section data-testid="cart-item-row" aria-label="Fresh Yellow Onions, 3 lb Bag cart item">
+        <div class="image-column">
+          <a href="/ip/seort/10447842?athbdg=L1200">
+            <img alt="Fresh Yellow Onions, 3 lb Bag" />
+          </a>
+        </div>
+        <div class="item-details">
+          <a href="/ip/seort/10447842?from=/cart" data-testid="cart-item-title">
+            <span>Fresh Yellow Onions, 3 lb Bag</span>
+          </a>
+          <a href="/ip/Fresh-Yellow-Onions-3-lb-Bag/10447842?selected=true" class="secondary-product-link">
+            View details
+          </a>
+          <div data-testid="cart-item-price" aria-label="current price $3.44">
+            <span class="price-characteristic">$3</span><span class="price-mantissa">44</span>
+          </div>
+          <span data-testid="unit-price">7.2 cents/oz</span>
+          <div data-testid="quantity-stepper" aria-label="Quantity controls">
+            <button aria-label="Remove one Fresh Yellow Onions, 3 lb Bag">-</button>
+            <span data-testid="quantity-value" aria-label="Quantity 1">1</span>
+            <button aria-label="Add one Fresh Yellow Onions, 3 lb Bag">+</button>
+          </div>
+          <button aria-label="Remove Fresh Yellow Onions, 3 lb Bag">Remove</button>
+          <button aria-label="Save for later Fresh Yellow Onions, 3 lb Bag">Save for later</button>
+        </div>
+      </section>
+
+      <section data-testid="wplus-promotion">
+        <h2>Walmart+</h2>
+        <p>Try Walmart+ and save on delivery fees.</p>
+      </section>
+
+      <section data-testid="usuals-carousel" aria-label="Don't forget your usuals">
+        <h2>Don't forget your usuals</h2>
+        <article data-testid="item-card">
+          <a href="/ip/Pokemon-TCG-Lumiose-City-Mini-Tin-Display-10-Mini-Tins/19994265476">
+            <span>Pokemon TCG: Lumiose City Mini Tin Display (10 Mini Tins)</span>
+          </a>
+          <div data-testid="item-price" aria-label="current price $259.40">$259.40</div>
+          <button aria-label="Add Pokemon TCG: Lumiose City Mini Tin Display">Add</button>
+        </article>
+      </section>
+
+      <section data-testid="more-to-consider" aria-label="More to consider">
+        <article data-testid="item-card">
+          <a href="/ip/Great-Value-Tortilla-Chips-13-oz/9101">
+            <span>Great Value Tortilla Chips, 13 oz</span>
+          </a>
+          <div data-testid="item-price">$2.24</div>
+          <button>Add</button>
+        </article>
+      </section>
+
+      <aside data-testid="cart-summary">
+        <div data-testid="cart-subtotal">
+          <span>Subtotal</span>
+          <span>(1 item)</span>
+          <span>$3.44</span>
+        </div>
+        <div>Pickup below-$35-order minimum fee $6.99</div>
+        <div data-testid="estimated-total">Estimated total $10.43</div>
+      </aside>
+    </main>
+  </body>
+</html>`;
+
+export const walmartLiveOnionCartRemoveOnlyFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <section data-testid="cart-item-row">
+        <a href="/ip/seort/10447842">
+          <span data-testid="cart-item-title">Fresh Yellow Onions, 3 lb Bag</span>
+        </a>
+        <div data-testid="cart-item-price" aria-label="current price $3.44"></div>
+        <div data-testid="quantity-stepper">
+          <button aria-label="Decrease quantity">-</button>
+          <span>1</span>
+          <button aria-label="Increase quantity">+</button>
+        </div>
+        <button>Remove</button>
+      </section>
+      <aside data-testid="cart-summary">
+        <div data-testid="cart-subtotal">Subtotal (1 item) $3.44</div>
+      </aside>
+    </main>
+  </body>
+</html>`;
+
 export const walmartLoginFixtureHtml = `
 <!doctype html>
 <html>

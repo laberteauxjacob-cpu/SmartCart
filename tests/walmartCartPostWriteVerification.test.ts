@@ -19,6 +19,8 @@ import {
   walmartLiveBreadCartDifferentStoreFixtureHtml,
   walmartLiveBreadCartFixtureHtml,
   walmartLiveBreadCartStoreUnavailableFixtureHtml,
+  walmartLiveOnionCartFixtureHtml,
+  walmartLiveOnionCartRemoveOnlyFixtureHtml,
   walmartPhoenixSearchStoreFixtureHtml
 } from "../packages/test-fixtures/src/index.js";
 
@@ -67,6 +69,93 @@ describe("Walmart post-write cart verification", () => {
     expect(JSON.stringify(extraction.diagnostics)).not.toContain("<section");
   });
 
+  it("extracts the live onion cart item by cart-semantic root, item ID, quantity, and price", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionCartFixtureHtml));
+
+    expect(extraction.snapshot.items).toHaveLength(1);
+    expect(extraction.snapshot.items[0]).toMatchObject({
+      itemId: "10447842",
+      productUrl: "https://www.walmart.com/ip/seort/10447842",
+      title: "Fresh Yellow Onions, 3 lb Bag",
+      quantity: 1,
+      unitPrice: 3.44,
+      lineTotal: 3.44
+    });
+    expect(extraction.snapshot.itemCount).toBe(1);
+    expect(extraction.snapshot.subtotal).toBe(3.44);
+    expect(extraction.diagnostics.acceptedCartItemCount).toBe(1);
+    expect(extraction.diagnostics.itemIds).toEqual(["10447842"]);
+    expect(extraction.diagnostics.normalizedTitles).toEqual(["Fresh Yellow Onions, 3 lb Bag"]);
+
+    const onionSample = extraction.diagnostics.samples.find((sample) => sample.itemId === "10447842");
+    expect(onionSample).toMatchObject({
+      accepted: true,
+      chosenRootStrategy: "cart-action-ancestor",
+      uniqueProductIdentitiesInRoot: 1,
+      hasRemoveControl: true,
+      hasSaveForLaterControl: true,
+      hasDecrementControl: true,
+      hasIncrementControl: true,
+      quantityCandidate: 1,
+      parsedQuantity: 1,
+      selectedItemPrice: 3.44,
+      parsedPrice: 3.44
+    });
+    expect(onionSample?.quantityDetectionSource).toMatch(/stepper|quantity/i);
+    expect(onionSample?.priceDetectionSource).toMatch(/price/i);
+    expect(onionSample?.priceCandidates).toContain(3.44);
+  });
+
+  it("does not confuse onion package size, unit price, fees, or estimated total with cart values", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionCartFixtureHtml));
+
+    expect(extraction.snapshot.items[0]?.quantity).toBe(1);
+    expect(extraction.snapshot.items[0]?.quantity).not.toBe(3);
+    expect(extraction.snapshot.items[0]?.unitPrice).toBe(3.44);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(7.2);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(6.99);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(10.43);
+    expect(extraction.snapshot.subtotal).toBe(3.44);
+    expect(extraction.snapshot.subtotal).not.toBe(1);
+    expect(extraction.diagnostics.summary).toMatchObject({
+      parsedItemCount: 1,
+      parsedSubtotal: 3.44,
+      estimatedTotal: 10.43
+    });
+    expect(extraction.diagnostics.summary.subtotalSource).toMatch(/subtotal/i);
+  });
+
+  it("deduplicates onion links and excludes recommendation products from real-cart samples", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionCartFixtureHtml));
+    const diagnosticsText = JSON.stringify(extraction.diagnostics);
+
+    expect(extraction.snapshot.items.map((item) => item.itemId)).toEqual(["10447842"]);
+    expect(extraction.diagnostics.actualCartItemRootCount).toBe(1);
+    expect(extraction.diagnostics.recommendationCardCountExcluded).toBeGreaterThan(0);
+    expect(diagnosticsText).not.toContain("19994265476");
+    expect(diagnosticsText).not.toContain("Pokemon TCG");
+    expect(diagnosticsText).not.toContain("9101");
+  });
+
+  it("accepts a real cart item with Remove and quantity stepper even when Save for later is omitted", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionCartRemoveOnlyFixtureHtml));
+
+    expect(extraction.snapshot.items).toHaveLength(1);
+    expect(extraction.snapshot.items[0]).toMatchObject({
+      itemId: "10447842",
+      title: "Fresh Yellow Onions, 3 lb Bag",
+      quantity: 1,
+      unitPrice: 3.44
+    });
+    expect(extraction.diagnostics.samples[0]).toMatchObject({
+      hasRemoveControl: true,
+      hasSaveForLaterControl: false,
+      hasDecrementControl: true,
+      hasIncrementControl: true,
+      accepted: true
+    });
+  });
+
   it("does not interpret Walmart+ same-day promotional copy or an unselected Delivery tab as fulfillment delivery", () => {
     const context = retailerContextFromFixture(walmartLiveBreadCartFixtureHtml, "cart-doc", "cart");
 
@@ -90,6 +179,17 @@ describe("Walmart post-write cart verification", () => {
     expect(cartContext.fulfillmentMode).toBe("unknown");
     expect(verification.status).toBe("STORE_CONTEXT_TEMPORARILY_UNAVAILABLE");
     expect(verification.observedStore).toBeNull();
+  });
+
+  it("rejects generic pickup options heading residue as a cart store name while preserving pickup mode", () => {
+    const context = retailerContextFromFixture(walmartLiveOnionCartFixtureHtml, "cart-doc", "cart");
+
+    expect(context.fulfillmentMode).toBe("pickup");
+    expect(context.selectedStoreText).toBeNull();
+    expect(context.selectedStoreConfirmed).toBe(false);
+    expect(context.storeContext).toBeNull();
+    expect(context.diagnostic).toBe("STORE_LOCATION_NOT_VISIBLE");
+    expect(JSON.stringify(context)).not.toContain("and options heading");
   });
 
   it("does not make an exact item write fail when cart-page store context is unavailable", async () => {
@@ -190,6 +290,36 @@ describe("Walmart post-write cart verification", () => {
       expect(analysis.diagnostics.itemIds).toEqual(["10315752"]);
       expect(analysis.diagnostics.selectedFulfillmentMode).toBe("pickup");
       });
+  });
+
+  it("analyzes the live onion cart fixture read-only with no cart-control invocation", () => {
+    const html = walmartLiveOnionCartFixtureHtml.replace(
+      "</aside>",
+      "<button id=\"checkout\">Checkout</button></aside>"
+    );
+    return withDom(html, "https://www.walmart.com/cart", () => {
+      let clicks = 0;
+      for (const control of Array.from(document.querySelectorAll("button"))) {
+        control.addEventListener("click", () => {
+          clicks += 1;
+        });
+      }
+
+      const analysis = analyzeCurrentCartPage("onion-doc");
+
+      expect(clicks).toBe(0);
+      expect(analysis.cart).toMatchObject({
+        itemCount: 1,
+        subtotal: 3.44,
+        challengeDetected: false
+      });
+      expect(analysis.diagnostics.itemIds).toEqual(["10447842"]);
+      expect(analysis.diagnostics.selectedFulfillmentMode).toBe("pickup");
+      expect(analysis.diagnostics.selectedStoreText).toBeNull();
+      expect(analysis.diagnostics.storeContextStatus).toBe("temporarily_unavailable");
+      expect(analysis.diagnostics.zeroWriteActions).toBe(true);
+      expect(analysis.diagnostics.checkoutInvoked).toBe(false);
+    });
   });
 
   it("keeps SMARTCART_LIVE_WRITES_ENABLED=false enforced in config parsing", () => {
