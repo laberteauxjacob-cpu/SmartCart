@@ -3,25 +3,55 @@ import type {
   CartExecutionItemResult,
   CartExecutionReport,
   CartSnapshot,
+  GetVisibleProductCandidatesOutput,
+  RetailerContext,
+  SearchStatus,
   ToolCall
 } from "@smartcart/contracts";
+import {
+  buildWalmartSearchUrl,
+  contentReadyMatchesCurrentTab,
+  inferWalmartPageTypeFromUrl,
+  isSearchRedirectedToHome,
+  isUsableSearchLanding,
+  makeNavigationId,
+  makeSearchStatus,
+  normalizeWalmartUrlForDiagnostics,
+  sanitizeSearchQuery,
+  shouldReadVisibleProductCandidates,
+  type ContentReadySnapshot,
+  type WalmartSearchAttempt,
+  type WalmartSearchLanding,
+  type WalmartSearchMethod
+} from "./walmartSearchState.js";
 
 const BACKGROUND_TURN_ID = "00000000-0000-4000-8000-000000000000";
 const BACKGROUND_RESPONSE_ID = "background";
+
+const contentReadinessByTab = new Map<number, ContentReadySnapshot>();
 
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void (async () => {
     try {
       switch (message?.type) {
+        case "SMARTCART_CONTENT_READY_EVENT":
+          if (sender.tab?.id && isContentReadySnapshot(message.status)) {
+            contentReadinessByTab.set(sender.tab.id, message.status);
+          }
+          sendResponse({ ok: true });
+          return;
         case "SMARTCART_GET_WALMART_STATUS":
           sendResponse(await getWalmartStatus());
           return;
         case "SMARTCART_EXECUTE_TOOL":
           sendResponse(await executeToolCall(message.toolCall as ToolCall));
+          return;
+        case "SMARTCART_TEST_WALMART_SEARCH":
+          sendResponse(await runWalmartSearchDiagnostic());
           return;
         case "SMARTCART_COMMIT_PLAN":
           sendResponse(
@@ -100,41 +130,126 @@ async function sendToContent<TResponse>(tabId: number, message: unknown): Promis
   return response as TResponse;
 }
 
+async function trySendToContent<TResponse>(tabId: number, message: unknown): Promise<TResponse | null> {
+  try {
+    return await sendToContent<TResponse>(tabId, message);
+  } catch {
+    return null;
+  }
+}
+
+function isContentReadySnapshot(value: unknown): value is ContentReadySnapshot {
+  const snapshot = value as Partial<ContentReadySnapshot> | null;
+  return (
+    Boolean(snapshot) &&
+    snapshot?.ready === true &&
+    typeof snapshot.documentNonce === "string" &&
+    typeof snapshot.pageType === "string" &&
+    typeof snapshot.productCardCount === "number" &&
+    typeof snapshot.noResultsVisible === "boolean"
+  );
+}
+
+async function getContentReady(tabId: number): Promise<ContentReadySnapshot | null> {
+  const response = await trySendToContent<ContentReadySnapshot>(tabId, {
+    type: "SMARTCART_CONTENT_READY"
+  });
+  if (isContentReadySnapshot(response)) {
+    contentReadinessByTab.set(tabId, response);
+    return response;
+  }
+  return contentReadinessByTab.get(tabId) ?? null;
+}
+
+async function waitForContentReady(
+  tabId: number,
+  timeoutMs = 12000,
+  accept: (snapshot: ContentReadySnapshot) => boolean = () => true
+): Promise<ContentReadySnapshot | null> {
+  const startedAt = Date.now();
+  let latest: ContentReadySnapshot | null = null;
+  while (Date.now() - startedAt < timeoutMs) {
+    const snapshot = await getContentReady(tabId);
+    if (snapshot) {
+      latest = snapshot;
+      if (accept(snapshot)) {
+        return snapshot;
+      }
+    }
+    await delay(250);
+  }
+  return latest;
+}
+
+async function getFreshWalmartContext(tabId: number, toolCall?: ToolCall): Promise<RetailerContext> {
+  return sendToContent<RetailerContext>(tabId, {
+    type: "SMARTCART_TOOL",
+    toolCall: {
+      callId: toolCall ? `${toolCall.callId}:context` : "context",
+      toolName: "get_walmart_context",
+      arguments: {},
+      turnId: toolCall?.turnId ?? BACKGROUND_TURN_ID,
+      openAIResponseId: toolCall?.openAIResponseId ?? BACKGROUND_RESPONSE_ID
+    }
+  });
+}
+
 async function getWalmartStatus(): Promise<{
   ok: boolean;
   text: string;
+  pageType: string;
+  fulfillmentMode: string;
   selectedStoreText: string | null;
+  selectedStoreConfirmed: boolean;
+  storeDetectionSource: string;
+  diagnostic?: string;
 }> {
   const tab = await getActiveWalmartTab();
   if (!tab?.id) {
-    return { ok: false, text: "Open Walmart.com", selectedStoreText: null };
+    return {
+      ok: false,
+      text: "Open Walmart.com",
+      pageType: "unknown",
+      fulfillmentMode: "unknown",
+      selectedStoreText: null,
+      selectedStoreConfirmed: false,
+      storeDetectionSource: "none"
+    };
   }
   try {
-    const context = await sendToContent<{
-      isWalmart: boolean;
-      pageType: string;
-      selectedStoreText: string | null;
-      challengeDetected: boolean;
-    }>(tab.id, {
-      type: "SMARTCART_TOOL",
-      toolCall: {
-        callId: "status",
-        toolName: "get_walmart_context",
-        arguments: {},
-        turnId: BACKGROUND_TURN_ID,
-        openAIResponseId: BACKGROUND_RESPONSE_ID
-      }
-    });
+    const context = await getFreshWalmartContext(tab.id);
     if (context.challengeDetected) {
-      return { ok: false, text: "Walmart verification needed", selectedStoreText: null };
+      return {
+        ok: false,
+        text: "Walmart verification needed",
+        pageType: context.pageType,
+        fulfillmentMode: context.fulfillmentMode,
+        selectedStoreText: null,
+        selectedStoreConfirmed: false,
+        storeDetectionSource: context.storeDetectionSource,
+        ...(context.diagnostic ? { diagnostic: context.diagnostic } : {})
+      };
     }
     return {
       ok: context.isWalmart,
       text: context.isWalmart ? `Walmart ${context.pageType}` : "Open Walmart.com",
-      selectedStoreText: context.selectedStoreText
+      pageType: context.pageType,
+      fulfillmentMode: context.fulfillmentMode,
+      selectedStoreText: context.selectedStoreText,
+      selectedStoreConfirmed: context.selectedStoreConfirmed,
+      storeDetectionSource: context.storeDetectionSource,
+      ...(context.diagnostic ? { diagnostic: context.diagnostic } : {})
     };
   } catch {
-    return { ok: false, text: "Refresh Walmart tab", selectedStoreText: null };
+    return {
+      ok: false,
+      text: "Refresh Walmart tab",
+      pageType: "unknown",
+      fulfillmentMode: "unknown",
+      selectedStoreText: null,
+      selectedStoreConfirmed: false,
+      storeDetectionSource: "none"
+    };
   }
 }
 
@@ -147,29 +262,210 @@ async function executeToolCall(toolCall: ToolCall): Promise<unknown> {
     throw new Error("No usable Walmart tab is available.");
   }
   if (toolCall.toolName === "search_walmart_products") {
-    const query = String(toolCall.arguments.query ?? "").trim().slice(0, 120);
-    const url = new URL("https://www.walmart.com/search");
-    url.searchParams.set("q", query);
-    await navigateTab(tab.id, url.toString());
-    let challengeDetected = false;
-    try {
-      const context = await sendToContent<{ challengeDetected: boolean }>(tab.id, {
-        type: "SMARTCART_TOOL",
-        toolCall: {
-          callId: `${toolCall.callId}:context`,
-          toolName: "get_walmart_context",
-          arguments: {},
-          turnId: toolCall.turnId,
-          openAIResponseId: toolCall.openAIResponseId
-        }
-      });
-      challengeDetected = context.challengeDetected;
-    } catch {
-      challengeDetected = false;
+    return executeWalmartSearch(tab.id, toolCall);
+  }
+  if (toolCall.toolName === "get_visible_product_candidates") {
+    const ready = await waitForContentReady(tab.id, 8000);
+    const pageType = ready?.pageType ?? inferWalmartPageTypeFromUrl((await chrome.tabs.get(tab.id)).url);
+    if (!shouldReadVisibleProductCandidates(ready ? { ready: ready.ready, pageType } : null)) {
+      return {
+        requestedItem: String(toolCall.arguments.requestedItem ?? ""),
+        candidates: [],
+        challengeDetected: Boolean(ready?.challengeDetected),
+        diagnostic: `PRODUCT_CANDIDATES_SKIPPED_NON_SEARCH_PAGE:${pageType}`
+      } satisfies GetVisibleProductCandidatesOutput;
     }
-    return { query, pageLoaded: true, challengeDetected };
   }
   return sendToContent(tab.id, { type: "SMARTCART_TOOL", toolCall });
+}
+
+async function executeWalmartSearch(tabId: number, toolCall: ToolCall): Promise<SearchStatus> {
+  const query = sanitizeSearchQuery(toolCall.arguments.query);
+  if (!query) {
+    throw new Error("Walmart search query is required.");
+  }
+
+  const navigationId = makeNavigationId();
+  const startingTab = await chrome.tabs.get(tabId);
+  const startingReady = await waitForContentReady(tabId, 5000);
+  const startingContext = await tryGetFreshWalmartContext(tabId, toolCall);
+  const startingUrl = normalizeWalmartUrlForDiagnostics(startingTab.url ?? startingReady?.currentUrl ?? null);
+  const startingPageType =
+    startingContext?.pageType ?? startingReady?.pageType ?? inferWalmartPageTypeFromUrl(startingUrl);
+  const attempt: WalmartSearchAttempt = {
+    tabId,
+    navigationId,
+    query,
+    startingUrl,
+    startingPageType,
+    context: {
+      fulfillmentMode: startingContext?.fulfillmentMode ?? "unknown",
+      selectedStoreText: startingContext?.selectedStoreText ?? null,
+      storeDetectionSource: startingContext?.storeDetectionSource ?? "none"
+    }
+  };
+
+  let method: WalmartSearchMethod = "none";
+  let landing: WalmartSearchLanding | null = null;
+
+  if (startingPageType === "home") {
+    const visibleSubmission = await trySendToContent<{ ok: boolean; diagnostic?: string }>(tabId, {
+      type: "SMARTCART_SUBMIT_WALMART_SEARCH",
+      query
+    });
+    if (visibleSubmission?.ok) {
+      method = "visible-search-box";
+      landing = await waitForSearchLanding(tabId, {
+        query,
+        startingUrl,
+        startingDocumentNonce: startingReady?.documentNonce ?? null,
+        timeoutMs: 9000
+      });
+      if (isUsableSearchLanding(landing, query)) {
+        const status = makeSearchStatus(attempt, landing, method);
+        logSearchStatus(status);
+        return status;
+      }
+    }
+  }
+
+  method = "direct-url-fallback";
+  contentReadinessByTab.delete(tabId);
+  await chrome.tabs.update(tabId, { url: buildWalmartSearchUrl(query), active: true });
+  landing = await waitForSearchLanding(tabId, {
+    query,
+    startingUrl: null,
+    startingDocumentNonce: null,
+    timeoutMs: 14000
+  });
+
+  const code = isUsableSearchLanding(landing, query)
+    ? undefined
+    : isSearchRedirectedToHome(landing)
+      ? "SEARCH_REDIRECTED_TO_HOME"
+      : landing.contentScriptReady
+        ? "SEARCH_NAVIGATION_FAILED"
+        : "SEARCH_NOT_READY";
+  const diagnostic =
+    code === "SEARCH_REDIRECTED_TO_HOME"
+      ? "Walmart redirected the search attempt back to the home page."
+      : code === "SEARCH_NOT_READY"
+        ? "Walmart search navigation did not produce a fresh ready content document."
+        : code
+          ? "Walmart search navigation did not produce a usable results page."
+          : undefined;
+  const status = makeSearchStatus(attempt, landing, method, code, diagnostic);
+  logSearchStatus(status);
+  return status;
+}
+
+async function tryGetFreshWalmartContext(
+  tabId: number,
+  toolCall?: ToolCall
+): Promise<RetailerContext | null> {
+  try {
+    return await getFreshWalmartContext(tabId, toolCall);
+  } catch {
+    return null;
+  }
+}
+
+async function waitForSearchLanding(
+  tabId: number,
+  options: {
+    query: string;
+    startingUrl: string | null;
+    startingDocumentNonce: string | null;
+    timeoutMs: number;
+  }
+): Promise<WalmartSearchLanding> {
+  const startedAt = Date.now();
+  let latest: WalmartSearchLanding = {
+    url: options.startingUrl,
+    pageType: inferWalmartPageTypeFromUrl(options.startingUrl),
+    contentScriptReady: false,
+    challengeDetected: false,
+    productCardCount: 0,
+    noResultsVisible: false
+  };
+
+  while (Date.now() - startedAt < options.timeoutMs) {
+    const tab = await chrome.tabs.get(tabId);
+    const tabUrl = normalizeWalmartUrlForDiagnostics(tab.url ?? null);
+    const ready = await getContentReady(tabId);
+    const contentScriptReady = contentReadyMatchesCurrentTab(
+      ready,
+      tabUrl,
+      options.startingUrl,
+      options.startingDocumentNonce
+    );
+    latest = {
+      url: tabUrl ?? normalizeWalmartUrlForDiagnostics(ready?.currentUrl ?? null),
+      pageType: contentScriptReady ? ready!.pageType : inferWalmartPageTypeFromUrl(tabUrl),
+      contentScriptReady,
+      challengeDetected: Boolean(contentScriptReady && ready?.challengeDetected),
+      productCardCount: contentScriptReady ? ready!.productCardCount : 0,
+      noResultsVisible: Boolean(contentScriptReady && ready?.noResultsVisible)
+    };
+
+    if (isUsableSearchLanding(latest, options.query) || isSearchRedirectedToHome(latest)) {
+      return latest;
+    }
+    await delay(250);
+  }
+
+  return latest;
+}
+
+function logSearchStatus(status: SearchStatus): void {
+  console.info("SmartCart Walmart search diagnostics", status.diagnostics ?? {});
+}
+
+async function runWalmartSearchDiagnostic(): Promise<{
+  context: RetailerContext | null;
+  search: SearchStatus;
+  candidateCount: number;
+  pageType: string;
+  readOnly: true;
+}> {
+  const tab = await ensureWalmartTab();
+  if (!tab.id) {
+    throw new Error("No usable Walmart tab is available.");
+  }
+  await waitForContentReady(tab.id, 8000);
+  const context = await tryGetFreshWalmartContext(tab.id);
+  const toolCall: ToolCall = {
+    callId: "diagnostic-search",
+    toolName: "search_walmart_products",
+    arguments: { query: "Great Value white sandwich bread 20 oz" },
+    turnId: BACKGROUND_TURN_ID,
+    openAIResponseId: BACKGROUND_RESPONSE_ID
+  };
+  const search = await executeWalmartSearch(tab.id, toolCall);
+  let candidateCount = 0;
+  if (!search.code && search.resultingPageType === "search") {
+    const candidates = await sendToContent<GetVisibleProductCandidatesOutput>(tab.id, {
+      type: "SMARTCART_TOOL",
+      toolCall: {
+        callId: "diagnostic-candidates",
+        toolName: "get_visible_product_candidates",
+        arguments: {
+          requestedItem: "Great Value white sandwich bread 20 oz",
+          maximumResults: 8
+        },
+        turnId: BACKGROUND_TURN_ID,
+        openAIResponseId: BACKGROUND_RESPONSE_ID
+      }
+    });
+    candidateCount = candidates.candidates.length;
+  }
+  return {
+    context,
+    search,
+    candidateCount,
+    pageType: search.resultingPageType ?? "unknown",
+    readOnly: true
+  };
 }
 
 async function commitApprovedPlan(
@@ -185,11 +481,8 @@ async function commitApprovedPlan(
   const addResults: CartExecutionItemResult[] = [];
   await navigateTab(tab.id, "https://www.walmart.com/cart");
   const baselineCart = await sendToContent<CartSnapshot>(tab.id, { type: "SMARTCART_CART_SNAPSHOT" });
-  const context = await sendToContent<{ selectedStoreText: string | null }>(tab.id, {
-    type: "SMARTCART_TOOL",
-    toolCall: { id: "commit-context", name: "get_walmart_context", arguments: {} }
-  });
-  if (validation.liveWritesEnabled && !context.selectedStoreText) {
+  const context = await getFreshWalmartContext(tab.id);
+  if (validation.liveWritesEnabled && !context.selectedStoreConfirmed) {
     return {
       planId: approvedPlan.planId,
       status: "blocked",

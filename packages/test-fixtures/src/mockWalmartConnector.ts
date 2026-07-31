@@ -25,7 +25,10 @@ export class MockWalmartConnector implements RetailerConnector {
     return {
       isWalmart: true,
       pageType: "home",
+      fulfillmentMode: "pickup",
       selectedStoreText: "Mesa Supercenter",
+      selectedStoreConfirmed: true,
+      storeDetectionSource: "header-accessible-name",
       signedInHint: true,
       challengeDetected: false,
       currentUrl: "https://www.walmart.com/"
@@ -37,7 +40,17 @@ export class MockWalmartConnector implements RetailerConnector {
     return {
       query,
       pageLoaded: true,
-      challengeDetected: false
+      challengeDetected: false,
+      startingPageType: "home",
+      resultingPageType: "search",
+      startingUrl: "https://www.walmart.com/",
+      resultingUrl: `https://www.walmart.com/search?q=${encodeURIComponent(query)}`,
+      fulfillmentMode: "pickup",
+      selectedStoreText: "Mesa Supercenter",
+      storeDetectionSource: "header-accessible-name",
+      searchMethod: "direct-url-fallback",
+      contentScriptReady: true,
+      productCardCount: this.candidates.length
     };
   }
 

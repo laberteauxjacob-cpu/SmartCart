@@ -32,6 +32,110 @@ export const walmartSearchFixtureHtml = `
   </body>
 </html>`;
 
+export const walmartSelectedPickupHomeFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup tomorrow 7am-8am Phoenix N Metro Parkway W Supercenter">
+        <span>Pickup tomorrow</span>
+        <span>7am-8am</span>
+        <span>Phoenix N Metro Parkway W Supercenter</span>
+      </button>
+      <form action="/search">
+        <input type="search" aria-label="Search Walmart" name="q" />
+        <button type="submit" aria-label="Search">Search</button>
+      </form>
+    </header>
+    <main>Walmart home</main>
+  </body>
+</html>`;
+
+export const walmartHydratingHomeShellFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <form action="/search">
+        <input type="search" aria-label="Search Walmart" name="q" />
+        <button type="submit" aria-label="Search">Search</button>
+      </form>
+    </header>
+    <main>Walmart home before header hydration</main>
+  </body>
+</html>`;
+
+export const walmartPickupHeaderFragmentHtml = `
+<button aria-label="Pickup tomorrow 7am-8am Phoenix N Metro Parkway W Supercenter">
+  <span>Pickup tomorrow</span>
+  <span>7am-8am</span>
+  <span>Phoenix N Metro Parkway W Supercenter</span>
+</button>`;
+
+export const walmartGenericInStoreHomeFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="In-store">In-store</button>
+    </header>
+    <main>Walmart home</main>
+  </body>
+</html>`;
+
+export const walmartBreadSearchResultsFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup tomorrow 7am-8am Phoenix N Metro Parkway W Supercenter">
+        <span>Pickup tomorrow</span>
+        <span>Phoenix N Metro Parkway W Supercenter</span>
+      </button>
+    </header>
+    <main>
+      <article data-smartcart-product data-item-id="1111" data-brand="Great Value" data-size="20 oz">
+        <a href="/ip/Great-Value-White-Sandwich-Bread-20-oz/1111">
+          <span data-automation-id="product-title">Great Value White Sandwich Bread, 20 oz</span>
+        </a>
+        <span data-automation-id="product-price">$1.42</span>
+        <span data-testid="unit-price">7.1 cents/oz</span>
+        <span class="fulfillment">Pickup tomorrow</span>
+        <button>Add</button>
+      </article>
+      <article data-smartcart-product data-item-id="1112" data-brand="Wonder" data-size="20 oz">
+        <a href="/ip/Wonder-Classic-White-Bread-20-oz/1112">
+          <span data-automation-id="product-title">Wonder Classic White Bread, 20 oz</span>
+        </a>
+        <span data-automation-id="product-price">$3.12</span>
+        <span class="fulfillment">Pickup tomorrow</span>
+        <button>Add</button>
+      </article>
+    </main>
+  </body>
+</html>`;
+
+export const walmartSearchOldHomeDomFixtureHtml = walmartSelectedPickupHomeFixtureHtml;
+
+export const walmartRedirectedHomeFixtureHtml = walmartSelectedPickupHomeFixtureHtml;
+
+export const walmartNoResultsFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <header role="banner">
+      <button aria-label="Pickup tomorrow 7am-8am Phoenix N Metro Parkway W Supercenter">
+        <span>Pickup tomorrow</span>
+        <span>Phoenix N Metro Parkway W Supercenter</span>
+      </button>
+    </header>
+    <main>
+      <h1>No results found</h1>
+      <p>Try checking your spelling or use more general terms.</p>
+    </main>
+  </body>
+</html>`;
+
 export const walmartProductPageFixtureHtml = `
 <!doctype html>
 <html>

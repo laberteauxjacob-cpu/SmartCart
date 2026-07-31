@@ -1,6 +1,6 @@
 import type { RetailerContext, WalmartPageType } from "@smartcart/contracts";
 import { detectChallenge } from "./walmartChallengeDetector.js";
-import { firstText } from "./walmartSelectors.js";
+import { waitForWalmartStoreContext } from "./walmartStoreContext.js";
 import { sanitizeText } from "./walmartText.js";
 import { normalizeWalmartUrl } from "./walmartUrls.js";
 
@@ -28,21 +28,19 @@ export function detectPageType(): WalmartPageType {
   return "unknown";
 }
 
-export function getWalmartContext(): RetailerContext {
-  const selectedStoreText =
-    firstText(document, [
-      "[data-automation-id='store-button']",
-      "[data-testid='store-selector']",
-      "button[aria-label*='store' i]",
-      "button[aria-label*='pickup' i]"
-    ], 120) || null;
+export async function getWalmartContext(): Promise<RetailerContext> {
+  const storeContext = await waitForWalmartStoreContext();
   const text = sanitizeText(document.body?.textContent ?? "", 2500);
   return {
     isWalmart: window.location.hostname === "www.walmart.com",
     pageType: detectPageType(),
-    selectedStoreText,
+    fulfillmentMode: storeContext.fulfillmentMode,
+    selectedStoreText: storeContext.selectedStoreText,
+    selectedStoreConfirmed: storeContext.selectedStoreConfirmed,
+    storeDetectionSource: storeContext.storeDetectionSource,
     signedInHint: !/sign in to your account|enter your email/i.test(text),
     challengeDetected: detectChallenge(),
-    currentUrl: normalizeWalmartUrl(window.location.href)
+    currentUrl: normalizeWalmartUrl(window.location.href),
+    ...(storeContext.diagnostic ? { diagnostic: storeContext.diagnostic } : {})
   };
 }

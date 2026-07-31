@@ -31,7 +31,12 @@ interface ChatMessage {
 interface WalmartStatus {
   ok: boolean;
   text: string;
+  pageType: string;
+  fulfillmentMode: string;
   selectedStoreText: string | null;
+  selectedStoreConfirmed: boolean;
+  storeDetectionSource: string;
+  diagnostic?: string;
 }
 
 interface BackendHealth {
@@ -66,7 +71,11 @@ export function App() {
   const [walmartStatus, setWalmartStatus] = useState<WalmartStatus>({
     ok: false,
     text: "No Walmart tab checked",
-    selectedStoreText: null
+    pageType: "unknown",
+    fulfillmentMode: "unknown",
+    selectedStoreText: null,
+    selectedStoreConfirmed: false,
+    storeDetectionSource: "none"
   });
   const [proposal, setProposal] = useState<CartProposal | null>(null);
   const [approvedPlan, setApprovedPlan] = useState<ApprovedCartPlan | null>(null);
@@ -114,13 +123,22 @@ export function App() {
       setWalmartStatus({
         ok: Boolean(response?.ok),
         text: String(response?.text ?? "Unable to inspect Walmart tab"),
-        selectedStoreText: response?.selectedStoreText ?? null
+        pageType: String(response?.pageType ?? "unknown"),
+        fulfillmentMode: String(response?.fulfillmentMode ?? "unknown"),
+        selectedStoreText: response?.selectedStoreText ?? null,
+        selectedStoreConfirmed: Boolean(response?.selectedStoreConfirmed),
+        storeDetectionSource: String(response?.storeDetectionSource ?? "none"),
+        ...(response?.diagnostic ? { diagnostic: String(response.diagnostic) } : {})
       });
     } catch {
       setWalmartStatus({
         ok: false,
         text: "Unable to reach the extension background worker",
-        selectedStoreText: null
+        pageType: "unknown",
+        fulfillmentMode: "unknown",
+        selectedStoreText: null,
+        selectedStoreConfirmed: false,
+        storeDetectionSource: "none"
       });
     }
   }
@@ -301,6 +319,24 @@ export function App() {
     await chrome.runtime.sendMessage({ type: "SMARTCART_OPEN_CART" });
   }
 
+  async function runSearchDiagnostic() {
+    setBusy(true);
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "SMARTCART_TEST_WALMART_SEARCH" });
+      appendMessage(
+        response?.search?.code ? "error" : "status",
+        `Test Walmart Search: page ${response?.pageType ?? "unknown"}, candidates ${response?.candidateCount ?? 0}${
+          response?.search?.code ? `, ${response.search.code}` : ""
+        }.`
+      );
+      await refreshWalmartStatus();
+    } catch (error) {
+      appendMessage("error", error instanceof Error ? error.message : "Walmart search diagnostic failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <main className="app-shell">
       <header className="app-header">
@@ -321,10 +357,27 @@ export function App() {
           {backendHealth.liveWritesEnabled ? "Live cart writes enabled" : "Read-only verification mode"}
         </span>
         <button type="button" className="status-pill button-pill" onClick={refreshWalmartStatus}>
-          {walmartStatus.text}
+          Refresh Walmart Context
         </button>
+        <span className={walmartStatus.ok ? "status-pill ok" : "status-pill warn"}>
+          {walmartStatus.text}
+        </span>
+        <span className="status-pill">Page {walmartStatus.pageType}</span>
+        <span className="status-pill">Mode {walmartStatus.fulfillmentMode}</span>
         {walmartStatus.selectedStoreText ? (
           <span className="status-pill">{walmartStatus.selectedStoreText}</span>
+        ) : null}
+        <span className={walmartStatus.selectedStoreConfirmed ? "status-pill ok" : "status-pill warn"}>
+          {walmartStatus.selectedStoreConfirmed ? "Store confirmed" : "Store unconfirmed"}
+        </span>
+        <span className="status-pill">Source {walmartStatus.storeDetectionSource}</span>
+        {walmartStatus.diagnostic ? (
+          <span className="status-pill warn">{walmartStatus.diagnostic}</span>
+        ) : null}
+        {import.meta.env.DEV ? (
+          <button type="button" className="status-pill button-pill" disabled={busy} onClick={runSearchDiagnostic}>
+            Test Walmart Search
+          </button>
         ) : null}
       </section>
 

@@ -28,6 +28,15 @@ function candidateCards(): Element[] {
   return cards;
 }
 
+export function getVisibleProductCardCount(): number {
+  return candidateCards().filter((card) => Boolean(coherentProductUrl(card))).length;
+}
+
+export function detectNoResultsState(): boolean {
+  const text = sanitizeText(document.body?.textContent ?? "", 2500);
+  return /no results|we couldn't find|try checking your spelling|0 results/i.test(text);
+}
+
 function coherentProductUrl(root: Element): string | null {
   const urls = Array.from(root.querySelectorAll("a[href*='/ip/']"))
     .map((link) => link.getAttribute("href"))

@@ -11,6 +11,15 @@ export const WalmartPageTypeSchema = z.enum([
 ]);
 export type WalmartPageType = z.infer<typeof WalmartPageTypeSchema>;
 
+export const WalmartFulfillmentModeSchema = z.enum([
+  "pickup",
+  "delivery",
+  "shipping",
+  "in-store",
+  "unknown"
+]);
+export type WalmartFulfillmentMode = z.infer<typeof WalmartFulfillmentModeSchema>;
+
 export const ConfidenceSchema = z.enum(["high", "medium", "low"]);
 export type Confidence = z.infer<typeof ConfidenceSchema>;
 
@@ -29,10 +38,14 @@ export const WalmartSafeUrlSchema = z
 export const RetailerContextSchema = z.object({
   isWalmart: z.boolean(),
   pageType: WalmartPageTypeSchema,
+  fulfillmentMode: WalmartFulfillmentModeSchema.default("unknown"),
   selectedStoreText: z.string().max(120).nullable(),
+  selectedStoreConfirmed: z.boolean().default(false),
+  storeDetectionSource: z.string().max(80).default("none"),
   signedInHint: z.boolean(),
   challengeDetected: z.boolean(),
-  currentUrl: WalmartSafeUrlSchema.or(z.literal("about:blank")).nullable()
+  currentUrl: WalmartSafeUrlSchema.or(z.literal("about:blank")).nullable(),
+  diagnostic: z.string().max(120).optional()
 });
 export type RetailerContext = z.infer<typeof RetailerContextSchema>;
 
@@ -45,7 +58,19 @@ export const SearchStatusSchema = z.object({
   query: z.string().max(120),
   pageLoaded: z.boolean(),
   challengeDetected: z.boolean(),
-  diagnostic: z.string().max(400).optional()
+  startingPageType: WalmartPageTypeSchema.optional(),
+  resultingPageType: WalmartPageTypeSchema.optional(),
+  startingUrl: WalmartSafeUrlSchema.nullable().optional(),
+  resultingUrl: WalmartSafeUrlSchema.nullable().optional(),
+  fulfillmentMode: WalmartFulfillmentModeSchema.optional(),
+  selectedStoreText: z.string().max(120).nullable().optional(),
+  storeDetectionSource: z.string().max(80).optional(),
+  searchMethod: z.enum(["visible-search-box", "direct-url-fallback", "none"]).optional(),
+  contentScriptReady: z.boolean().optional(),
+  productCardCount: z.number().int().min(0).max(200).optional(),
+  code: z.enum(["SEARCH_REDIRECTED_TO_HOME", "SEARCH_NOT_READY", "SEARCH_NAVIGATION_FAILED"]).optional(),
+  diagnostic: z.string().max(400).optional(),
+  diagnostics: z.record(z.string(), z.unknown()).optional()
 });
 export type SearchStatus = z.infer<typeof SearchStatusSchema>;
 

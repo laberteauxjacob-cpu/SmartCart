@@ -1,4 +1,4 @@
-export const SMARTCART_TOOL_SCHEMA_REVISION = "candidate-registry-v1";
+export const SMARTCART_TOOL_SCHEMA_REVISION = "live-walmart-search-v2";
 
 export const smartCartToolDefinitions = [
   {

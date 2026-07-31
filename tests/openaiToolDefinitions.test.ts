@@ -36,7 +36,7 @@ function getPresentCartProposalItemProperties(): Record<string, unknown> {
 
 describe("OpenAI tool definition compatibility", () => {
   it("declares the schema revision that live health checks use to detect stale servers", () => {
-    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("candidate-registry-v1");
+    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("live-walmart-search-v2");
   });
 
   it("contains no unsupported format keywords in any SmartCart tool schema", () => {
