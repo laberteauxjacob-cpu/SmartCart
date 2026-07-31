@@ -6,6 +6,7 @@
   "permissions": ["sidePanel", "storage", "tabs", "scripting"],
   "host_permissions": [
     "https://www.walmart.com/*",
+    "https://walmart.com/*",
     "http://localhost:4317/*",
     "http://127.0.0.1:4317/*"
   ],
@@ -18,7 +19,7 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://www.walmart.com/*"],
+      "matches": ["https://www.walmart.com/*", "https://walmart.com/*"],
       "js": ["content/index.js"],
       "run_at": "document_idle"
     }

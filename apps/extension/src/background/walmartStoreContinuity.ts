@@ -1,14 +1,10 @@
-import {
-  StoreVerificationResultSchema,
-  extractVisibleWalmartStoreId,
-  normalizeWalmartStoreKey,
-  walmartStoreSnapshotsMatch,
-  type RetailerContext,
-  type StoreVerificationResult,
-  type StoreVerificationStatus,
-  type WalmartFulfillmentMode,
-  type WalmartPageType,
-  type WalmartStoreSnapshot
+import type {
+  RetailerContext,
+  StoreVerificationResult,
+  StoreVerificationStatus,
+  WalmartFulfillmentMode,
+  WalmartPageType,
+  WalmartStoreSnapshot
 } from "@smartcart/contracts";
 
 export const STORE_NOT_SELECTED_MESSAGE = "Select a Walmart store before building the cart.";
@@ -190,7 +186,7 @@ function makeVerificationResult(
   checkedAt: string,
   options: { diagnostic?: string } = {}
 ): StoreVerificationResult {
-  const result = {
+  const result: StoreVerificationResult = {
     status,
     pageType: context.pageType,
     expectedStore,
@@ -199,10 +195,9 @@ function makeVerificationResult(
     currentUrl: context.currentUrl,
     documentNonce: context.documentNonce ?? observedStore?.documentNonce ?? null,
     checkedAt,
-    message: messageForStoreVerificationStatus(status),
-    ...(options.diagnostic ? { diagnostic: options.diagnostic } : {})
+    message: messageForStoreVerificationStatus(status)
   };
-  return StoreVerificationResultSchema.parse(result);
+  return options.diagnostic ? { ...result, diagnostic: options.diagnostic } : result;
 }
 
 function sanitizeStoreSnapshot(store: WalmartStoreSnapshot | null): SanitizedStoreSnapshot | null {
@@ -226,4 +221,50 @@ function suffixId(value: string | number | null | undefined): string | null {
     return null;
   }
   return String(value).slice(-8);
+}
+
+function normalizeWalmartStoreKey(value: string | null | undefined): string | null {
+  const normalized = String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\bstore\s*(?:#|number|no\.?)?\s*\d{3,6}\b/gi, " ")
+    .replace(/\b#\s*\d{3,6}\b/g, " ")
+    .replace(/\b(?:walmart|supercenter|neighborhood\s+market)\b/gi, " ")
+    .replace(/\.{2,}/g, " ")
+    .replace(/[^a-z0-9]+/gi, " ")
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, "-");
+  return normalized || null;
+}
+
+function extractVisibleWalmartStoreId(value: string | null | undefined): string | null {
+  const text = String(value ?? "");
+  const match =
+    text.match(/\bstore\s*(?:#|number|no\.?)?\s*(\d{3,6})\b/i) ??
+    text.match(/\b#\s*(\d{3,6})\b/);
+  return match?.[1] ?? null;
+}
+
+function walmartStoreSnapshotsMatch(
+  expected: Pick<WalmartStoreSnapshot, "normalizedStoreKey" | "visibleStoreId"> | null | undefined,
+  observed: Pick<WalmartStoreSnapshot, "normalizedStoreKey" | "visibleStoreId"> | null | undefined
+): boolean {
+  if (!expected || !observed) {
+    return false;
+  }
+  if (expected.visibleStoreId && observed.visibleStoreId) {
+    return expected.visibleStoreId === observed.visibleStoreId;
+  }
+  const expectedKey = normalizeWalmartStoreKey(expected.normalizedStoreKey);
+  const observedKey = normalizeWalmartStoreKey(observed.normalizedStoreKey);
+  if (!expectedKey || !observedKey) {
+    return false;
+  }
+  if (expectedKey === observedKey) {
+    return true;
+  }
+  const [shorter, longer] =
+    expectedKey.length <= observedKey.length ? [expectedKey, observedKey] : [observedKey, expectedKey];
+  return shorter.length >= 12 && longer.startsWith(shorter);
 }

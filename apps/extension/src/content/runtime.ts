@@ -1,0 +1,147 @@
+import type { ApprovedCartPlan, ApprovedCartPlanItem, ToolCall, WalmartStoreSnapshot } from "@smartcart/contracts";
+import { analyzeCurrentCartPage, getCurrentCartSnapshot } from "./walmart/walmartCartParser.js";
+import { reconcileCartQuantities } from "./walmart/walmartCartReconciler.js";
+import { detectChallenge } from "./walmart/walmartChallengeDetector.js";
+import { detectPageType, getWalmartContext } from "./walmart/walmartPageDetector.js";
+import { addApprovedItem } from "./walmart/walmartProductPage.js";
+import {
+  analyzeCurrentSearchPage,
+  detectNoResultsState,
+  getVisibleProductCandidates,
+  getVisibleProductCardCount
+} from "./walmart/walmartSearchParser.js";
+import { submitWalmartHeaderSearch } from "./walmart/walmartSearchSubmitter.js";
+import { waitForStablePage } from "./walmart/walmartWaitForStablePage.js";
+import { normalizeWalmartUrl } from "./walmart/walmartUrls.js";
+
+async function executeTool(toolCall: ToolCall, documentId: string): Promise<unknown> {
+  await waitForStablePage();
+  switch (toolCall.toolName) {
+    case "get_walmart_context":
+      return getWalmartContext(documentId);
+    case "get_visible_product_candidates":
+      if (detectPageType() !== "search") {
+        return {
+          requestedItem: String(toolCall.arguments.requestedItem ?? ""),
+          candidates: [],
+          challengeDetected: false,
+          diagnostic: `PRODUCT_CANDIDATES_SKIPPED_NON_SEARCH_PAGE:${detectPageType()}`
+        };
+      }
+      return getVisibleProductCandidates(
+        String(toolCall.arguments.requestedItem ?? ""),
+        Number(toolCall.arguments.maximumResults ?? 8)
+      );
+    case "get_current_cart_snapshot":
+      return getCurrentCartSnapshot();
+    case "search_walmart_products":
+      return {
+        query: String(toolCall.arguments.query ?? ""),
+        pageLoaded: true,
+        challengeDetected: (await getWalmartContext(documentId)).challengeDetected
+      };
+    case "present_cart_proposal":
+      throw new Error("present_cart_proposal is handled by the SmartCart UI.");
+  }
+}
+
+export async function getSmartCartContentReadyStatus(documentId: string): Promise<{
+  ready: true;
+  documentNonce: string;
+  readyState: DocumentReadyState;
+  pageType: ReturnType<typeof detectPageType>;
+  currentUrl: string | null;
+  challengeDetected: boolean;
+  productCardCount: number;
+  noResultsVisible: boolean;
+}> {
+  await waitForStablePage(350, 8000);
+  return {
+    ready: true,
+    documentNonce: documentId,
+    readyState: document.readyState,
+    pageType: detectPageType(),
+    currentUrl: normalizeWalmartUrl(window.location.href),
+    challengeDetected: detectChallenge(),
+    productCardCount: getVisibleProductCardCount(),
+    noResultsVisible: detectNoResultsState()
+  };
+}
+
+export function getSmartCartPageType(): ReturnType<typeof detectPageType> {
+  return detectPageType();
+}
+
+export function startSmartCartContentRuntime(documentId: string): void {
+  void getSmartCartContentReadyStatus(documentId)
+    .then((status) =>
+      chrome.runtime.sendMessage({
+        type: "SMARTCART_CONTENT_READY_EVENT",
+        status
+      })
+    )
+    .catch(() => undefined);
+}
+
+export async function handleSmartCartContentMessage(
+  message: unknown,
+  documentId: string
+): Promise<unknown> {
+  const typedMessage = message as {
+    type?: string;
+    query?: unknown;
+    navigationIdSuffix?: unknown;
+    toolCall?: unknown;
+    item?: unknown;
+    liveWritesEnabled?: unknown;
+    expectedStore?: unknown;
+    expectedFinalQuantities?: unknown;
+    approvedPlan?: unknown;
+  };
+
+  if (typedMessage.type === "SMARTCART_CONTENT_READY") {
+    return getSmartCartContentReadyStatus(documentId);
+  }
+  if (typedMessage.type === "SMARTCART_SUBMIT_WALMART_SEARCH") {
+    return submitWalmartHeaderSearch(String(typedMessage.query ?? "").trim().slice(0, 120));
+  }
+  if (typedMessage.type === "SMARTCART_ANALYZE_SEARCH_PAGE") {
+    return analyzeCurrentSearchPage(
+      documentId,
+      typeof typedMessage.navigationIdSuffix === "string" ? typedMessage.navigationIdSuffix : null
+    );
+  }
+  if (typedMessage.type === "SMARTCART_ANALYZE_CART_PAGE") {
+    return analyzeCurrentCartPage(documentId);
+  }
+  if (typedMessage.type === "SMARTCART_TOOL") {
+    return executeTool(typedMessage.toolCall as ToolCall, documentId);
+  }
+  if (typedMessage.type === "SMARTCART_ADD_APPROVED_ITEM") {
+    return addApprovedItem(
+      typedMessage.item as ApprovedCartPlanItem,
+      Boolean(typedMessage.liveWritesEnabled),
+      (typedMessage.expectedStore as WalmartStoreSnapshot | null | undefined) ?? null,
+      documentId
+    );
+  }
+  if (typedMessage.type === "SMARTCART_RECONCILE_CART") {
+    return reconcileCartQuantities(
+      typedMessage.approvedPlan as ApprovedCartPlan,
+      isExpectedQuantityMap(typedMessage.expectedFinalQuantities) ? typedMessage.expectedFinalQuantities : {}
+    );
+  }
+  if (typedMessage.type === "SMARTCART_CART_SNAPSHOT") {
+    return getCurrentCartSnapshot();
+  }
+  return { error: "Unknown SmartCart content message." };
+}
+
+function isExpectedQuantityMap(value: unknown): value is Record<string, number> {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+  return Object.values(value).every(
+    (quantity) => typeof quantity === "number" && Number.isInteger(quantity) && quantity >= 0 && quantity <= 99
+  );
+}

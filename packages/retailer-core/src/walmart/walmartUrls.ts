@@ -1,15 +1,14 @@
-import { WalmartSafeUrlSchema } from "@smartcart/contracts";
-
 export function normalizeWalmartUrl(rawUrl: string, base = "https://www.walmart.com"): string | null {
   try {
     const url = new URL(rawUrl, base);
     url.hash = "";
-    if (url.protocol !== "https:" || url.hostname !== "www.walmart.com") {
+    if (url.protocol !== "https:" || (url.hostname !== "www.walmart.com" && url.hostname !== "walmart.com")) {
       return null;
     }
     if (["javascript:", "data:", "file:"].includes(url.protocol)) {
       return null;
     }
+    url.hostname = "www.walmart.com";
     return url.toString();
   } catch {
     return null;
@@ -31,8 +30,11 @@ export function canonicalizeWalmartProductUrl(rawUrl: string, base = "https://ww
 }
 
 export function validateWalmartUrl(rawUrl: string): string | null {
-  const parsed = WalmartSafeUrlSchema.safeParse(rawUrl);
-  return parsed.success ? parsed.data : null;
+  try {
+    return normalizeWalmartUrl(new URL(rawUrl).toString());
+  } catch {
+    return null;
+  }
 }
 
 export function buildWalmartSearchUrl(query: string): string {

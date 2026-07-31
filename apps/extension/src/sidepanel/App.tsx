@@ -8,6 +8,7 @@ import type {
   StoreVerificationResult,
   ToolOutput
 } from "@smartcart/contracts";
+import type { ConnectorDiagnostics } from "../background/walmartContentScriptConnection.js";
 import type { WalmartCartParserDiagnostics } from "@smartcart/retailer-core/walmart-cart-extraction";
 import type { WalmartSearchParserDiagnostics } from "@smartcart/retailer-core/walmart-search-extraction";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -47,6 +48,8 @@ interface WalmartStatus {
   storeDetectionSource: string;
   normalizedStoreKey: string | null;
   visibleStoreId: string | null;
+  connectorStatus: ConnectorDiagnostics["status"];
+  connectorDiagnostics: ConnectorDiagnostics | null;
   diagnostic?: string;
 }
 
@@ -70,6 +73,7 @@ interface CartPageParserAnalysis {
   pageType: string;
   currentUrlPath: string | null;
   documentNonce: string;
+  connectorDiagnostics: ConnectorDiagnostics | null;
   cart: {
     itemCount: number;
     subtotal: number | null;
@@ -157,7 +161,9 @@ export function App() {
     selectedStoreConfirmed: false,
     storeDetectionSource: "none",
     normalizedStoreKey: null,
-    visibleStoreId: null
+    visibleStoreId: null,
+    connectorStatus: "missing",
+    connectorDiagnostics: null
   });
   const [proposal, setProposal] = useState<CartProposal | null>(null);
   const [approvedPlan, setApprovedPlan] = useState<ApprovedCartPlan | null>(null);
@@ -229,6 +235,8 @@ export function App() {
         storeDetectionSource: String(response?.storeDetectionSource ?? "none"),
         normalizedStoreKey: response?.normalizedStoreKey ?? null,
         visibleStoreId: response?.visibleStoreId ?? null,
+        connectorStatus: normalizeConnectorStatus(response?.connectorStatus),
+        connectorDiagnostics: normalizeConnectorDiagnostics(response?.connectorDiagnostics),
         ...(response?.diagnostic ? { diagnostic: String(response.diagnostic) } : {})
       });
     } catch {
@@ -241,7 +249,9 @@ export function App() {
         selectedStoreConfirmed: false,
         storeDetectionSource: "none",
         normalizedStoreKey: null,
-        visibleStoreId: null
+        visibleStoreId: null,
+        connectorStatus: "failed",
+        connectorDiagnostics: null
       });
     }
   }
@@ -491,13 +501,17 @@ export function App() {
         type: "SMARTCART_ANALYZE_WALMART_CART"
       });
       if (response?.error) {
-        throw new Error(String(response.error));
+        throw new Error(connectorUserMessage(response?.code) ?? String(response.error));
+      }
+      if (response?.connectorRestored) {
+        appendMessage("status", "Walmart connector restored. Analyzing the current cart...");
       }
       setCartParserAnalysis({
         extensionBuildIdentity: EXTENSION_BUILD_IDENTITY,
         pageType: String(response?.pageType ?? "unknown"),
         currentUrlPath: response?.currentUrlPath ?? null,
         documentNonce: String(response?.documentNonce ?? "unknown"),
+        connectorDiagnostics: normalizeConnectorDiagnostics(response?.connectorDiagnostics),
         cart: {
           itemCount: Number(response?.cart?.itemCount ?? 0),
           subtotal: response?.cart?.subtotal ?? null,
@@ -599,6 +613,9 @@ export function App() {
         </button>
         <span className={walmartStatus.ok ? "status-pill ok" : "status-pill warn"}>
           {walmartStatus.text}
+        </span>
+        <span className={connectorStatusClass(walmartStatus.connectorStatus)}>
+          Walmart connector {connectorStatusLabel(walmartStatus.connectorStatus)}
         </span>
         <span className="status-pill">Page {walmartStatus.pageType}</span>
         <span className="status-pill">Current mode {walmartStatus.fulfillmentMode}</span>
@@ -823,10 +840,34 @@ export function App() {
               <dt>Backend build time</dt>
               <dd>{backendHealth.buildIdentity?.buildTime ?? "unknown"}</dd>
             </div>
+            <div>
+              <dt>Connector status</dt>
+              <dd>{connectorStatusLabel(walmartStatus.connectorStatus)}</dd>
+            </div>
+            <div>
+              <dt>Connector document</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.documentIdSuffix ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Connector page</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.pageType ?? walmartStatus.pageType}</dd>
+            </div>
+            <div>
+              <dt>Connector path</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.validatedUrlPath ?? "unknown"}</dd>
+            </div>
           </dl>
           <button type="button" className="secondary-button" onClick={copyBuildDiagnostics}>
             Copy diagnostics
           </button>
+        </div>
+        <div className="parser-diagnostics">
+          <p>Walmart connector diagnostics</p>
+          {walmartStatus.connectorDiagnostics ? (
+            <pre>{JSON.stringify(walmartStatus.connectorDiagnostics, null, 2)}</pre>
+          ) : (
+            <p>Connector diagnostics have not been collected for the current Walmart page.</p>
+          )}
         </div>
         <div className="parser-diagnostics">
           <div className="parser-diagnostics-actions">
@@ -933,4 +974,59 @@ function normalizeBackendBuildIdentity(value: unknown): SmartCartBuildIdentity |
     extensionVersion: String(record.extensionVersion ?? "unknown"),
     buildMode: String(record.buildMode ?? "unknown")
   };
+}
+
+function normalizeConnectorStatus(value: unknown): ConnectorDiagnostics["status"] {
+  if (
+    value === "ready" ||
+    value === "missing" ||
+    value === "recovering" ||
+    value === "build_mismatch" ||
+    value === "failed"
+  ) {
+    return value;
+  }
+  return "failed";
+}
+
+function normalizeConnectorDiagnostics(value: unknown): ConnectorDiagnostics | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  return value as ConnectorDiagnostics;
+}
+
+function connectorStatusClass(status: ConnectorDiagnostics["status"]): string {
+  return status === "ready" ? "status-pill ok" : "status-pill warn";
+}
+
+function connectorStatusLabel(status: ConnectorDiagnostics["status"]): string {
+  switch (status) {
+    case "ready":
+      return "ready";
+    case "missing":
+      return "missing";
+    case "recovering":
+      return "recovering";
+    case "build_mismatch":
+      return "build mismatch";
+    case "failed":
+      return "failed";
+  }
+}
+
+function connectorUserMessage(code: unknown): string | null {
+  switch (code) {
+    case "CONTENT_SCRIPT_BUILD_MISMATCH":
+      return "SmartCart build mismatch. Reload the extension and restart the backend.";
+    case "CONTENT_SCRIPT_MISSING":
+    case "CONTENT_SCRIPT_BOOTSTRAP_FAILED":
+    case "CONTENT_SCRIPT_STALE_DOCUMENT":
+    case "CONTENT_SCRIPT_PERMISSION_DENIED":
+    case "NON_WALMART_TAB":
+    case "UNSAFE_RETRY_BLOCKED":
+      return "SmartCart could not connect to this Walmart page. No cart changes were made.";
+    default:
+      return null;
+  }
 }

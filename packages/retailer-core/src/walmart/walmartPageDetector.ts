@@ -27,7 +27,10 @@ export function detectWalmartPageType(url: string, html: string): WalmartPageTyp
   if (parsedUrl?.pathname.includes("/ip/")) {
     return "product";
   }
-  if (parsedUrl?.hostname === "www.walmart.com" && parsedUrl.pathname === "/") {
+  if (
+    (parsedUrl?.hostname === "www.walmart.com" || parsedUrl?.hostname === "walmart.com") &&
+    parsedUrl.pathname === "/"
+  ) {
     return "home";
   }
   return "unknown";

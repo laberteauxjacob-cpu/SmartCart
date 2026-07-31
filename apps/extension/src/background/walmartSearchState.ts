@@ -64,9 +64,10 @@ export function normalizeWalmartUrlForDiagnostics(rawUrl: string | null | undefi
   try {
     const url = new URL(rawUrl);
     url.hash = "";
-    if (url.protocol !== "https:" || url.hostname !== "www.walmart.com") {
+    if (url.protocol !== "https:" || (url.hostname !== "www.walmart.com" && url.hostname !== "walmart.com")) {
       return null;
     }
+    url.hostname = "www.walmart.com";
     return url.toString();
   } catch {
     return null;

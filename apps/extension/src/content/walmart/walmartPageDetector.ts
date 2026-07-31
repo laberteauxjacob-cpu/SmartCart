@@ -22,7 +22,7 @@ export function detectPageType(): WalmartPageType {
   if (path.includes("/ip/")) {
     return "product";
   }
-  if (window.location.hostname === "www.walmart.com" && path === "/") {
+  if (isWalmartHostname(window.location.hostname) && path === "/") {
     return "home";
   }
   return "unknown";
@@ -33,7 +33,7 @@ export async function getWalmartContext(documentNonce: string | null = null): Pr
   const storeContext = await waitForWalmartStoreContext(4500, 150, documentNonce, pageType);
   const text = sanitizeText(document.body?.textContent ?? "", 2500);
   return {
-    isWalmart: window.location.hostname === "www.walmart.com",
+    isWalmart: isWalmartHostname(window.location.hostname),
     pageType,
     fulfillmentMode: storeContext.fulfillmentMode,
     selectedStoreText: storeContext.selectedStoreText,
@@ -48,4 +48,8 @@ export async function getWalmartContext(documentNonce: string | null = null): Pr
     currentUrl: normalizeWalmartUrl(window.location.href),
     ...(storeContext.diagnostic ? { diagnostic: storeContext.diagnostic } : {})
   };
+}
+
+function isWalmartHostname(hostname: string): boolean {
+  return hostname === "www.walmart.com" || hostname === "walmart.com";
 }
