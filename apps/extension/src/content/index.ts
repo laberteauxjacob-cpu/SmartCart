@@ -5,6 +5,7 @@ import { detectChallenge } from "./walmart/walmartChallengeDetector.js";
 import { detectPageType, getWalmartContext } from "./walmart/walmartPageDetector.js";
 import { addApprovedItem } from "./walmart/walmartProductPage.js";
 import {
+  analyzeCurrentSearchPage,
   detectNoResultsState,
   getVisibleProductCandidates,
   getVisibleProductCardCount
@@ -87,6 +88,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       if (message?.type === "SMARTCART_SUBMIT_WALMART_SEARCH") {
         sendResponse(submitWalmartHeaderSearch(String(message.query ?? "").trim().slice(0, 120)));
+        return;
+      }
+      if (message?.type === "SMARTCART_ANALYZE_SEARCH_PAGE") {
+        sendResponse(
+          analyzeCurrentSearchPage(
+            CONTENT_DOCUMENT_NONCE,
+            typeof message.navigationIdSuffix === "string" ? message.navigationIdSuffix : null
+          )
+        );
         return;
       }
       if (message?.type === "SMARTCART_TOOL") {

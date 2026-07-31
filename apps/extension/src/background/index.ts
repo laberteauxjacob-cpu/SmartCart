@@ -29,6 +29,7 @@ const BACKGROUND_TURN_ID = "00000000-0000-4000-8000-000000000000";
 const BACKGROUND_RESPONSE_ID = "background";
 
 const contentReadinessByTab = new Map<number, ContentReadySnapshot>();
+const lastSearchNavigationIdByTab = new Map<number, string>();
 
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
@@ -52,6 +53,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         case "SMARTCART_TEST_WALMART_SEARCH":
           sendResponse(await runWalmartSearchDiagnostic());
+          return;
+        case "SMARTCART_ANALYZE_WALMART_SEARCH_PAGE":
+          sendResponse(await analyzeCurrentWalmartSearchPage());
           return;
         case "SMARTCART_COMMIT_PLAN":
           sendResponse(
@@ -286,6 +290,7 @@ async function executeWalmartSearch(tabId: number, toolCall: ToolCall): Promise<
   }
 
   const navigationId = makeNavigationId();
+  lastSearchNavigationIdByTab.set(tabId, navigationId);
   const startingTab = await chrome.tabs.get(tabId);
   const startingReady = await waitForContentReady(tabId, 5000);
   const startingContext = await tryGetFreshWalmartContext(tabId, toolCall);
@@ -419,6 +424,20 @@ async function waitForSearchLanding(
 
 function logSearchStatus(status: SearchStatus): void {
   console.info("SmartCart Walmart search diagnostics", status.diagnostics ?? {});
+}
+
+async function analyzeCurrentWalmartSearchPage(): Promise<unknown> {
+  const tab = await getActiveWalmartTab();
+  if (!tab?.id) {
+    return { error: "Open Walmart.com before analyzing the search page." };
+  }
+  const ready = await waitForContentReady(tab.id, 3000);
+  const navigationId = lastSearchNavigationIdByTab.get(tab.id) ?? null;
+  return sendToContent(tab.id, {
+    type: "SMARTCART_ANALYZE_SEARCH_PAGE",
+    navigationIdSuffix: navigationId ? navigationId.slice(-8) : null,
+    documentNonceSuffix: ready?.documentNonce ? ready.documentNonce.slice(-8) : null
+  });
 }
 
 async function runWalmartSearchDiagnostic(): Promise<{

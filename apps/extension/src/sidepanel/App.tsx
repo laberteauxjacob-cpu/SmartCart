@@ -7,6 +7,7 @@ import type {
   ChatResponse,
   ToolOutput
 } from "@smartcart/contracts";
+import type { WalmartSearchParserDiagnostics } from "@smartcart/retailer-core/walmart-search-extraction";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EXTENSION_BUILD_IDENTITY, type SmartCartBuildIdentity } from "../buildIdentity.js";
 import {
@@ -51,6 +52,15 @@ interface BackendHealth {
   buildIdentity: SmartCartBuildIdentity | null;
 }
 
+interface SearchPageParserAnalysis {
+  extensionBuildIdentity: SmartCartBuildIdentity;
+  pageType: string;
+  currentUrl: string | null;
+  documentNonce: string;
+  navigationIdSuffix: string | null;
+  diagnostics: WalmartSearchParserDiagnostics;
+}
+
 function messageId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
@@ -89,6 +99,7 @@ export function App() {
   const [approvedPlan, setApprovedPlan] = useState<ApprovedCartPlan | null>(null);
   const [executionReport, setExecutionReport] = useState<CartExecutionReport | null>(null);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
+  const [parserAnalysis, setParserAnalysis] = useState<SearchPageParserAnalysis | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
@@ -367,6 +378,42 @@ export function App() {
     }
   }
 
+  async function analyzeCurrentSearchPage() {
+    try {
+      const response = await chrome.runtime.sendMessage({
+        type: "SMARTCART_ANALYZE_WALMART_SEARCH_PAGE"
+      });
+      if (response?.error) {
+        throw new Error(String(response.error));
+      }
+      setParserAnalysis({
+        extensionBuildIdentity: EXTENSION_BUILD_IDENTITY,
+        pageType: String(response?.pageType ?? "unknown"),
+        currentUrl: response?.currentUrl ?? null,
+        documentNonce: String(response?.documentNonce ?? "unknown"),
+        navigationIdSuffix: response?.navigationIdSuffix ?? null,
+        diagnostics: response?.diagnostics as WalmartSearchParserDiagnostics
+      });
+    } catch (error) {
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Could not analyze the current Walmart search page."
+      );
+    }
+  }
+
+  async function copyParserDiagnostics() {
+    if (!parserAnalysis) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(parserAnalysis, null, 2));
+      appendMessage("status", "Copied sanitized parser diagnostics.");
+    } catch {
+      appendMessage("error", "Could not copy parser diagnostics to the clipboard.");
+    }
+  }
+
   return (
     <main className="app-shell">
       <header className="app-header">
@@ -618,6 +665,26 @@ export function App() {
           <button type="button" className="secondary-button" onClick={copyBuildDiagnostics}>
             Copy diagnostics
           </button>
+        </div>
+        <div className="parser-diagnostics">
+          <div className="parser-diagnostics-actions">
+            <button type="button" className="secondary-button" onClick={analyzeCurrentSearchPage}>
+              Analyze Current Walmart Search Page
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={!parserAnalysis}
+              onClick={copyParserDiagnostics}
+            >
+              Copy Parser Diagnostics
+            </button>
+          </div>
+          {parserAnalysis ? (
+            <pre>{JSON.stringify(parserAnalysis, null, 2)}</pre>
+          ) : (
+            <p>Parser diagnostics have not been collected for the current Walmart page.</p>
+          )}
         </div>
         <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
       </details>

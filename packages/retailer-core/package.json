@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./walmart-search-extraction": {
+      "types": "./dist/walmart/walmartSearchExtraction.d.ts",
+      "import": "./dist/walmart/walmartSearchExtraction.js"
     }
   },
   "scripts": {

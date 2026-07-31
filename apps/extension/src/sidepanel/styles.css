@@ -450,6 +450,37 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.parser-diagnostics {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 10px;
+  padding: 10px;
+  border: 1px solid #d8d2c8;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.parser-diagnostics-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.parser-diagnostics p {
+  margin: 0;
+  color: #5b5750;
+}
+
+.parser-diagnostics pre {
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  border: 1px solid #e1dbd1;
+  border-radius: 8px;
+  padding: 8px;
+  background: #f8f6f0;
+}
+
 @media (max-width: 420px) {
   .proposal-header,
   .proposal-item,

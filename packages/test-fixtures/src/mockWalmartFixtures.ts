@@ -136,6 +136,112 @@ export const walmartNoResultsFixtureHtml = `
   </body>
 </html>`;
 
+export const walmartDesktopBreadSearchFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main data-testid="search-results">
+      <section data-testid="sponsored-carousel" aria-label="Sponsored bread choices">
+        <div data-testid="item-card" data-item-id="8101">
+          <span>Sponsored</span>
+          <a href="/ip/Sola-Non-GMO-Gluten-Free-Bread-14-oz/8101?athbdg=L1600">
+            <img alt="Sola Non GMO Gluten Free Bread, 14 oz" />
+          </a>
+          <a href="/ip/Sola-Non-GMO-Gluten-Free-Bread-14-oz/8101?adsRedirect=true">
+            <span data-automation-id="product-title">Sola Non GMO Gluten Free Bread, 14 oz</span>
+          </a>
+          <div data-automation-id="product-price" aria-label="current price $6.47">
+            <span>$</span><span>6</span><span>47</span>
+          </div>
+          <span>Pickup today</span>
+          <button class="blue">Add</button>
+        </div>
+        <div data-testid="item-card" data-item-id="8102">
+          <span>Sponsored</span>
+          <a href="/ip/Sola-Sweet-Oat-Bread-14-oz/8102">
+            <span data-automation-id="product-title">Sola Sweet Oat Bread, 14 oz</span>
+          </a>
+          <div data-automation-id="product-price">$6.98</div>
+          <button class="blue">Add</button>
+        </div>
+      </section>
+
+      <section data-testid="desktop-grid">
+        <article data-testid="item-card" data-item-id="8201" data-brand="Sara Lee" data-size="24 oz">
+          <a class="image-link" href="/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201?athbdg=L1300">
+            <img alt="Sara Lee Texas Toast Bread, 24 oz" />
+          </a>
+          <a class="title-link" href="/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201?from=/search">
+            <span data-automation-id="product-title">Sara Lee Texas Toast Bread, 24 oz</span>
+          </a>
+          <div class="rating" aria-label="4.6 out of 5 stars, 612 reviews"></div>
+          <div data-testid="price-wrap" aria-label="current price $4.17">
+            <span>$</span><span>4</span><span>17</span>
+          </div>
+          <span data-testid="unit-price">$0.17/oz</span>
+          <span class="fulfillment">Pickup today</span>
+          <button class="blue">Add</button>
+        </article>
+
+        <article data-testid="item-card" data-item-id="8301">
+          <a class="image-link" href="/ip/Canyon-Bakehouse-Mountain-White-Gluten-Free-Bread-18-oz/8301">
+            <img alt="Canyon Bakehouse Mountain White Gluten Free Bread, 18 oz" />
+          </a>
+          <a class="title-link" href="/ip/Canyon-Bakehouse-Mountain-White-Gluten-Free-Bread-18-oz/8301?selected=true">
+            <span data-automation-id="product-title">Canyon Bakehouse Mountain White Gluten Free Bread, 18 oz</span>
+          </a>
+          <div data-testid="price-wrap">
+            <span>$</span><span>6</span><span>47</span>
+          </div>
+          <span>18 oz package</span>
+          <button class="blue">Add</button>
+        </article>
+
+        <article data-testid="item-card" data-item-id="8401">
+          <a href="/ip/Great-Value-White-Sandwich-Bread-20-oz/8401">
+            <span data-automation-id="product-title">Great Value White Sandwich Bread, 20 oz</span>
+          </a>
+          <div aria-label="current price $1.42">
+            <span>Now</span>
+            <span>$1.42</span>
+          </div>
+          <button class="blue">Add</button>
+        </article>
+
+        <article data-testid="item-card" style="min-height: 200px">
+          <div class="skeleton">Loading more results</div>
+        </article>
+      </section>
+    </main>
+  </body>
+</html>`;
+
+export const walmartDesktopCrossContaminationFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <section data-testid="broad-row">
+        <article data-testid="item-card" data-item-id="8201">
+          <a href="/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201">
+            <span data-automation-id="product-title">Sara Lee Texas Toast Bread, 24 oz</span>
+          </a>
+          <div aria-label="current price $4.17"></div>
+          <span>4.6 out of 5 stars, 612 reviews</span>
+          <span>24 oz</span>
+        </article>
+        <article data-testid="item-card" data-item-id="8301">
+          <a href="/ip/Canyon-Bakehouse-Mountain-White-Gluten-Free-Bread-18-oz/8301">
+            <span data-automation-id="product-title">Canyon Bakehouse Mountain White Gluten Free Bread, 18 oz</span>
+          </a>
+          <div aria-label="current price $6.47"></div>
+          <span>18 oz</span>
+        </article>
+      </section>
+    </main>
+  </body>
+</html>`;
+
 export const walmartProductPageFixtureHtml = `
 <!doctype html>
 <html>

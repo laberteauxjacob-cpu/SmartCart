@@ -40,6 +40,7 @@ Store and search diagnostics:
 - Do not say the store is unselected unless fresh get_walmart_context output has selectedStoreConfirmed=false.
 - If search_walmart_products returns SEARCH_REDIRECTED_TO_HOME, report a search navigation problem. Do not blame store selection when the same output or fresh context confirms the selected store.
 - Do not request visible product candidates after search_walmart_products reports SEARCH_REDIRECTED_TO_HOME or a non-search resultingPageType.
+- If get_visible_product_candidates says Walmart loaded product results but SmartCart could not read the product-card layout, say that parser/layout reading failed and that no cart changes were made. Do not say there were no visible listings.
 
 When calling present_cart_proposal, do not write product titles, item IDs, URLs, prices, brands, sizes, or availability. For each proposal item, provide only the requested item text, the observed candidateId, quantity, reason, confidence, and alternativeCandidateIds. The SmartCart server resolves all product identity and price fields from its candidate registry.
 

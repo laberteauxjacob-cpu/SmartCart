@@ -1,35 +1,26 @@
-import type { ProductCandidate } from "@smartcart/contracts";
-import { detectChallenge } from "./walmartChallengeDetector.js";
-import { firstText, isVisible } from "./walmartSelectors.js";
+import type { GetVisibleProductCandidatesOutput } from "@smartcart/contracts";
 import {
-  nullableText,
-  parsePrice,
-  parseRating,
-  parseReviewCount,
-  sanitizeText,
-  stableId
-} from "./walmartText.js";
-import { canonicalizeWalmartProductUrl, deriveWalmartItemId } from "./walmartUrls.js";
+  countCoherentWalmartProductCards,
+  extractWalmartSearchCandidates,
+  type WalmartSearchParserDiagnostics
+} from "@smartcart/retailer-core/walmart-search-extraction";
+import { detectChallenge } from "./walmartChallengeDetector.js";
+import { detectPageType } from "./walmartPageDetector.js";
+import { sanitizeText } from "./walmartText.js";
+import { normalizeWalmartUrl } from "./walmartUrls.js";
 
 const CANDIDATE_MAP_KEY = "smartcart:candidateMap";
 
-function candidateCards(): Element[] {
-  const selectors = ["[data-smartcart-product]", "[data-testid='item-card']", ".product-card", "article"];
-  const seen = new Set<Element>();
-  const cards: Element[] = [];
-  for (const selector of selectors) {
-    for (const element of Array.from(document.querySelectorAll(selector))) {
-      if (!seen.has(element) && isVisible(element)) {
-        seen.add(element);
-        cards.push(element);
-      }
-    }
-  }
-  return cards;
+export interface CurrentSearchPageAnalysis {
+  pageType: string;
+  currentUrl: string | null;
+  documentNonce: string;
+  navigationIdSuffix: string | null;
+  diagnostics: WalmartSearchParserDiagnostics;
 }
 
 export function getVisibleProductCardCount(): number {
-  return candidateCards().filter((card) => Boolean(coherentProductUrl(card))).length;
+  return countCoherentWalmartProductCards(document);
 }
 
 export function detectNoResultsState(): boolean {
@@ -37,97 +28,103 @@ export function detectNoResultsState(): boolean {
   return /no results|we couldn't find|try checking your spelling|0 results/i.test(text);
 }
 
-function coherentProductUrl(root: Element): string | null {
-  const urls = Array.from(root.querySelectorAll("a[href*='/ip/']"))
-    .map((link) => link.getAttribute("href"))
-    .filter((href): href is string => Boolean(href))
-    .map((href) => canonicalizeWalmartProductUrl(href))
-    .filter((href): href is string => Boolean(href));
-  const itemIds = new Set(urls.map((url) => deriveWalmartItemId(url)).filter(Boolean));
-  if (urls.length === 0 || itemIds.size > 1) {
-    return null;
-  }
-  const dataItemId = nullableText(root.getAttribute("data-item-id"), 80);
-  const derivedItemId = deriveWalmartItemId(urls[0]!);
-  if (dataItemId && derivedItemId && dataItemId !== derivedItemId) {
-    return null;
-  }
-  return urls[0]!;
-}
-
-export function getVisibleProductCandidates(
+export async function getVisibleProductCandidates(
   requestedItem: string,
   maximumResults = 8
-): { requestedItem: string; candidates: ProductCandidate[]; challengeDetected: boolean; diagnostic?: string } {
+): Promise<GetVisibleProductCandidatesOutput> {
   if (detectChallenge()) {
     return { requestedItem, candidates: [], challengeDetected: true };
   }
-  const candidates: ProductCandidate[] = [];
-  for (const card of candidateCards()) {
-    const title =
-      firstText(card, [
-        "[data-automation-id='product-title']",
-        "[data-testid='product-title']",
-        "a[href*='/ip/'] span",
-        "a[href*='/ip/']",
-        "h2",
-        "h3"
-      ], 180) || nullableText(card.getAttribute("aria-label"), 180);
-    const productUrl = coherentProductUrl(card);
-    if (!title || !productUrl) {
-      continue;
-    }
-    const allText = sanitizeText(card.textContent ?? "", 1000);
-    const priceText =
-      firstText(card, [
-        "[data-automation-id='product-price']",
-        "[data-testid='product-price']",
-        "[itemprop='price']",
-        ".price"
-      ], 80) || allText;
-    const ratingText =
-      card.querySelector("[aria-label*='out of']")?.getAttribute("aria-label") ??
-      firstText(card, ["[data-testid='reviews-and-ratings']", ".rating"], 100);
-    const addButton = Array.from(card.querySelectorAll("button")).find((button) =>
-      /add/i.test(sanitizeText(button.textContent ?? "", 60))
-    );
-    const outOfStock = /out of stock|not available|currently unavailable/i.test(allText);
-    const itemId = deriveWalmartItemId(productUrl);
-    const brand =
-      (nullableText(card.getAttribute("data-brand"), 80) ?? firstText(card, [".brand"], 80)) ||
-      null;
-    const sizeText =
-      (nullableText(card.getAttribute("data-size"), 80) ?? firstText(card, [".size"], 80)) ||
-      null;
-    candidates.push({
-      candidateId: stableId(`${itemId ?? ""}:${productUrl}`),
-      itemId,
-      title,
-      brand,
-      sizeText,
-      currentPrice: parsePrice(priceText),
-      unitPriceText:
-        firstText(card, ["[data-testid='unit-price']", "[data-automation-id='unit-price']", ".unit-price"], 80) ||
-        null,
-      rating: parseRating(ratingText),
-      reviewCount: parseReviewCount(allText),
-      sponsored: /sponsored/i.test(allText),
-      inStock: !outOfStock,
-      fulfillmentText:
-        firstText(card, ["[data-testid='fulfillment-badge']", "[data-automation-id='fulfillment-badge']", ".fulfillment"], 120) ||
-        null,
-      productUrl,
-      addButtonVisible: Boolean(addButton && isVisible(addButton) && !outOfStock)
-    });
-    if (candidates.length >= maximumResults) {
-      break;
-    }
+  const result = await waitForCandidateExtraction(maximumResults);
+  window.sessionStorage.setItem(CANDIDATE_MAP_KEY, JSON.stringify(result.candidates));
+
+  const output = {
+    requestedItem,
+    candidates: result.candidates,
+    challengeDetected: false
+  };
+  if (result.candidates.length > 0) {
+    return output;
   }
-  sessionStorage.setItem(CANDIDATE_MAP_KEY, JSON.stringify(candidates));
   const diagnostic =
-    candidates.length === 0
-      ? `No visible product candidates found on ${window.location.pathname}.`
-      : undefined;
-  const output = { requestedItem, candidates, challengeDetected: false };
-  return diagnostic ? { ...output, diagnostic } : output;
+    result.diagnostics.ipLinksFound > 0
+      ? "Walmart loaded product results, but SmartCart couldn't read the current product-card layout. No cart changes were made."
+      : `No coherent Walmart product candidates found on ${window.location.pathname}. No cart changes were made.`;
+  return { ...output, diagnostic };
+}
+
+export function analyzeCurrentSearchPage(
+  documentNonce: string,
+  navigationIdSuffix: string | null
+): CurrentSearchPageAnalysis {
+  const result = extractWalmartSearchCandidates(document, {
+    maximumResults: 12,
+    pageUrl: window.location.href,
+    pageType: detectPageType(),
+    noResultsVisible: detectNoResultsState()
+  });
+  return {
+    pageType: detectPageType(),
+    currentUrl: normalizeWalmartUrl(window.location.href),
+    documentNonce: documentNonce.slice(-8),
+    navigationIdSuffix,
+    diagnostics: result.diagnostics
+  };
+}
+
+async function waitForCandidateExtraction(
+  maximumResults: number,
+  timeoutMs = 4500,
+  pollMs = 180
+): Promise<ReturnType<typeof extractWalmartSearchCandidates>> {
+  const startedAt = Date.now();
+  let latest = extract();
+  if (latest.candidates.length > 0 || latest.diagnostics.finalParserStatus === "no_results") {
+    return latest;
+  }
+
+  await new Promise<void>((resolve) => {
+    let done = false;
+    let pollTimer = window.setTimeout(check, pollMs);
+    const timeoutTimer = window.setTimeout(doneNow, timeoutMs);
+    const observer = new MutationObserver(check);
+
+    function doneNow() {
+      if (done) {
+        return;
+      }
+      done = true;
+      window.clearTimeout(pollTimer);
+      window.clearTimeout(timeoutTimer);
+      observer.disconnect();
+      resolve();
+    }
+
+    function check() {
+      latest = extract();
+      if (
+        latest.candidates.length > 0 ||
+        latest.diagnostics.finalParserStatus === "no_results" ||
+        Date.now() - startedAt >= timeoutMs
+      ) {
+        doneNow();
+        return;
+      }
+      window.clearTimeout(pollTimer);
+      pollTimer = window.setTimeout(check, pollMs);
+    }
+
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+  });
+
+  return latest;
+
+  function extract() {
+    return extractWalmartSearchCandidates(document, {
+      maximumResults,
+      pageUrl: window.location.href,
+      pageType: detectPageType(),
+      noResultsVisible: detectNoResultsState()
+    });
+  }
 }
