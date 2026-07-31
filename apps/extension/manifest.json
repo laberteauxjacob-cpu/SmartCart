@@ -3,7 +3,7 @@
   "name": "SmartCart",
   "version": "0.1.1",
   "description": "Local conversational Walmart cart builder proof-of-concept.",
-  "permissions": ["sidePanel", "storage", "tabs", "scripting"],
+  "permissions": ["sidePanel", "storage", "tabs", "scripting", "webNavigation"],
   "host_permissions": [
     "https://www.walmart.com/*",
     "https://walmart.com/*",
@@ -20,8 +20,8 @@
   "content_scripts": [
     {
       "matches": ["https://www.walmart.com/*", "https://walmart.com/*"],
-      "js": ["content/index.js"],
-      "run_at": "document_idle"
+      "js": ["content/bootstrap.js"],
+      "run_at": "document_start"
     }
   ],
   "action": {

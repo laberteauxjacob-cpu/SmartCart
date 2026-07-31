@@ -91,6 +91,18 @@ interface CartPageParserAnalysis {
   };
 }
 
+interface ConnectorTestResult {
+  ok: boolean;
+  finalState: ConnectorDiagnostics["finalState"];
+  code: string | null;
+  error?: string;
+  connectorDiagnostics: ConnectorDiagnostics | null;
+  readOnly: true;
+  zeroCartReads: true;
+  zeroWriteActions: true;
+  checkoutInvoked: false;
+}
+
 interface SanitizedStoreSnapshot {
   fulfillmentMode: string;
   selectedStoreText: string;
@@ -171,6 +183,7 @@ export function App() {
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
   const [parserAnalysis, setParserAnalysis] = useState<SearchPageParserAnalysis | null>(null);
   const [cartParserAnalysis, setCartParserAnalysis] = useState<CartPageParserAnalysis | null>(null);
+  const [connectorTestResult, setConnectorTestResult] = useState<ConnectorTestResult | null>(null);
   const [storeContinuityAnalysis, setStoreContinuityAnalysis] =
     useState<StoreContinuityPreflightAnalysis | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -450,6 +463,64 @@ export function App() {
     }
   }
 
+  async function runConnectorTest() {
+    setBusy(true);
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "SMARTCART_TEST_CONNECTOR" });
+      const connectorDiagnostics = normalizeConnectorDiagnostics(response?.connectorDiagnostics);
+      const result: ConnectorTestResult = {
+        ok: Boolean(response?.ok),
+        finalState: response?.finalState === "CONNECTOR_READY" ? "CONNECTOR_READY" : "CONNECTOR_FAILED",
+        code: response?.code ? String(response.code) : null,
+        ...(response?.error ? { error: String(response.error) } : {}),
+        connectorDiagnostics,
+        readOnly: true,
+        zeroCartReads: true,
+        zeroWriteActions: true,
+        checkoutInvoked: false
+      };
+      setConnectorTestResult(result);
+      if (connectorDiagnostics) {
+        setWalmartStatus((current) => ({
+          ...current,
+          ok: connectorDiagnostics.finalState === "CONNECTOR_READY",
+          text:
+            connectorDiagnostics.finalState === "CONNECTOR_READY"
+              ? "Walmart connector ready"
+              : connectorStatusTextFromDiagnostics(connectorDiagnostics),
+          pageType:
+            connectorDiagnostics.pageType === "unknown" ? current.pageType : connectorDiagnostics.pageType,
+          connectorStatus: connectorDiagnostics.status,
+          connectorDiagnostics
+        }));
+      }
+      appendMessage(
+        result.ok ? "status" : "error",
+        `Test Walmart Connector: ${result.finalState}${result.code ? ` (${result.code})` : ""}.`
+      );
+    } catch (error) {
+      appendMessage("error", error instanceof Error ? error.message : "Walmart connector test failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyConnectorDiagnostics() {
+    const diagnosticsPayload = makeConnectorDiagnosticsPayload(
+      connectorTestResult,
+      walmartStatus.connectorDiagnostics
+    );
+    if (!diagnosticsPayload.connectorDiagnostics) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(diagnosticsPayload, null, 2));
+      appendMessage("status", "Copied sanitized connector diagnostics.");
+    } catch {
+      appendMessage("error", "Could not copy connector diagnostics to the clipboard.");
+    }
+  }
+
   async function copyBuildDiagnostics() {
     try {
       await navigator.clipboard.writeText(JSON.stringify(buildDiagnosticsPayload, null, 2));
@@ -501,6 +572,16 @@ export function App() {
         type: "SMARTCART_ANALYZE_WALMART_CART"
       });
       if (response?.error) {
+        const connectorDiagnostics = normalizeConnectorDiagnostics(response?.connectorDiagnostics);
+        if (connectorDiagnostics) {
+          setWalmartStatus((current) => ({
+            ...current,
+            ok: false,
+            text: connectorStatusTextFromDiagnostics(connectorDiagnostics),
+            connectorStatus: connectorDiagnostics.status,
+            connectorDiagnostics
+          }));
+        }
         throw new Error(connectorUserMessage(response?.code) ?? String(response.error));
       }
       if (response?.connectorRestored) {
@@ -610,6 +691,9 @@ export function App() {
         </span>
         <button type="button" className="status-pill button-pill" onClick={refreshWalmartStatus}>
           Refresh Walmart Context
+        </button>
+        <button type="button" className="status-pill button-pill" disabled={busy} onClick={runConnectorTest}>
+          Test Walmart Connector
         </button>
         <span className={walmartStatus.ok ? "status-pill ok" : "status-pill warn"}>
           {walmartStatus.text}
@@ -856,13 +940,78 @@ export function App() {
               <dt>Connector path</dt>
               <dd>{walmartStatus.connectorDiagnostics?.validatedUrlPath ?? "unknown"}</dd>
             </div>
+            <div>
+              <dt>Connector final state</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.finalState ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Connector failure code</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.failureCode ?? connectorTestResult?.code ?? "none"}</dd>
+            </div>
+            <div>
+              <dt>Active tab found</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.tabIdSuffix ? "yes" : "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Initial ping</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.initialPingResult ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Cached document ID used</dt>
+              <dd>
+                {walmartStatus.connectorDiagnostics?.initialPingTarget
+                  ? String(walmartStatus.connectorDiagnostics.initialPingTarget.cachedDocumentIdUsed)
+                  : "unknown"}
+              </dd>
+            </div>
+            <div>
+              <dt>Minimal probe</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.minimalProbeResult ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Bootstrap file</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.bootstrapFilePath ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Bootstrap injection</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.bootstrapInjectionResult ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Post-injection ping</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.postInjectionPingResult ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Bootstrap commit</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.contentScriptBuild?.commit ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Runtime initialization</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.runtimeInitializationResult ?? "unknown"}</dd>
+            </div>
+            <div>
+              <dt>Runtime ready</dt>
+              <dd>{walmartStatus.connectorDiagnostics?.runtimeReadyResult ?? "unknown"}</dd>
+            </div>
           </dl>
           <button type="button" className="secondary-button" onClick={copyBuildDiagnostics}>
             Copy diagnostics
           </button>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={!walmartStatus.connectorDiagnostics && !connectorTestResult?.connectorDiagnostics}
+            onClick={copyConnectorDiagnostics}
+          >
+            Copy Connector Diagnostics
+          </button>
         </div>
         <div className="parser-diagnostics">
-          <p>Walmart connector diagnostics</p>
+          <div className="parser-diagnostics-actions">
+            <p>Walmart connector diagnostics</p>
+            <button type="button" className="secondary-button" disabled={busy} onClick={runConnectorTest}>
+              Test Walmart Connector
+            </button>
+          </div>
           {walmartStatus.connectorDiagnostics ? (
             <pre>{JSON.stringify(walmartStatus.connectorDiagnostics, null, 2)}</pre>
           ) : (
@@ -1015,16 +1164,103 @@ function connectorStatusLabel(status: ConnectorDiagnostics["status"]): string {
   }
 }
 
+function connectorStatusTextFromDiagnostics(diagnostics: ConnectorDiagnostics): string {
+  if (diagnostics.finalState === "CONNECTOR_READY") {
+    return "Walmart connector ready";
+  }
+  switch (diagnostics.failureCode) {
+    case "HOST_PERMISSION_MISSING":
+      return "Walmart access not granted";
+    case "PROBE_PERMISSION_DENIED":
+      return "Chrome blocked connector";
+    case "BOOTSTRAP_INJECTION_FAILED":
+    case "BOOTSTRAP_PING_FAILED":
+      return "Connector bootstrap failed";
+    case "RUNTIME_INITIALIZATION_FAILED":
+      return "Connector reader failed";
+    case "STALE_DOCUMENT":
+      return "Walmart page changed";
+    default:
+      return "Walmart connector unavailable";
+  }
+}
+
+function makeConnectorDiagnosticsPayload(
+  connectorTestResult: ConnectorTestResult | null,
+  fallbackDiagnostics: ConnectorDiagnostics | null
+) {
+  const diagnostics = connectorTestResult?.connectorDiagnostics ?? fallbackDiagnostics;
+  return {
+    generatedAt: new Date().toISOString(),
+    extensionBuildIdentity: EXTENSION_BUILD_IDENTITY,
+    connectorTest: connectorTestResult
+      ? {
+          ok: connectorTestResult.ok,
+          finalState: connectorTestResult.finalState,
+          code: connectorTestResult.code,
+          readOnly: connectorTestResult.readOnly,
+          zeroCartReads: connectorTestResult.zeroCartReads,
+          zeroWriteActions: connectorTestResult.zeroWriteActions,
+          checkoutInvoked: connectorTestResult.checkoutInvoked
+        }
+      : null,
+    connectorDiagnostics: diagnostics
+      ? {
+          status: diagnostics.status,
+          finalState: diagnostics.finalState,
+          failureCode: diagnostics.failureCode,
+          tabIdSuffix: diagnostics.tabIdSuffix,
+          documentIdSuffix: diagnostics.documentIdSuffix,
+          pageType: diagnostics.pageType,
+          validatedUrlPath: diagnostics.validatedUrlPath,
+          extensionBuild: diagnostics.extensionBuild,
+          contentScriptBuild: diagnostics.contentScriptBuild,
+          permissionPreflight: diagnostics.permissionPreflight,
+          initialPingTarget: diagnostics.initialPingTarget,
+          initialPingResult: diagnostics.initialPingResult,
+          minimalProbeResult: diagnostics.minimalProbeResult,
+          minimalProbe: diagnostics.minimalProbe,
+          bootstrapFilePath: diagnostics.bootstrapFilePath,
+          runtimeFilePath: diagnostics.runtimeFilePath,
+          bootstrapInjectionResult: diagnostics.bootstrapInjectionResult,
+          postInjectionPingResult: diagnostics.postInjectionPingResult,
+          runtimeInitializationResult: diagnostics.runtimeInitializationResult,
+          runtimeReadyResult: diagnostics.runtimeReadyResult,
+          pingReady: diagnostics.pingReady,
+          pingBootstrapStatus: diagnostics.pingBootstrapStatus,
+          pingRuntimeStatus: diagnostics.pingRuntimeStatus,
+          pingResult: diagnostics.pingResult,
+          injectionAttempted: diagnostics.injectionAttempted,
+          injectionResult: diagnostics.injectionResult,
+          retryCount: diagnostics.retryCount,
+          sanitizedErrorMessage: diagnostics.sanitizedErrorMessage,
+          message: diagnostics.message,
+          stateMachine: diagnostics.stateMachine
+        }
+      : null
+  };
+}
+
 function connectorUserMessage(code: unknown): string | null {
   switch (code) {
     case "CONTENT_SCRIPT_BUILD_MISMATCH":
       return "SmartCart build mismatch. Reload the extension and restart the backend.";
-    case "CONTENT_SCRIPT_MISSING":
-    case "CONTENT_SCRIPT_BOOTSTRAP_FAILED":
-    case "CONTENT_SCRIPT_STALE_DOCUMENT":
+    case "HOST_PERMISSION_MISSING":
+      return "Chrome has not granted SmartCart access to Walmart. Open the extension details and allow walmart.com.";
+    case "PROBE_PERMISSION_DENIED":
+      return "Chrome blocked SmartCart from connecting to this Walmart tab.";
+    case "BOOTSTRAP_INJECTION_FAILED":
+      return "SmartCart's Walmart connector could not start on this page.";
+    case "BOOTSTRAP_PING_FAILED":
+      return "SmartCart started its connector, but the page did not respond.";
+    case "RUNTIME_INITIALIZATION_FAILED":
+      return "SmartCart connected to Walmart, but its page reader could not start.";
+    case "STALE_DOCUMENT":
+      return "Walmart changed pages during the operation. Try again after the page finishes loading.";
     case "CONTENT_SCRIPT_PERMISSION_DENIED":
     case "NON_WALMART_TAB":
     case "UNSAFE_RETRY_BLOCKED":
+    case "CONTENT_SCRIPT_MISSING":
       return "SmartCart could not connect to this Walmart page. No cart changes were made.";
     default:
       return null;

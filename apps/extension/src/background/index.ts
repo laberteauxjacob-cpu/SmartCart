@@ -41,6 +41,7 @@ import {
 import { EXTENSION_BUILD_IDENTITY } from "../buildIdentity.js";
 import {
   ContentScriptConnectionError,
+  ensureWalmartContentScript,
   invalidateWalmartContentReadiness,
   isAllowedWalmartUrl,
   isNoReceiverError,
@@ -49,6 +50,7 @@ import {
   userMessageForConnectorCode,
   type ConnectorDiagnostics,
   type ContentScriptReadiness,
+  type WalmartContentScriptConnectionDeps,
   type WalmartContentScriptOperation
 } from "./walmartContentScriptConnection.js";
 
@@ -71,6 +73,14 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     contentReadinessByTab.delete(tabId);
     invalidateWalmartContentReadiness(contentScriptReadinessByTab, tabId);
     connectorDiagnosticsByTab.delete(tabId);
+  }
+});
+
+chrome.webNavigation.onCommitted.addListener((details) => {
+  if (details.frameId === 0) {
+    contentReadinessByTab.delete(details.tabId);
+    invalidateWalmartContentReadiness(contentScriptReadinessByTab, details.tabId);
+    connectorDiagnosticsByTab.delete(details.tabId);
   }
 });
 
@@ -105,6 +115,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         case "SMARTCART_ANALYZE_WALMART_CART":
           sendResponse(await analyzeCurrentWalmartCart());
+          return;
+        case "SMARTCART_TEST_CONNECTOR":
+          sendResponse(await testWalmartConnector());
           return;
         case "SMARTCART_VERIFY_STORE_CONTINUITY":
           sendResponse(await verifyStoreContinuityPreflight());
@@ -147,14 +160,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 async function getActiveWalmartTab(): Promise<chrome.tabs.Tab | null> {
-  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (active?.id && isAllowedWalmartUrl(active.url)) {
     return active;
   }
-  const walmartTabs = await chrome.tabs.query({
-    url: ["https://www.walmart.com/*", "https://walmart.com/*"]
-  });
-  return walmartTabs.find((tab) => Boolean(tab.id && isAllowedWalmartUrl(tab.url))) ?? null;
+  return null;
 }
 
 async function ensureWalmartTab(): Promise<chrome.tabs.Tab> {
@@ -244,14 +254,34 @@ function isContentReadySnapshot(value: unknown): value is ContentReadySnapshot {
   );
 }
 
-function makeContentScriptConnectionDeps() {
+function makeContentScriptConnectionDeps(): WalmartContentScriptConnectionDeps {
   return {
     buildIdentity: EXTENSION_BUILD_IDENTITY,
     getTab: (tabId: number) => chrome.tabs.get(tabId),
-    sendMessage: <TResponse>(tabId: number, message: unknown) =>
-      chrome.tabs.sendMessage(tabId, message) as Promise<TResponse>,
-    executeScript: (details: { target: { tabId: number }; files: string[] }) =>
-      chrome.scripting.executeScript(details),
+    sendMessage: async <TResponse>(tabId: number, message: unknown, options?: { frameId?: number }) => {
+      const response = options
+        ? await chrome.tabs.sendMessage(tabId, message, options)
+        : await chrome.tabs.sendMessage(tabId, message);
+      return response as TResponse;
+    },
+    executeScript: (details) =>
+      chrome.scripting.executeScript(
+        details as Parameters<typeof chrome.scripting.executeScript>[0]
+      ) as Promise<unknown>,
+    getManifest: () => {
+      const manifest = chrome.runtime.getManifest();
+      return {
+        permissions: (manifest.permissions ?? []).map(String),
+        host_permissions: (manifest.host_permissions ?? []).map(String),
+        content_scripts:
+          manifest.content_scripts?.map((script) => ({
+            matches: script.matches ?? [],
+            js: script.js ?? []
+          })) ?? []
+      };
+    },
+    containsPermissions: (permissions) =>
+      chrome.permissions.contains(permissions as chrome.permissions.Permissions),
     delay
   };
 }
@@ -289,12 +319,92 @@ function connectorStatusText(code: ContentScriptConnectionError["code"]): string
   switch (code) {
     case "CONTENT_SCRIPT_BUILD_MISMATCH":
       return "Connector build mismatch";
+    case "HOST_PERMISSION_MISSING":
+      return "Walmart access not granted";
+    case "PROBE_PERMISSION_DENIED":
+      return "Chrome blocked connector";
+    case "BOOTSTRAP_INJECTION_FAILED":
+    case "BOOTSTRAP_PING_FAILED":
+      return "Connector bootstrap failed";
+    case "RUNTIME_INITIALIZATION_FAILED":
+      return "Connector reader failed";
+    case "NO_ACTIVE_TAB":
+    case "TAB_URL_UNAVAILABLE":
     case "NON_WALMART_TAB":
       return "Open Walmart.com";
     case "CONTENT_SCRIPT_PERMISSION_DENIED":
       return "Unsupported Walmart page";
+    case "STALE_DOCUMENT":
+      return "Walmart page changed";
     default:
       return "Walmart connector unavailable";
+  }
+}
+
+async function testWalmartConnector(): Promise<{
+  ok: boolean;
+  finalState: ConnectorDiagnostics["finalState"];
+  code: ContentScriptConnectionError["code"] | null;
+  error?: string;
+  connectorDiagnostics: ConnectorDiagnostics | null;
+  readOnly: true;
+  zeroCartReads: true;
+  zeroWriteActions: true;
+  checkoutInvoked: false;
+}> {
+  const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!active?.id) {
+    return {
+      ok: false,
+      finalState: "CONNECTOR_FAILED",
+      code: "NO_ACTIVE_TAB",
+      error: userMessageForConnectorCode("NO_ACTIVE_TAB"),
+      connectorDiagnostics: null,
+      readOnly: true,
+      zeroCartReads: true,
+      zeroWriteActions: true,
+      checkoutInvoked: false
+    };
+  }
+
+  try {
+    const ensureResult = await ensureWalmartContentScript(
+      active.id,
+      {
+        operation: "status",
+        readinessCache: contentScriptReadinessByTab,
+        allowInjectionRecovery: true
+      },
+      makeContentScriptConnectionDeps()
+    );
+    connectorDiagnosticsByTab.set(active.id, ensureResult.diagnostics);
+    return {
+      ok: true,
+      finalState: ensureResult.diagnostics.finalState,
+      code: null,
+      connectorDiagnostics: ensureResult.diagnostics,
+      readOnly: true,
+      zeroCartReads: true,
+      zeroWriteActions: true,
+      checkoutInvoked: false
+    };
+  } catch (error) {
+    recordConnectorError(active.id, error);
+    const connectorDiagnostics =
+      error instanceof ContentScriptConnectionError
+        ? error.diagnostics
+        : connectorDiagnosticsByTab.get(active.id) ?? null;
+    return {
+      ok: false,
+      finalState: connectorDiagnostics?.finalState ?? "CONNECTOR_FAILED",
+      code: error instanceof ContentScriptConnectionError ? error.code : null,
+      error: error instanceof Error ? error.message : "Walmart connector test failed.",
+      connectorDiagnostics,
+      readOnly: true,
+      zeroCartReads: true,
+      zeroWriteActions: true,
+      checkoutInvoked: false
+    };
   }
 }
 

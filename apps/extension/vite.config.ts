@@ -1,7 +1,7 @@
 import react from "@vitejs/plugin-react";
 import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { defineConfig } from "vite";
+import { build as viteBuild, defineConfig } from "vite";
 
 function copyManifestPlugin() {
   return {
@@ -11,6 +11,52 @@ function copyManifestPlugin() {
       copyFileSync(resolve(__dirname, "manifest.json"), resolve(__dirname, "dist/manifest.json"));
     }
   };
+}
+
+function classicContentScriptsPlugin(mode: string) {
+  return {
+    name: "build-smartcart-classic-content-scripts",
+    async closeBundle() {
+      const buildIdentity = loadBuildIdentity(mode);
+      await buildClassicContentScript({
+        input: resolve(__dirname, "src/content/bootstrapClassic.js"),
+        outputFile: "content/bootstrap.js",
+        buildIdentity
+      });
+      await buildClassicContentScript({
+        input: resolve(__dirname, "src/content/runtimeClassic.ts"),
+        outputFile: "content/runtime.js",
+        buildIdentity
+      });
+    }
+  };
+}
+
+async function buildClassicContentScript(options: {
+  input: string;
+  outputFile: string;
+  buildIdentity: Record<string, string>;
+}) {
+  await viteBuild({
+    configFile: false,
+    root: __dirname,
+    define: {
+      __SMARTCART_EXTENSION_BUILD_IDENTITY__: JSON.stringify(options.buildIdentity)
+    },
+    build: {
+      outDir: "dist",
+      emptyOutDir: false,
+      minify: true,
+      rollupOptions: {
+        input: options.input,
+        output: {
+          format: "iife",
+          entryFileNames: options.outputFile,
+          inlineDynamicImports: true
+        }
+      }
+    }
+  });
 }
 
 function loadBuildIdentity(mode: string): Record<string, string> {
@@ -35,15 +81,14 @@ export default defineConfig(({ mode }) => ({
   define: {
     __SMARTCART_EXTENSION_BUILD_IDENTITY__: JSON.stringify(loadBuildIdentity(mode))
   },
-  plugins: [react(), copyManifestPlugin()],
+  plugins: [react(), copyManifestPlugin(), classicContentScriptsPlugin(mode)],
   build: {
     outDir: "dist",
     emptyOutDir: true,
     rollupOptions: {
       input: {
         "sidepanel/index": resolve(__dirname, "sidepanel/index.html"),
-        "background/index": resolve(__dirname, "src/background/index.ts"),
-        "content/index": resolve(__dirname, "src/content/index.ts")
+        "background/index": resolve(__dirname, "src/background/index.ts")
       },
       output: {
         entryFileNames: "[name].js",
