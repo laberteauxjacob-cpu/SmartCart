@@ -19,7 +19,9 @@ import {
   walmartLiveBreadCartDifferentStoreFixtureHtml,
   walmartLiveBreadCartFixtureHtml,
   walmartLiveBreadCartStoreUnavailableFixtureHtml,
+  walmartLiveOnionAssociatedPriceCartFixtureHtml,
   walmartLiveOnionCartFixtureHtml,
+  walmartLiveOnionMissingItemPriceCartFixtureHtml,
   walmartLiveOnionCartRemoveOnlyFixtureHtml,
   walmartLiveOnionSiblingBranchCartFixtureHtml,
   walmartPhoenixSearchStoreFixtureHtml
@@ -214,6 +216,144 @@ describe("Walmart post-write cart verification", () => {
     expect(extraction.diagnostics.summary.subtotalCurrencyCandidates).not.toContain(10.43);
   });
 
+  it("accepts an exact active cart onion item when Walmart does not expose item-local price", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionMissingItemPriceCartFixtureHtml));
+    const onionSample = extraction.diagnostics.samples.find((sample) => sample.itemId === "10447842");
+
+    expect(extraction.snapshot.items).toHaveLength(1);
+    expect(extraction.snapshot.items[0]).toMatchObject({
+      itemId: "10447842",
+      productUrl: "https://www.walmart.com/ip/seort/10447842",
+      title: "Fresh Yellow Onions, 3 lb Bag",
+      quantity: 1,
+      unitPrice: null,
+      lineTotal: null
+    });
+    expect(extraction.snapshot.itemCount).toBe(1);
+    expect(extraction.snapshot.subtotal).toBeNull();
+    expect(extraction.diagnostics.actualCartItemRootCount).toBe(1);
+    expect(extraction.diagnostics.acceptedCartItemCount).toBe(1);
+    expect(onionSample).toMatchObject({
+      accepted: true,
+      parsedQuantity: 1,
+      parsedPrice: null,
+      priceStatus: "unavailable",
+      selectedItemPrice: null,
+      hasRemoveControl: true,
+      hasSaveForLaterControl: true,
+      hasDecrementControl: true,
+      hasIncrementControl: true,
+      insideAuthoritativeActiveCartContainer: true
+    });
+    expect(onionSample?.priceAssociationDiagnostics.some((candidate) => candidate.selected)).toBe(false);
+  });
+
+  it("verifies exact approved onion quantity with null item price and null subtotal", () => {
+    const before = cartSnapshot([]);
+    const after = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionMissingItemPriceCartFixtureHtml)).snapshot;
+    const approved = approvedOnionItem();
+
+    expect(after.items[0]?.unitPrice).toBeNull();
+    expect(after.subtotal).toBeNull();
+    expect(cartQuantityDeltaForApprovedItem(before, after, approved)).toBe(1);
+    expect(cartQuantityForApprovedItem(after, approved)).toBe(1);
+    expect(unexpectedNewCartLines(before, after, approved)).toEqual([]);
+  });
+
+  it("accepts the cart root before optional sibling-branch price resolution", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionAssociatedPriceCartFixtureHtml));
+    const onionSample = extraction.diagnostics.samples.find((sample) => sample.itemId === "10447842");
+    const selectedLevel = onionSample?.ancestorLadder.find((level) => level.selected);
+    const selectedPriceProbe = onionSample?.priceAssociationDiagnostics.find((candidate) => candidate.selected);
+
+    expect(extraction.snapshot.items).toHaveLength(1);
+    expect(extraction.snapshot.items[0]).toMatchObject({
+      itemId: "10447842",
+      title: "Fresh Yellow Onions, 3 lb Bag",
+      quantity: 1,
+      unitPrice: 3.44,
+      lineTotal: 3.44
+    });
+    expect(extraction.snapshot.subtotal).toBe(3.44);
+    expect(onionSample).toMatchObject({
+      accepted: true,
+      chosenRootStrategy: "product-identity-lca",
+      parsedQuantity: 1,
+      parsedPrice: 3.44,
+      priceStatus: "resolved",
+      insideAuthoritativeActiveCartContainer: true
+    });
+    expect(selectedLevel).toMatchObject({
+      safeAttributes: { "data-testid": "cart-line-identity-controls" },
+      hasPriceLikeContent: false,
+      quantityCandidates: [1],
+      itemIds: ["10447842"]
+    });
+    expect(selectedPriceProbe).toMatchObject({
+      safeAttributes: { "data-automation-id": "product-price", "aria-label": "current price $3.44" },
+      parsedCurrencyCandidates: [3.44],
+      insideActiveCart: true,
+      insideSummary: false,
+      insideRecommendation: false,
+      insideSavedForLater: false,
+      insidePromotion: false,
+      reason: "selected item-local price"
+    });
+    expect(selectedPriceProbe?.nearestCommonAncestor?.safeAttributes).toMatchObject({
+      "data-testid": "cart-row-associated-price"
+    });
+  });
+
+  it("treats sfl-grid and sfl-line-items as hard saved-for-later boundaries", () => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionMissingItemPriceCartFixtureHtml));
+    const pokemonDiagnostics = extraction.diagnostics.excludedProductSamples.filter(
+      (sample) => sample.itemId === "19994265476"
+    );
+
+    expect(extraction.snapshot.items.map((item) => item.itemId)).toEqual(["10447842"]);
+    expect(extraction.diagnostics.samples.map((sample) => sample.itemId)).toEqual(["10447842"]);
+    expect(pokemonDiagnostics.length).toBeGreaterThan(0);
+    expect(pokemonDiagnostics.every((sample) => sample.rejectionReason === "excluded saved for later")).toBe(true);
+    expect(pokemonDiagnostics.some((sample) => sample.hasRemoveControl)).toBe(true);
+    expect(
+      pokemonDiagnostics.flatMap((sample) =>
+        sample.ancestorLadder.map((level) => level.insideAuthoritativeActiveCartContainer)
+      )
+    ).not.toContain(true);
+  });
+
+  it.each([
+    ["$3.07", "3", "07", 3.07],
+    ["$3.44", "3", "44", 3.44],
+    ["$9.82", "9", "82", 9.82],
+    ["$7.47", "7", "47", 7.47]
+  ])("parses split item price %s without concatenating dollars and cents", (_label, dollars, cents, expected) => {
+    const extraction = extractWalmartCartSnapshot(documentFromHtml(splitPriceCartHtml({ dollars, cents })));
+
+    expect(extraction.snapshot.items[0]?.unitPrice).toBe(expected);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(Number(`${dollars}${cents}.${cents}`));
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(7.2);
+  });
+
+  it("uses current split price instead of Was price or unit price", () => {
+    const extraction = extractWalmartCartSnapshot(
+      documentFromHtml(
+        splitPriceCartHtml({
+          dollars: "9",
+          cents: "97",
+          ariaLabel: "current price $9.97 Was $14.97",
+          extraPriceMarkup: "<span>Was $14.97</span>"
+        })
+      )
+    );
+
+    expect(extraction.snapshot.items[0]?.unitPrice).toBe(9.97);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(14.97);
+    expect(extraction.snapshot.items[0]?.unitPrice).not.toBe(7.2);
+    expect(extraction.diagnostics.samples[0]?.priceCandidates).toContain(9.97);
+    expect(extraction.diagnostics.samples[0]?.priceCandidates).toContain(14.97);
+  });
+
   it("accepts a real cart item with Remove and quantity stepper even when Save for later is omitted", () => {
     const extraction = extractWalmartCartSnapshot(documentFromHtml(walmartLiveOnionCartRemoveOnlyFixtureHtml));
 
@@ -399,6 +539,35 @@ describe("Walmart post-write cart verification", () => {
     });
   });
 
+  it("analyzes the null-price onion cart fixture read-only with no cart-control invocation", () => {
+    const html = walmartLiveOnionMissingItemPriceCartFixtureHtml.replace(
+      "</aside>",
+      "<button id=\"checkout\">Checkout</button></aside>"
+    );
+    return withDom(html, "https://www.walmart.com/cart", () => {
+      let clicks = 0;
+      for (const control of Array.from(document.querySelectorAll("button, a[role='button']"))) {
+        control.addEventListener("click", () => {
+          clicks += 1;
+        });
+      }
+
+      const analysis = analyzeCurrentCartPage("onion-doc");
+
+      expect(clicks).toBe(0);
+      expect(analysis.cart).toMatchObject({
+        itemCount: 1,
+        subtotal: null,
+        challengeDetected: false
+      });
+      expect(analysis.diagnostics.itemIds).toEqual(["10447842"]);
+      expect(analysis.diagnostics.acceptedCartItemCount).toBe(1);
+      expect(analysis.diagnostics.parsedPrices).toEqual([null]);
+      expect(analysis.diagnostics.zeroWriteActions).toBe(true);
+      expect(analysis.diagnostics.checkoutInvoked).toBe(false);
+    });
+  });
+
   it("keeps SMARTCART_LIVE_WRITES_ENABLED=false enforced in config parsing", () => {
     const config = loadConfig({
       OPENAI_API_KEY: "configured",
@@ -500,6 +669,22 @@ function approvedBreadItem(): ApprovedCartPlanItem {
   };
 }
 
+function approvedOnionItem(): ApprovedCartPlanItem {
+  return {
+    requestId: "onion",
+    requestedItem: "yellow onions",
+    candidateId: "cand-onion",
+    itemId: "10447842",
+    title: "Fresh Yellow Onions, 3 lb Bag",
+    sizeText: "3 lb",
+    productUrl: "https://www.walmart.com/ip/seort/10447842",
+    canonicalProductUrl: "https://www.walmart.com/ip/seort/10447842",
+    quantity: 1,
+    unitPrice: 3.44,
+    estimatedLineTotal: 3.44
+  };
+}
+
 function cartSnapshot(
   items: Array<{ itemId: string | null; title: string; quantity: number; productUrl: string | null }>
 ): CartSnapshot {
@@ -513,4 +698,46 @@ function cartSnapshot(
     itemCount: items.reduce((sum, item) => sum + item.quantity, 0),
     challengeDetected: false
   };
+}
+
+function splitPriceCartHtml({
+  dollars,
+  cents,
+  ariaLabel = `current price $${dollars}.${cents}`,
+  extraPriceMarkup = ""
+}: {
+  dollars: string;
+  cents: string;
+  ariaLabel?: string;
+  extraPriceMarkup?: string;
+}): string {
+  const itemId = `900${dollars}${cents}`;
+  return `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <section data-testid="active-cart-items" aria-label="Cart items">
+        <article data-testid="cart-card" aria-label="Split Price Test Item">
+          <a href="/ip/Split-Price-Test-Item/${itemId}" data-testid="cart-item-title">
+            <span>Split Price Test Item, 1 ct</span>
+          </a>
+          <div data-testid="cart-item-price" aria-label="${ariaLabel}">
+            <span class="price-characteristic">$${dollars}</span>
+            <span class="price-mantissa">${cents}</span>
+            ${extraPriceMarkup}
+          </div>
+          <span data-testid="unit-price">7.2 cents/oz</span>
+          <div data-testid="quantity-stepper" aria-label="Quantity controls">
+            <button aria-label="Remove one Split Price Test Item">-</button>
+            <span aria-label="Quantity 1">1</span>
+            <button aria-label="Add one Split Price Test Item">+</button>
+          </div>
+          <button aria-label="Remove Split Price Test Item">Remove</button>
+          <button aria-label="Save for later Split Price Test Item">Save for later</button>
+        </article>
+      </section>
+    </main>
+  </body>
+</html>`;
 }

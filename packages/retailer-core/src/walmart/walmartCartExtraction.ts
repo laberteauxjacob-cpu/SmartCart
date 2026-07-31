@@ -40,6 +40,37 @@ export interface WalmartCartAncestorDiagnostic {
   reason: string | null;
 }
 
+export type WalmartCartItemPriceStatus = "resolved" | "unavailable";
+
+export interface WalmartSafeRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface WalmartElementSummary {
+  tagName: string;
+  safeAttributes: Record<string, string>;
+}
+
+export interface WalmartCartPriceAssociationDiagnostic {
+  cartRootBoundingBox: WalmartSafeRect;
+  tagName: string;
+  safeAttributes: Record<string, string>;
+  accessibleLabel: string | null;
+  parsedCurrencyCandidates: number[];
+  boundingBox: WalmartSafeRect;
+  nearestCommonAncestor: WalmartElementSummary | null;
+  insideActiveCart: boolean;
+  insideSummary: boolean;
+  insideRecommendation: boolean;
+  insideSavedForLater: boolean;
+  insidePromotion: boolean;
+  selected: boolean;
+  reason: string;
+}
+
 export interface WalmartCartItemDiagnosticSample {
   itemId: string | null;
   canonicalProductPath: string | null;
@@ -59,6 +90,9 @@ export interface WalmartCartItemDiagnosticSample {
   priceCandidates: number[];
   selectedItemPrice: number | null;
   priceDetectionSource: string | null;
+  priceStatus: WalmartCartItemPriceStatus;
+  priceAssociationDiagnostics: WalmartCartPriceAssociationDiagnostic[];
+  cartRootBoundingBox: WalmartSafeRect;
   visible: boolean;
   insideAuthoritativeActiveCartContainer: boolean;
   sectionAncestry: string[];
@@ -160,6 +194,12 @@ interface PriceExtraction {
   candidates: number[];
 }
 
+interface ResolvedCartItemPrice {
+  price: PriceExtraction;
+  status: WalmartCartItemPriceStatus;
+  diagnostics: WalmartCartPriceAssociationDiagnostic[];
+}
+
 interface SummaryExtraction {
   subtotal: number | null;
   itemCount: number | null;
@@ -221,6 +261,18 @@ const PRICE_SELECTORS = [
   "[aria-label*='price' i]",
   "[class*='price' i]"
 ];
+const PRICE_ASSOCIATION_SELECTOR = [
+  "[data-unit-price]",
+  ...PRICE_SELECTORS,
+  "[aria-label*='$']",
+  "[aria-label*='current price' i]",
+  "[data-testid*='current-price' i]",
+  "[data-automation-id*='current-price' i]",
+  "[class*='characteristic' i]",
+  "[class*='mantissa' i]",
+  "span",
+  "div"
+].join(",");
 
 const LINE_TOTAL_SELECTORS = [
   "[data-testid='line-total']",
@@ -278,6 +330,10 @@ const RECOMMENDATION_SELECTOR = [
 ].join(",");
 
 const SAVED_FOR_LATER_SELECTOR = [
+  "[data-testid='sfl-grid']",
+  "[data-testid='sfl-line-items']",
+  "[data-automation-id='sfl-grid']",
+  "[data-automation-id='sfl-line-items']",
   "[data-testid*='saved' i]",
   "[data-testid*='save-for-later' i]",
   "[data-automation-id*='saved' i]",
@@ -509,12 +565,15 @@ function discoverCartItemRoots(
           priceCandidates: [],
           selectedItemPrice: null,
           priceDetectionSource: null,
+          priceStatus: "unavailable",
+          priceAssociationDiagnostics: [],
+          cartRootBoundingBox: safeRect(link.element),
           visible: isElementVisible(link.element),
           insideAuthoritativeActiveCartContainer: false,
           sectionAncestry: sectionAncestry(link.element),
           ancestorLadder: ancestorLadderForElement(link.element, options.pageUrl, null, "not cart item root"),
           parserScore: 0,
-          selectedRootReason: "product link ancestor did not contain active cart controls, quantity, and price"
+          selectedRootReason: "product link ancestor did not contain exact active-cart identity, controls, and quantity"
         });
       }
       continue;
@@ -584,7 +643,7 @@ function analyzeCartItemRoot(
       .filter((value): value is string => Boolean(value))
   );
 
-  if (!productUrl && !itemId) {
+  if (!itemId) {
     return rejectedSample(discovery, "missing product link", link, null, signals);
   }
   if (uniqueIdentities.size > 1) {
@@ -606,7 +665,8 @@ function analyzeCartItemRoot(
     return rejectedSample(discovery, "missing quantity", link, title, signals);
   }
 
-  const unitPrice = signals.price.value;
+  const priceResolution = resolveAssociatedCartItemPrice(root, signals, options.pageUrl);
+  const unitPrice = priceResolution.price.value;
   const lineTotal =
     parsePrice(root.getAttribute("data-line-total")) ??
     firstPrice(root, LINE_TOTAL_SELECTORS) ??
@@ -632,6 +692,12 @@ function analyzeCartItemRoot(
       accepted: true,
       rejectionReason: null,
       ...sampleSignals(signals),
+      priceCandidates: priceResolution.price.candidates,
+      selectedItemPrice: unitPrice,
+      priceDetectionSource: priceResolution.price.source,
+      priceStatus: priceResolution.status,
+      priceAssociationDiagnostics: priceResolution.diagnostics,
+      cartRootBoundingBox: safeRect(root),
       sectionAncestry: sectionAncestry(root),
       ancestorLadder: ancestorLadderForElement(link?.element ?? root, options.pageUrl, root, "selected active cart root"),
       selectedRootReason: "selected active cart root"
@@ -669,6 +735,9 @@ function rejectedSample(
       accepted: false,
       rejectionReason: reason,
       ...sampleSignals(signals),
+      priceStatus: signals.price.value === null ? "unavailable" : "resolved",
+      priceAssociationDiagnostics: [],
+      cartRootBoundingBox: safeRect(discovery.root),
       sectionAncestry: sectionAncestry(discovery.root),
       ancestorLadder: ancestorLadderForElement(
         link?.element ?? discovery.root,
@@ -815,15 +884,20 @@ function isCartSemanticRoot(
   if (uniqueProductIdentities !== 1) {
     return false;
   }
+  const hasExactItemId =
+    productLinks.some((link) => Boolean(link.itemId)) || Boolean(nullableText(root.getAttribute("data-item-id"), 80));
+  if (!hasExactItemId) {
+    return false;
+  }
   const hasProductTitle =
     Boolean(firstText(root, TITLE_SELECTORS, 220)) || Boolean(nullableText(root.getAttribute("data-title"), 220));
   const hasCartAction = signals.hasRemoveControl || signals.hasSaveForLaterControl;
   const hasStepper = signals.hasDecrementControl && signals.hasIncrementControl;
   const hasQuantity = signals.quantity.value !== null;
   if (root.matches("[data-smartcart-cart-line]")) {
-    return hasProductTitle && signals.price.value !== null && hasQuantity;
+    return hasProductTitle && hasQuantity;
   }
-  return hasProductTitle && signals.price.value !== null && hasCartAction && (hasStepper || hasQuantity);
+  return hasProductTitle && hasCartAction && (hasStepper || hasQuantity);
 }
 
 function cartRootSignals(root: Element, pageUrl: string | undefined, strategy: string): CartRootSignals {
@@ -862,14 +936,22 @@ function cartRootScore(signals: CartRootSignals): number {
     (signals.hasSaveForLaterControl ? 4 : 0) +
     (signals.hasDecrementControl ? 3 : 0) +
     (signals.hasIncrementControl ? 3 : 0) +
-    (signals.quantity.value !== null ? 5 : 0) +
-    (signals.price.value !== null ? 5 : 0)
+    (signals.quantity.value !== null ? 5 : 0)
   );
 }
 
 function sampleSignals(signals: CartRootSignals): Omit<
   WalmartCartItemDiagnosticSample,
-  "itemId" | "canonicalProductPath" | "normalizedTitle" | "parsedPrice" | "parsedQuantity" | "accepted" | "rejectionReason"
+  | "itemId"
+  | "canonicalProductPath"
+  | "normalizedTitle"
+  | "parsedPrice"
+  | "parsedQuantity"
+  | "accepted"
+  | "rejectionReason"
+  | "priceStatus"
+  | "priceAssociationDiagnostics"
+  | "cartRootBoundingBox"
 > {
   return {
     chosenRootStrategy: signals.chosenRootStrategy,
@@ -991,6 +1073,176 @@ function extractCartItemPrice(root: Element): PriceExtraction {
   return firstPriceExtraction(root, PRICE_SELECTORS);
 }
 
+function resolveAssociatedCartItemPrice(
+  root: Element,
+  signals: CartRootSignals,
+  pageUrl: string | undefined
+): ResolvedCartItemPrice {
+  const diagnostics = cartItemPriceAssociationDiagnostics(root, pageUrl);
+  const selected = diagnostics.find((candidate) => candidate.selected);
+  if (selected?.parsedCurrencyCandidates[0] !== undefined) {
+    const value = selected.parsedCurrencyCandidates[0];
+    return {
+      price: {
+        value,
+        source: `associated item price:${priceSourceFromDiagnostic(selected)}`,
+        candidates: uniqueMoney([
+          value,
+          ...signals.price.candidates,
+          ...diagnostics.flatMap((candidate) => candidate.parsedCurrencyCandidates)
+        ])
+      },
+      status: "resolved",
+      diagnostics
+    };
+  }
+  return {
+    price: {
+      value: null,
+      source: null,
+      candidates: uniqueMoney([
+        ...signals.price.candidates,
+        ...diagnostics.flatMap((candidate) => candidate.parsedCurrencyCandidates)
+      ])
+    },
+    status: "unavailable",
+    diagnostics
+  };
+}
+
+function cartItemPriceAssociationDiagnostics(
+  root: Element,
+  pageUrl: string | undefined
+): WalmartCartPriceAssociationDiagnostic[] {
+  const diagnostics: WalmartCartPriceAssociationDiagnostic[] = [];
+  const seen = new Set<Element>();
+  let selected = false;
+  for (const searchRoot of associatedPriceSearchRoots(root, pageUrl)) {
+    for (const element of priceAssociationElements(searchRoot)) {
+      if (seen.has(element) || diagnostics.length >= 24) {
+        continue;
+      }
+      seen.add(element);
+      const parsedCurrencyCandidates = priceCandidatesFromElement(element);
+      if (!hasPriceAssociationSignal(element, parsedCurrencyCandidates)) {
+        continue;
+      }
+      const reason = priceAssociationRejectionReason(element, parsedCurrencyCandidates);
+      const shouldSelect = !selected && reason === null;
+      if (shouldSelect) {
+        selected = true;
+      }
+      diagnostics.push({
+        cartRootBoundingBox: safeRect(root),
+        tagName: element.tagName.toLowerCase(),
+        safeAttributes: safeAttributeSnapshot(element),
+        accessibleLabel: nullableText(accessibleText(element, 160), 160),
+        parsedCurrencyCandidates,
+        boundingBox: safeRect(element),
+        nearestCommonAncestor: elementSummary(nearestCommonAncestor(root, element)),
+        insideActiveCart: isInsideAuthoritativeActiveCartContainer(element),
+        insideSummary: hasExcludedAncestor(element, isSummaryElement),
+        insideRecommendation: hasExcludedAncestor(element, isRecommendationElement),
+        insideSavedForLater: hasExcludedAncestor(element, isSavedForLaterElement),
+        insidePromotion: hasExcludedAncestor(element, isPromotionalElement),
+        selected: shouldSelect,
+        reason: shouldSelect ? "selected item-local price" : reason ?? "alternate item-local price candidate"
+      });
+    }
+  }
+  return diagnostics;
+}
+
+function associatedPriceSearchRoots(root: Element, pageUrl: string | undefined): Element[] {
+  const roots: Element[] = [];
+  let current: Element | null = root;
+  for (let depth = 0; current && depth < 8; depth += 1) {
+    if (isDocumentBoundary(current)) {
+      break;
+    }
+    if (!isElementVisible(current) || exclusionReason(current)) {
+      break;
+    }
+    if (uniqueProductIdentityCount(collectProductLinks(current, pageUrl)) > 1) {
+      break;
+    }
+    roots.push(current);
+    if (rootElementSize(current) > 450) {
+      break;
+    }
+    current = current.parentElement;
+  }
+  return roots;
+}
+
+function priceAssociationElements(root: Element): Element[] {
+  const elements = [
+    ...(hasPriceAssociationSignal(root, priceCandidatesFromElement(root)) ? [root] : []),
+    ...Array.from(root.querySelectorAll(PRICE_ASSOCIATION_SELECTOR))
+  ];
+  return elements.filter((element) => isElementVisible(element));
+}
+
+function hasPriceAssociationSignal(element: Element, parsedCurrencyCandidates: number[]): boolean {
+  if (parsedCurrencyCandidates.length > 0) {
+    return true;
+  }
+  return /\$|current\s+price|price|characteristic|mantissa/i.test(accessibleText(element, 160));
+}
+
+function priceAssociationRejectionReason(element: Element, parsedCurrencyCandidates: number[]): string | null {
+  if (!isElementVisible(element)) {
+    return "hidden or inactive";
+  }
+  if (hasExcludedAncestor(element, isSummaryElement)) {
+    return "excluded summary";
+  }
+  if (hasExcludedAncestor(element, isRecommendationElement)) {
+    return "excluded recommendation";
+  }
+  if (hasExcludedAncestor(element, isSavedForLaterElement)) {
+    return "excluded saved for later";
+  }
+  if (hasExcludedAncestor(element, isPromotionalElement)) {
+    return "excluded promotion";
+  }
+  if (!isInsideAuthoritativeActiveCartContainer(element)) {
+    return "outside authoritative active cart container";
+  }
+  const label = accessibleText(element, 180);
+  if (isItemPriceContextExcluded(element, label)) {
+    return "not item-local current price";
+  }
+  if (parsedCurrencyCandidates.length === 0) {
+    return "no currency candidate";
+  }
+  return null;
+}
+
+function priceSourceFromDiagnostic(diagnostic: WalmartCartPriceAssociationDiagnostic): string {
+  return sanitizeText(
+    [
+      diagnostic.safeAttributes["data-testid"],
+      diagnostic.safeAttributes["data-automation-id"],
+      diagnostic.safeAttributes["aria-label"],
+      diagnostic.tagName
+    ]
+      .filter(Boolean)
+      .join(":"),
+    140
+  );
+}
+
+function elementSummary(element: Element | null): WalmartElementSummary | null {
+  if (!element) {
+    return null;
+  }
+  return {
+    tagName: element.tagName.toLowerCase(),
+    safeAttributes: safeAttributeSnapshot(element)
+  };
+}
+
 function firstPrice(root: Element | ParentNode, selectors: string[]): number | null {
   return firstPriceExtraction(root, selectors).value;
 }
@@ -1000,7 +1252,7 @@ function firstPriceExtraction(root: Element | ParentNode, selectors: string[]): 
   for (const selector of selectors) {
     for (const element of Array.from(root.querySelectorAll(selector))) {
       const label = accessibleText(element, 120);
-      if (PRICE_CONTEXT_EXCLUSION.test(label)) {
+      if (isItemPriceContextExcluded(element, label)) {
         continue;
       }
       const prices = priceCandidatesFromElement(element);
@@ -1024,17 +1276,27 @@ function priceCandidatesFromElement(element: Element): number[] {
   if (contentPrice !== null && !PRICE_CONTEXT_EXCLUSION.test(accessibleText(element, 120))) {
     return [contentPrice];
   }
+  const label = accessibleText(element, 180);
+  const fullCurrencyPrices = parseCurrencyPrices(label);
+  const decimalCurrencyPrices = fullCurrencyPrices.filter((price) =>
+    new RegExp(`\\$\\s*${escapeMoneyForPattern(price)}`).test(label.replace(/,/g, ""))
+  );
+  if (decimalCurrencyPrices.length > 0) {
+    return uniqueMoney([...decimalCurrencyPrices, ...fullCurrencyPrices.filter((price) => !Number.isInteger(price))]);
+  }
   const split = parseSplitPrice(element);
   if (split !== null) {
-    return [split];
+    return uniqueMoney([split, ...fullCurrencyPrices.filter((price) => !Number.isInteger(price))]);
   }
-  const label = accessibleText(element, 180);
+  const descendantSplit = firstDescendantSplitPrice(element);
+  if (descendantSplit !== null) {
+    return uniqueMoney([descendantSplit, ...fullCurrencyPrices.filter((price) => !Number.isInteger(price))]);
+  }
   if (isPartialDollarFragment(element, label)) {
     return [];
   }
-  const currencyPrices = parseCurrencyPrices(label);
-  if (currencyPrices.length > 0) {
-    return currencyPrices;
+  if (fullCurrencyPrices.length > 0) {
+    return fullCurrencyPrices;
   }
   return [];
 }
@@ -1053,17 +1315,23 @@ function parseCurrencyPrices(value: string): number[] {
 }
 
 function parseSplitPrice(element: Element): number | null {
-  const fragments = Array.from(element.querySelectorAll("*"))
-    .map((child) => sanitizeText(child.textContent ?? "", 20))
-    .filter(Boolean);
-  const dollarFragment = fragments.find((fragment) => /^\$\s*\d{1,4}$/.test(fragment));
-  const centsFragment = fragments.find((fragment) => /^\d{2}$/.test(fragment));
-  if (!dollarFragment || !centsFragment) {
-    return null;
+  const fragments = directSplitPriceFragments(element);
+  for (let index = 0; index < fragments.length - 1; index += 1) {
+    const dollarFragment = fragments[index];
+    const centsFragment = fragments[index + 1];
+    if (!dollarFragment || !centsFragment) {
+      continue;
+    }
+    if (!/^\$\s*\d{1,4}$/.test(dollarFragment.text) || !/^\d{2}$/.test(centsFragment.text)) {
+      continue;
+    }
+    const dollars = Number(dollarFragment.text.replace(/[^0-9]/g, ""));
+    const cents = Number(centsFragment.text);
+    if (Number.isFinite(dollars) && Number.isInteger(cents) && cents >= 0 && cents <= 99) {
+      return roundMoney(dollars + cents / 100);
+    }
   }
-  const dollars = Number(dollarFragment.replace(/[^0-9]/g, ""));
-  const cents = Number(centsFragment);
-  return Number.isFinite(dollars) && Number.isInteger(cents) ? roundMoney(dollars + cents / 100) : null;
+  return null;
 }
 
 function isPartialDollarFragment(element: Element, label: string): boolean {
@@ -1071,6 +1339,69 @@ function isPartialDollarFragment(element: Element, label: string): boolean {
     return false;
   }
   return Boolean(element.parentElement && parseSplitPrice(element.parentElement) !== null);
+}
+
+function firstDescendantSplitPrice(element: Element): number | null {
+  for (const child of Array.from(element.querySelectorAll("*"))) {
+    const split = parseSplitPrice(child);
+    if (split !== null) {
+      return split;
+    }
+  }
+  return null;
+}
+
+function directSplitPriceFragments(element: Element): Array<{ element: Element; text: string }> {
+  return Array.from(element.children)
+    .map((child) => ({
+      element: child,
+      text: sanitizeText(child.textContent ?? "", 20)
+    }))
+    .filter((fragment) => {
+      if (!fragment.text) {
+        return false;
+      }
+      if (fragment.element.children.length === 0) {
+        return true;
+      }
+      return isExplicitSplitPriceFragment(fragment.element);
+    });
+}
+
+function isExplicitSplitPriceFragment(element: Element): boolean {
+  return /(?:price[-_\s])?(?:characteristic|mantissa|fraction|cents?)/i.test(
+    [
+      element.getAttribute("class"),
+      element.getAttribute("data-testid"),
+      element.getAttribute("data-automation-id"),
+      element.getAttribute("aria-label")
+    ]
+      .filter(Boolean)
+      .join(" ")
+  );
+}
+
+function escapeMoneyForPattern(value: number): string {
+  return value.toFixed(2).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isItemPriceContextExcluded(element: Element, label: string): boolean {
+  const markerText = [
+    element.getAttribute("data-testid"),
+    element.getAttribute("data-automation-id"),
+    element.getAttribute("class"),
+    element.getAttribute("aria-label"),
+    label
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (/\b(?:subtotal|estimated\s+total|order\s+minimum|minimum|fee|fees|tax|taxes|savings)\b/i.test(markerText)) {
+    return true;
+  }
+  if (/\b(?:unit[-_\s]?price|per\s+|\/\s*(?:oz|lb|ct|count|each|ea)|cents?\s*\/|cents?\s+per)\b/i.test(markerText)) {
+    return !/\bcurrent\s+price\b/i.test(markerText);
+  }
+  return false;
 }
 
 function priceSourceForElement(element: Element, selector: string): string {
@@ -1098,6 +1429,24 @@ function smallestCommonAncestor(left: Element, right: Element, fallback: Element
     current = current.parentElement;
   }
   return fallback;
+}
+
+function nearestCommonAncestor(left: Element, right: Element): Element | null {
+  let current: Element | null = left;
+  while (current) {
+    if (current.contains(right)) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  current = right;
+  while (current) {
+    if (current.contains(left)) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
 }
 
 function extractCartSummary(root: ParentNode): SummaryExtraction {
@@ -1267,7 +1616,7 @@ function exclusionReason(element: Element): CartItemRejectionReason | null {
 
 function hasExcludedAncestor(element: Element, predicate: (element: Element) => boolean): boolean {
   let current: Element | null = element;
-  for (let depth = 0; current && depth < 7; depth += 1) {
+  for (let depth = 0; current && depth < 20; depth += 1) {
     if (isDocumentBoundary(current)) {
       return false;
     }
@@ -1349,9 +1698,6 @@ function rootSelectionReason(signals: CartRootSignals, score: number): string {
   }
   if (signals.uniqueProductIdentitiesInRoot !== 1) {
     return "root does not contain exactly one active-cart product identity";
-  }
-  if (signals.price.value === null) {
-    return "missing item-local price";
   }
   if (!signals.hasRemoveControl && !signals.hasSaveForLaterControl) {
     return "missing active-cart action control";
@@ -1452,11 +1798,21 @@ function safeAttributeSnapshot(element: Element): Record<string, string> {
 }
 
 function safeBoundingBox(element: Element): { width: number; height: number } {
+  const rect = safeRect(element);
+  return {
+    width: rect.width,
+    height: rect.height
+  };
+}
+
+function safeRect(element: Element): WalmartSafeRect {
   if (typeof element.getBoundingClientRect !== "function") {
-    return { width: 0, height: 0 };
+    return { x: 0, y: 0, width: 0, height: 0 };
   }
   const box = element.getBoundingClientRect();
   return {
+    x: Math.round(box.x),
+    y: Math.round(box.y),
     width: Math.max(0, Math.round(box.width)),
     height: Math.max(0, Math.round(box.height))
   };
