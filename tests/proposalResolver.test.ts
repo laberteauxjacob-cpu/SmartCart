@@ -15,8 +15,13 @@ const secret = "proposal-resolver-test-secret-with-more-than-thirty-two-characte
 function createSession(id: string): ConversationSession {
   return {
     id,
-    lastResponseId: null,
+    activeTurnId: null,
+    status: "idle",
+    lastOpenAIResponseId: null,
+    responseHistory: [],
     pendingToolCalls: [],
+    processedToolOutputs: new Map(),
+    processedToolOutputBatches: new Map(),
     candidates: new Map(),
     createdAt: new Date(),
     updatedAt: new Date()

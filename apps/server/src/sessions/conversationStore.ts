@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import type { ProductCandidate, ToolCall } from "@smartcart/contracts";
+import { createHash, randomUUID } from "node:crypto";
+import type { ChatResponse, ProductCandidate, SmartCartToolName, ToolCall } from "@smartcart/contracts";
 
 export interface RegisteredCandidate {
   candidateId: string;
@@ -19,10 +19,47 @@ export interface RegisteredCandidate {
   observedAt: string;
 }
 
+export type ConversationStatus = "idle" | "running" | "waiting_for_tools" | "completed" | "error";
+
+export type PendingToolCallStatus = "pending" | "completed";
+
+export interface PendingToolCall {
+  callId: string;
+  toolName: SmartCartToolName;
+  arguments: Record<string, unknown>;
+  argumentsHash: string;
+  turnId: string;
+  openAIResponseId: string;
+  status: PendingToolCallStatus;
+  issuedAt: string;
+}
+
+export interface ProcessedToolOutput {
+  callId: string;
+  toolName: SmartCartToolName;
+  turnId: string;
+  openAIResponseId: string;
+  normalizedOutput: string;
+  outputHash: string;
+  receivedAt: string;
+}
+
+export interface ResponseHistoryItem {
+  responseId: string;
+  turnId: string;
+  output: unknown[];
+  receivedAt: string;
+}
+
 export interface ConversationSession {
   id: string;
-  lastResponseId: string | null;
-  pendingToolCalls: ToolCall[];
+  activeTurnId: string | null;
+  status: ConversationStatus;
+  lastOpenAIResponseId: string | null;
+  responseHistory: ResponseHistoryItem[];
+  pendingToolCalls: PendingToolCall[];
+  processedToolOutputs: Map<string, ProcessedToolOutput>;
+  processedToolOutputBatches: Map<string, ChatResponse>;
   candidates: Map<string, RegisteredCandidate>;
   createdAt: Date;
   updatedAt: Date;
@@ -30,25 +67,39 @@ export interface ConversationSession {
 
 export class ConversationStore {
   private readonly sessions = new Map<string, ConversationSession>();
+  private readonly locks = new Map<string, Promise<void>>();
 
-  public getOrCreate(id?: string): ConversationSession {
-    if (id) {
-      const existing = this.sessions.get(id);
-      if (existing) {
-        existing.updatedAt = new Date();
-        return existing;
-      }
+  public get(id: string | undefined): ConversationSession | null {
+    if (!id) {
+      return null;
     }
+    const existing = this.sessions.get(id) ?? null;
+    if (existing) {
+      existing.updatedAt = new Date();
+    }
+    return existing;
+  }
+
+  public create(): ConversationSession {
     const session: ConversationSession = {
       id: randomUUID(),
-      lastResponseId: null,
+      activeTurnId: null,
+      status: "idle",
+      lastOpenAIResponseId: null,
+      responseHistory: [],
       pendingToolCalls: [],
+      processedToolOutputs: new Map(),
+      processedToolOutputBatches: new Map(),
       candidates: new Map(),
       createdAt: new Date(),
       updatedAt: new Date()
     };
     this.sessions.set(session.id, session);
     return session;
+  }
+
+  public getOrCreate(id?: string): ConversationSession {
+    return this.get(id) ?? this.create();
   }
 
   public update(session: ConversationSession): void {
@@ -58,6 +109,26 @@ export class ConversationStore {
 
   public delete(id: string): boolean {
     return this.sessions.delete(id);
+  }
+
+  public async withConversationLock<T>(conversationId: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.locks.get(conversationId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.catch(() => undefined).then(() => current);
+    this.locks.set(conversationId, chained);
+
+    await previous.catch(() => undefined);
+    try {
+      return await run();
+    } finally {
+      release();
+      if (this.locks.get(conversationId) === chained) {
+        this.locks.delete(conversationId);
+      }
+    }
   }
 }
 
@@ -94,6 +165,105 @@ export function registerCandidate(
   };
   session.candidates.set(record.candidateId, record);
   return record;
+}
+
+export function startConversationTurn(session: ConversationSession): string {
+  const turnId = randomUUID();
+  session.activeTurnId = turnId;
+  session.status = "running";
+  session.pendingToolCalls = [];
+  session.processedToolOutputs.clear();
+  session.processedToolOutputBatches.clear();
+  session.updatedAt = new Date();
+  return turnId;
+}
+
+export function stableStringify(value: unknown): string {
+  if (value === undefined) {
+    return "undefined";
+  }
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return `{${entries
+    .map(([key, entryValue]) => `${JSON.stringify(key)}:${stableStringify(entryValue)}`)
+    .join(",")}}`;
+}
+
+export function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function hashStructuredValue(value: unknown): string {
+  return sha256(stableStringify(value));
+}
+
+export function toPendingToolCall(toolCall: ToolCall, issuedAt = new Date()): PendingToolCall {
+  return {
+    callId: toolCall.callId,
+    toolName: toolCall.toolName,
+    arguments: toolCall.arguments,
+    argumentsHash: hashStructuredValue(toolCall.arguments),
+    turnId: toolCall.turnId,
+    openAIResponseId: toolCall.openAIResponseId,
+    status: "pending",
+    issuedAt: issuedAt.toISOString()
+  };
+}
+
+export function toToolCall(pending: PendingToolCall): ToolCall {
+  return {
+    callId: pending.callId,
+    toolName: pending.toolName,
+    arguments: pending.arguments,
+    turnId: pending.turnId,
+    openAIResponseId: pending.openAIResponseId
+  };
+}
+
+export function recordResponseHistory(
+  session: ConversationSession,
+  turnId: string,
+  responseId: string,
+  output: unknown[]
+): void {
+  session.responseHistory.push({
+    responseId,
+    turnId,
+    output,
+    receivedAt: new Date().toISOString()
+  });
+}
+
+export function makeToolOutputBatchKey(
+  outputs: Array<{
+    callId: string;
+    toolName: SmartCartToolName;
+    turnId: string;
+    openAIResponseId: string;
+    output: unknown;
+  }>
+): string {
+  const normalized = outputs
+    .map((output) => ({
+      callId: output.callId,
+      toolName: output.toolName,
+      turnId: output.turnId,
+      openAIResponseId: output.openAIResponseId,
+      outputHash: hashStructuredValue(output.output)
+    }))
+    .sort((left, right) => left.callId.localeCompare(right.callId));
+  return hashStructuredValue(normalized);
+}
+
+export function cloneChatResponse(response: ChatResponse): ChatResponse {
+  return JSON.parse(JSON.stringify(response)) as ChatResponse;
 }
 
 export function getFreshCandidate(

@@ -227,18 +227,34 @@ export const SmartCartToolNameSchema = z.enum([
 export type SmartCartToolName = z.infer<typeof SmartCartToolNameSchema>;
 
 export const ToolCallSchema = z.object({
-  id: z.string().min(1).max(120),
-  name: SmartCartToolNameSchema,
-  arguments: z.record(z.string(), z.unknown())
+  callId: z.string().min(1).max(120),
+  toolName: SmartCartToolNameSchema,
+  arguments: z.record(z.string(), z.unknown()),
+  turnId: z.string().uuid(),
+  openAIResponseId: z.string().min(1).max(120)
 });
 export type ToolCall = z.infer<typeof ToolCallSchema>;
 
 export const ToolOutputSchema = z.object({
-  id: z.string().min(1).max(120),
-  name: SmartCartToolNameSchema,
+  callId: z.string().min(1).max(120),
+  toolName: SmartCartToolNameSchema,
+  turnId: z.string().uuid(),
+  openAIResponseId: z.string().min(1).max(120),
   output: z.unknown()
 });
 export type ToolOutput = z.infer<typeof ToolOutputSchema>;
+
+export const SmartCartErrorCodeSchema = z.enum([
+  "CONVERSATION_EXPIRED",
+  "INVALID_REQUEST",
+  "INVALID_TOOL_OUTPUT",
+  "TOOL_OUTPUT_CONFLICT",
+  "TURN_IN_PROGRESS",
+  "UNEXPECTED_TOOL_OUTPUT",
+  "OPENAI_API_KEY_MISSING",
+  "OPENAI_REQUEST_FAILED"
+]);
+export type SmartCartErrorCode = z.infer<typeof SmartCartErrorCodeSchema>;
 
 export const ChatRequestSchema = z
   .object({
@@ -254,12 +270,15 @@ export type ChatRequest = z.infer<typeof ChatRequestSchema>;
 
 export const ChatResponseSchema = z.object({
   conversationId: z.string().uuid(),
+  turnId: z.string().uuid().nullable(),
   assistantText: z.string().nullable(),
   toolCalls: z.array(ToolCallSchema),
   cartProposal: CartProposalSchema.nullable(),
   approvedPlan: ApprovedCartPlanSchema.nullable().optional(),
   status: z.enum(["completed", "requires_tools", "proposal_ready", "error"]),
-  error: z.string().max(400).optional()
+  error: z.string().max(400).optional(),
+  errorCode: SmartCartErrorCodeSchema.optional(),
+  diagnostics: z.record(z.string(), z.unknown()).optional()
 });
 export type ChatResponse = z.infer<typeof ChatResponseSchema>;
 

@@ -5,7 +5,6 @@ import type {
   CartProposalAlternative,
   CartProposalItem,
   ChatResponse,
-  ToolCall,
   ToolOutput
 } from "@smartcart/contracts";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -14,6 +13,10 @@ import {
   getStoredConversationId,
   setStoredConversationId
 } from "../storage/conversationStorage.js";
+import {
+  runSmartCartConversationLoop,
+  type ChatStepRequest
+} from "./conversationLoop.js";
 
 const SERVER_URL = import.meta.env.VITE_SMARTCART_SERVER_URL ?? "http://127.0.0.1:4317";
 
@@ -52,23 +55,7 @@ async function postJson<TResponse>(path: string, body: unknown): Promise<TRespon
   return (await response.json()) as TResponse;
 }
 
-function toolProgressText(toolCall: ToolCall): string {
-  if (toolCall.name === "search_walmart_products") {
-    const query = String(toolCall.arguments.query ?? "products");
-    return `Searching Walmart for ${query}...`;
-  }
-  if (toolCall.name === "get_visible_product_candidates") {
-    const requestedItem = String(toolCall.arguments.requestedItem ?? "products");
-    return `Comparing available ${requestedItem}...`;
-  }
-  if (toolCall.name === "get_current_cart_snapshot") {
-    return "Checking the current Walmart cart...";
-  }
-  return "Checking the Walmart tab...";
-}
-
 export function App() {
-  const [conversationId, setConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -86,6 +73,8 @@ export function App() {
   const [executionReport, setExecutionReport] = useState<CartExecutionReport | null>(null);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const conversationIdRef = useRef<string | null>(null);
+  const busyRef = useRef(false);
 
   const subtotalDelta = useMemo(() => {
     if (!proposal?.budget || proposal.estimatedSubtotal === null) {
@@ -95,7 +84,9 @@ export function App() {
   }, [proposal]);
 
   useEffect(() => {
-    void getStoredConversationId().then(setConversationId);
+    void getStoredConversationId().then((storedConversationId) => {
+      conversationIdRef.current = storedConversationId;
+    });
     void refreshBackend();
     void refreshWalmartStatus();
   }, []);
@@ -140,7 +131,7 @@ export function App() {
 
   async function sendMessage(text: string) {
     const trimmed = text.trim();
-    if (!trimmed || busy) {
+    if (!trimmed || busyRef.current) {
       return;
     }
     setInput("");
@@ -155,51 +146,41 @@ export function App() {
     message?: string;
     toolOutputs?: ToolOutput[];
   }): Promise<void> {
+    busyRef.current = true;
     setBusy(true);
     try {
-      let nextPayload: { message?: string; toolOutputs?: ToolOutput[] } = payload;
-      for (let step = 0; step < 24; step += 1) {
-        const response = await postJson<ChatResponse>("/api/chat", {
-          conversationId: conversationId ?? undefined,
-          message: nextPayload.message,
-          toolOutputs: nextPayload.toolOutputs ?? []
-        });
-        setDiagnostics((current) => [...current.slice(-8), response]);
-        setConversationId(response.conversationId);
-        await setStoredConversationId(response.conversationId);
-
-        if (response.status === "error") {
-          appendMessage("error", response.error ?? "SmartCart hit an error.");
-          return;
-        }
-        if (response.assistantText) {
-          appendMessage("assistant", response.assistantText);
-        }
-        if (response.status === "proposal_ready" && response.cartProposal) {
+      await runSmartCartConversationLoop({
+        initialConversationId: conversationIdRef.current,
+        payload,
+        postChat: (request: ChatStepRequest) => postJson<ChatResponse>("/api/chat", request),
+        executeTool: async (toolCall) => {
+          const output = await chrome.runtime.sendMessage({
+            type: "SMARTCART_EXECUTE_TOOL",
+            toolCall
+          });
+          if (output?.error) {
+            throw new Error(String(output.error));
+          }
+          return output;
+        },
+        onResponse: async (response) => {
+          setDiagnostics((current) => [...current.slice(-8), response]);
+          conversationIdRef.current = response.conversationId;
+          await setStoredConversationId(response.conversationId);
+        },
+        onAssistantText: (text) => appendMessage("assistant", text),
+        onStatus: (text) => appendMessage("status", text),
+        onProposalReady: (response) => {
           setProposal(response.cartProposal);
           setApprovedPlan(response.approvedPlan ?? null);
           appendMessage("status", "Your cart is ready to review.");
-          return;
-        }
-        if (response.status === "requires_tools") {
-          const outputs: ToolOutput[] = [];
-          for (const toolCall of response.toolCalls) {
-            appendMessage("status", toolProgressText(toolCall));
-            const output = await chrome.runtime.sendMessage({
-              type: "SMARTCART_EXECUTE_TOOL",
-              toolCall
-            });
-            outputs.push({ id: toolCall.id, name: toolCall.name, output });
-          }
-          nextPayload = { toolOutputs: outputs };
-          continue;
-        }
-        return;
-      }
-      appendMessage("error", "SmartCart stopped after too many tool steps. Please try again.");
+        },
+        onError: (message) => appendMessage("error", message)
+      });
     } catch (error) {
       appendMessage("error", error instanceof Error ? error.message : "Unexpected SmartCart error.");
     } finally {
+      busyRef.current = false;
       setBusy(false);
       void refreshBackend();
       void refreshWalmartStatus();
@@ -207,7 +188,7 @@ export function App() {
   }
 
   async function startNewConversation() {
-    setConversationId(null);
+    conversationIdRef.current = null;
     setMessages([]);
     setProposal(null);
     setApprovedPlan(null);
@@ -284,7 +265,7 @@ export function App() {
         approvedPlan ??
         (
           await postJson<{ approvedPlan: ApprovedCartPlan }>("/api/proposals/approve", {
-            conversationId: conversationId ?? undefined,
+            conversationId: conversationIdRef.current ?? undefined,
             proposal
           })
         ).approvedPlan;

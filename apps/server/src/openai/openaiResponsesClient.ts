@@ -1,21 +1,17 @@
 import type {
-  ChatRequest,
   ChatResponse,
   ModelCartProposal,
+  SmartCartErrorCode,
   SmartCartToolName,
   ToolCall
 } from "@smartcart/contracts";
 import {
-  GetVisibleProductCandidatesOutputSchema,
   getToolInputSchema,
-  getToolOutputSchema,
   ModelCartProposalSchema,
   ToolCallSchema
 } from "@smartcart/contracts";
 import OpenAI from "openai";
 import { SMARTCART_SYSTEM_PROMPT } from "../agent/smartcartSystemPrompt.v1.js";
-import type { ConversationSession } from "../sessions/conversationStore.js";
-import { registerCandidate } from "../sessions/conversationStore.js";
 import { smartCartToolDefinitions } from "./toolDefinitions.js";
 
 export interface OpenAiResponsesConfig {
@@ -24,74 +20,84 @@ export interface OpenAiResponsesConfig {
 }
 
 export interface ResponsesStepResult {
-  responseId: string | null;
+  responseId: string;
+  outputItems: unknown[];
   assistantText: string | null;
   toolCalls: ToolCall[];
   cartProposal: ModelCartProposal | null;
 }
 
+export interface ValidatedToolOutputForOpenAI {
+  callId: string;
+  output: unknown;
+}
+
+export interface ResponsesCreateApi {
+  create(request: Record<string, unknown>): Promise<unknown>;
+}
+
 export class OpenAiResponsesClient {
-  private readonly client: OpenAI;
+  private readonly responses: ResponsesCreateApi;
   private readonly model: string;
 
-  public constructor(config: OpenAiResponsesConfig) {
-    this.client = new OpenAI({ apiKey: config.apiKey });
+  public constructor(config: OpenAiResponsesConfig, responsesApi?: ResponsesCreateApi) {
+    this.responses = responsesApi ?? (new OpenAI({ apiKey: config.apiKey }).responses as ResponsesCreateApi);
     this.model = config.model;
   }
 
-  public async runStep(
-    session: ConversationSession,
-    request: ChatRequest
+  public async runUserMessage(
+    turnId: string,
+    message: string,
+    previousResponseId: string | null
   ): Promise<ResponsesStepResult> {
-    const input = this.buildInput(request, session);
-    const response = await this.client.responses.create({
+    const response = await this.createResponse(turnId, previousResponseId, [
+      {
+        role: "user",
+        content: [{ type: "input_text", text: message }]
+      }
+    ]);
+    return response;
+  }
+
+  public async runToolOutputs(
+    turnId: string,
+    previousResponseId: string,
+    outputs: ValidatedToolOutputForOpenAI[]
+  ): Promise<ResponsesStepResult> {
+    return this.createResponse(
+      turnId,
+      previousResponseId,
+      outputs.map((output) => ({
+        type: "function_call_output",
+        call_id: output.callId,
+        output: JSON.stringify(output.output)
+      }))
+    );
+  }
+
+  private async createResponse(
+    turnId: string,
+    previousResponseId: string | null,
+    input: unknown[]
+  ): Promise<ResponsesStepResult> {
+    const response = await this.responses.create({
       model: this.model,
       instructions: SMARTCART_SYSTEM_PROMPT,
-      previous_response_id: session.lastResponseId ?? undefined,
+      previous_response_id: previousResponseId ?? undefined,
       tools: smartCartToolDefinitions as any,
       input
     } as any);
 
-    return this.parseResponse(response);
+    return this.parseResponse(response, turnId);
   }
 
-  private buildInput(request: ChatRequest, session: ConversationSession): any[] {
-    const input: any[] = [];
-    if (request.message?.trim()) {
-      input.push({
-        role: "user",
-        content: [{ type: "input_text", text: request.message.trim() }]
-      });
-    }
-    for (const output of request.toolOutputs) {
-      const pending = session.pendingToolCalls.find((toolCall) => toolCall.id === output.id);
-      if (!pending) {
-        throw new Error(`Unexpected tool output ${output.id}.`);
-      }
-      if (pending.name !== output.name) {
-        throw new Error(`Tool output ${output.id} has the wrong tool name.`);
-      }
-      const schema = getToolOutputSchema(output.name);
-      const validated = schema.parse(output.output);
-      if (output.name === "get_visible_product_candidates") {
-        const candidatesOutput = GetVisibleProductCandidatesOutputSchema.parse(validated);
-        const sourceQuery = String(pending.arguments.requestedItem ?? candidatesOutput.requestedItem);
-        for (const candidate of candidatesOutput.candidates) {
-          registerCandidate(session, candidate, sourceQuery);
-        }
-      }
-      input.push({
-        type: "function_call_output",
-        call_id: output.id,
-        output: JSON.stringify(validated)
-      });
-    }
-    return input;
-  }
-
-  private parseResponse(response: any): ResponsesStepResult {
+  private parseResponse(response: any, turnId: string): ResponsesStepResult {
     const toolCalls: ToolCall[] = [];
     let cartProposal: ModelCartProposal | null = null;
+    const responseId = typeof response.id === "string" ? response.id : null;
+    if (!responseId) {
+      throw new Error("OpenAI response did not include a response id.");
+    }
     const outputItems = Array.isArray(response.output) ? response.output : [];
 
     for (const item of outputItems) {
@@ -105,17 +111,23 @@ export class OpenAiResponsesClient {
         cartProposal = ModelCartProposalSchema.parse(args);
         continue;
       }
+      if (typeof item.call_id !== "string" || !item.call_id) {
+        throw new Error(`OpenAI function_call for ${toolName} did not include call_id.`);
+      }
       toolCalls.push(
         ToolCallSchema.parse({
-          id: String(item.call_id ?? item.id),
-          name: toolName,
-          arguments: args as Record<string, unknown>
+          callId: item.call_id,
+          toolName,
+          arguments: args as Record<string, unknown>,
+          turnId,
+          openAIResponseId: responseId
         })
       );
     }
 
     return {
-      responseId: typeof response.id === "string" ? response.id : null,
+      responseId,
+      outputItems,
       assistantText: extractAssistantText(response),
       toolCalls,
       cartProposal
@@ -145,14 +157,20 @@ function extractAssistantText(response: any): string | null {
 
 export function makeErrorChatResponse(
   conversationId: string,
-  message: string
-): Pick<ChatResponse, "conversationId" | "assistantText" | "toolCalls" | "cartProposal" | "status" | "error"> {
+  message: string,
+  code: SmartCartErrorCode,
+  diagnostics?: Record<string, unknown>,
+  turnId: string | null = null
+): ChatResponse {
   return {
     conversationId,
+    turnId,
     assistantText: null,
     toolCalls: [],
     cartProposal: null,
     status: "error",
-    error: message
+    error: message,
+    errorCode: code,
+    diagnostics
   };
 }

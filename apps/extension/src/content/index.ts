@@ -8,7 +8,7 @@ import { waitForStablePage } from "./walmart/walmartWaitForStablePage.js";
 
 async function executeTool(toolCall: ToolCall): Promise<unknown> {
   await waitForStablePage();
-  switch (toolCall.name) {
+  switch (toolCall.toolName) {
     case "get_walmart_context":
       return getWalmartContext();
     case "get_visible_product_candidates":

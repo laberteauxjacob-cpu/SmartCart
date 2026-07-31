@@ -52,12 +52,14 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     const parsed = ChatRequestSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({
-        conversationId: null,
+        conversationId: agent.newConversation(),
+        turnId: null,
         assistantText: null,
         toolCalls: [],
         cartProposal: null,
         status: "error",
-        error: parsed.error.message
+        error: parsed.error.message,
+        errorCode: "INVALID_REQUEST"
       });
     }
     return agent.chat(parsed.data);

@@ -6,6 +6,9 @@ import type {
   ToolCall
 } from "@smartcart/contracts";
 
+const BACKGROUND_TURN_ID = "00000000-0000-4000-8000-000000000000";
+const BACKGROUND_RESPONSE_ID = "background";
+
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 });
@@ -114,7 +117,13 @@ async function getWalmartStatus(): Promise<{
       challengeDetected: boolean;
     }>(tab.id, {
       type: "SMARTCART_TOOL",
-      toolCall: { id: "status", name: "get_walmart_context", arguments: {} }
+      toolCall: {
+        callId: "status",
+        toolName: "get_walmart_context",
+        arguments: {},
+        turnId: BACKGROUND_TURN_ID,
+        openAIResponseId: BACKGROUND_RESPONSE_ID
+      }
     });
     if (context.challengeDetected) {
       return { ok: false, text: "Walmart verification needed", selectedStoreText: null };
@@ -130,14 +139,14 @@ async function getWalmartStatus(): Promise<{
 }
 
 async function executeToolCall(toolCall: ToolCall): Promise<unknown> {
-  if (toolCall.name === "present_cart_proposal") {
+  if (toolCall.toolName === "present_cart_proposal") {
     throw new Error("present_cart_proposal is handled by the SmartCart side panel.");
   }
   const tab = await ensureWalmartTab();
   if (!tab.id) {
     throw new Error("No usable Walmart tab is available.");
   }
-  if (toolCall.name === "search_walmart_products") {
+  if (toolCall.toolName === "search_walmart_products") {
     const query = String(toolCall.arguments.query ?? "").trim().slice(0, 120);
     const url = new URL("https://www.walmart.com/search");
     url.searchParams.set("q", query);
@@ -146,7 +155,13 @@ async function executeToolCall(toolCall: ToolCall): Promise<unknown> {
     try {
       const context = await sendToContent<{ challengeDetected: boolean }>(tab.id, {
         type: "SMARTCART_TOOL",
-        toolCall: { id: `${toolCall.id}:context`, name: "get_walmart_context", arguments: {} }
+        toolCall: {
+          callId: `${toolCall.callId}:context`,
+          toolName: "get_walmart_context",
+          arguments: {},
+          turnId: toolCall.turnId,
+          openAIResponseId: toolCall.openAIResponseId
+        }
       });
       challengeDetected = context.challengeDetected;
     } catch {
