@@ -66,6 +66,7 @@ import {
   resumeWalmartBatchJob,
   runNextWalmartBatchWave,
   startWalmartBatchJob,
+  type BatchJobIdentity,
   type BatchJobStorage,
   type WalmartBatchJobDeps,
 } from "./walmartBatchJob.js";
@@ -149,22 +150,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           );
           return;
         case "SMARTCART_BATCH_JOB_GET":
-          sendResponse(await getWalmartBatchJob(makeBatchJobDeps()));
+          sendResponse(await getWalmartBatchJob(makeBatchJobDeps(), batchJobIdentityFromMessage(message)));
           return;
         case "SMARTCART_BATCH_JOB_RUN_NEXT_WAVE":
-          sendResponse(await runNextWalmartBatchWave(makeBatchJobDeps()));
+          sendResponse(
+            await runNextWalmartBatchWave(makeBatchJobDeps(), batchJobIdentityFromMessage(message)),
+          );
           return;
         case "SMARTCART_BATCH_JOB_CANCEL":
-          sendResponse(await cancelWalmartBatchJob(makeBatchJobDeps()));
+          sendResponse(
+            await cancelWalmartBatchJob(makeBatchJobDeps(), batchJobIdentityFromMessage(message)),
+          );
           return;
         case "SMARTCART_BATCH_JOB_RESUME":
-          sendResponse(await resumeWalmartBatchJob(makeBatchJobDeps()));
+          sendResponse(await resumeWalmartBatchJob(makeBatchJobDeps(), batchJobIdentityFromMessage(message)));
           return;
         case "SMARTCART_BATCH_JOB_MARK_DELIVERED":
-          sendResponse(await markWalmartBatchJobOutputDelivered(makeBatchJobDeps()));
+          sendResponse(
+            await markWalmartBatchJobOutputDelivered(
+              makeBatchJobDeps(),
+              batchJobIdentityFromMessage(message),
+            ),
+          );
           return;
         case "SMARTCART_BATCH_JOB_CLEAR":
-          sendResponse(await clearWalmartBatchJob(makeBatchJobDeps()));
+          sendResponse(
+            await clearWalmartBatchJob(makeBatchJobDeps(), batchJobIdentityFromMessage(message)),
+          );
           return;
         case "SMARTCART_TEST_WALMART_SEARCH":
           sendResponse(await runWalmartSearchDiagnostic());
@@ -311,6 +323,16 @@ function isContentReadySnapshot(value: unknown): value is ContentReadySnapshot {
     typeof snapshot.productCardCount === "number" &&
     typeof snapshot.noResultsVisible === "boolean"
   );
+}
+
+function batchJobIdentityFromMessage(message: unknown): BatchJobIdentity {
+  const record = message && typeof message === "object" ? (message as Record<string, unknown>) : {};
+  return {
+    jobId: typeof record.jobId === "string" ? record.jobId : null,
+    batchId: typeof record.batchId === "string" ? record.batchId : null,
+    expectedGeneration:
+      typeof record.expectedGeneration === "number" ? record.expectedGeneration : null,
+  };
 }
 
 function makeContentScriptConnectionDeps(): WalmartContentScriptConnectionDeps {

@@ -32,6 +32,15 @@ const DEFAULT_SETUP_TIMEOUT_MS = 20000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 45000;
 const DEFAULT_WAVE_TIMEOUT_MS = 75000;
 
+export type BatchJobErrorCode =
+  | "BATCH_JOB_ID_MISMATCH"
+  | "BATCH_JOB_GENERATION_MISMATCH"
+  | "BATCH_WAVE_ALREADY_RUNNING"
+  | "BATCH_JOB_TERMINAL"
+  | "BATCH_LATE_RESULT_DISCARDED"
+  | "BATCH_WORKER_POISONED"
+  | "BATCH_JOB_NOT_FOUND";
+
 export type BatchJobStatus =
   | "running"
   | "canceling"
@@ -46,6 +55,21 @@ export interface BatchJobStorage {
   set: (job: PersistedBatchJob) => Promise<void>;
   clear: () => Promise<void>;
 }
+
+export interface BatchJobIdentity {
+  jobId?: string | null;
+  batchId?: string | null;
+  expectedGeneration?: number | null;
+}
+
+export interface BatchJobErrorResponse {
+  ok: false;
+  code: BatchJobErrorCode;
+  message: string;
+  job: BatchJobSnapshot | null;
+}
+
+export type BatchJobResponse = BatchJobSnapshot | BatchJobEmptySnapshot | BatchJobErrorResponse;
 
 export interface WalmartBatchJobDeps {
   storage: BatchJobStorage;
@@ -74,6 +98,9 @@ export interface WalmartBatchJobDeps {
 
 export interface ActiveBatchRequest {
   requestId: string;
+  operationId: string;
+  waveLeaseId: string;
+  generation: number;
   tabId: number;
   slot: number;
   attempt: number;
@@ -91,6 +118,10 @@ export interface PersistedBatchJob {
   jobId: string;
   batchId: string;
   status: BatchJobStatus;
+  generation: number;
+  activeWaveLeaseId: string | null;
+  activeWaveStartedAt: string | null;
+  activeWaveGeneration: number | null;
   startedAt: string;
   updatedAt: string;
   lastProgressAt: string;
@@ -109,6 +140,7 @@ export interface PersistedBatchJob {
   pendingRequestIds: string[];
   activeRequests: ActiveBatchRequest[];
   workerTabIds: number[];
+  poisonedWorkerTabIds: number[];
   cancellationRequested: boolean;
   outputDelivered: boolean;
   terminalOutput: BatchSearchWalmartProductsOutput | null;
@@ -120,6 +152,9 @@ export interface BatchJobSnapshot {
   jobId: string;
   batchId: string;
   status: BatchJobStatus;
+  generation: number;
+  activeWaveLeaseId: string | null;
+  activeWaveGeneration: number | null;
   phase: "BATCH_SEARCHING" | "OPTIMIZING_CART" | "PARTIAL" | "FAILED" | "CANCELED";
   completed: number;
   total: number;
@@ -137,6 +172,7 @@ export interface BatchJobSnapshot {
   activeRequestIds: string[];
   pendingCount: number;
   workerTabCount: number;
+  poisonedWorkerTabCount: number;
   cancellationRequested: boolean;
   outputDelivered: boolean;
   diagnosticCode: string | null;
@@ -155,7 +191,24 @@ interface SingleRequestRunResult {
   request: BatchSearchWalmartRequest;
   result: BatchSearchResult;
   searchAttempts: number;
+  activeRequest: ActiveBatchRequest;
+  poisonedTabId: number | null;
 }
+
+interface WaveSettlement {
+  settled: Array<PromiseSettledResult<SingleRequestRunResult> | null>;
+  waveTimedOut: boolean;
+}
+
+interface WaveClaim {
+  job: PersistedBatchJob;
+  activeRequests: ActiveBatchRequest[];
+  waveLeaseId: string;
+  generation: number;
+}
+
+const activeWaveLeaseKeys = new Set<string>();
+let batchJobMutexTail: Promise<void> = Promise.resolve();
 
 export class BatchJobTimeoutError extends Error {
   readonly code: string;
@@ -187,145 +240,198 @@ export async function withTimeout<T>(
   }
 }
 
+export function resetBatchJobRuntimeStateForTests(): void {
+  activeWaveLeaseKeys.clear();
+  batchJobMutexTail = Promise.resolve();
+}
+
+async function withBatchJobMutex<T>(run: () => Promise<T>): Promise<T> {
+  const previous = batchJobMutexTail;
+  let release!: () => void;
+  batchJobMutexTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous.catch(() => undefined);
+  try {
+    return await run();
+  } finally {
+    release();
+  }
+}
+
+function makeErrorResponse(
+  code: BatchJobErrorCode,
+  deps: WalmartBatchJobDeps,
+  job: PersistedBatchJob | null,
+): BatchJobErrorResponse {
+  return {
+    ok: false,
+    code,
+    message: code,
+    job: job ? toSnapshot(job, deps) : null,
+  };
+}
+
 export async function startWalmartBatchJob(
   toolCall: ToolCall,
   conversationId: string | null,
   deps: WalmartBatchJobDeps,
 ): Promise<BatchJobSnapshot> {
-  const existing = await deps.storage.get();
-  if (existing && isActiveStatus(existing.status)) {
-    const repaired = await failIfStaleBuild(existing, deps);
-    if (repaired.status !== existing.status || repaired.diagnosticCode !== existing.diagnosticCode) {
-      await deps.storage.set(repaired);
-      return toSnapshot(repaired, deps);
+  return withBatchJobMutex(async () => {
+    const existing = await deps.storage.get();
+    if (existing && isActiveStatus(existing.status)) {
+      const repaired = await failIfStaleBuild(existing, deps);
+      if (
+        repaired.status !== existing.status ||
+        repaired.diagnosticCode !== existing.diagnosticCode
+      ) {
+        await deps.storage.set(repaired);
+        return toSnapshot(repaired, deps);
+      }
+      if (
+        existing.toolCall.callId === toolCall.callId ||
+        existing.jobId === toolCall.arguments.jobId
+      ) {
+        return toSnapshot(existing, deps);
+      }
+      throw new Error("BATCH_JOB_ALREADY_RUNNING");
     }
-    if (existing.toolCall.callId === toolCall.callId || existing.jobId === toolCall.arguments.jobId) {
-      return toSnapshot(existing, deps);
-    }
-    throw new Error("BATCH_JOB_ALREADY_RUNNING");
-  }
 
-  const input = parseBatchSearchInput(toolCall.arguments);
-  const startedAtMs = nowMs(deps);
-  const startedAt = isoFromMs(startedAtMs);
-  const batchId = makeBatchId(input.jobId, startedAtMs);
-  const searchConcurrency = clampBatchSearchConcurrency(deps.concurrency);
-  const context = sanitizeRetailerContextForJob(
-    await withTimeout(
-      readContextOrNull(deps),
-      deps.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS,
-      "BATCH_CONTEXT_TIMEOUT",
-    ),
-  );
-  const store = context?.storeContext ?? null;
-  const fulfillmentMode = context?.fulfillmentMode ?? "unknown";
-  deps.cache?.invalidateForStoreChange(store);
-  const cart = await withTimeout(
-    deps.readCurrentCart(),
-    deps.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS,
-    "BATCH_CART_TIMEOUT",
-  );
-  const existingCartItems = sanitizeCartLines(cart.items);
-  const results: BatchSearchResult[] = [];
-  const pendingRequestIds: string[] = [];
-  let cacheHitCount = 0;
-
-  for (const request of input.requests) {
-    const alreadySatisfiedBy = existingCartItems.find((line) =>
-      existingCartSatisfiesRequest(line, {
-        ingredient: request.ingredient ?? request.query,
-        query: request.query,
-      }),
+    const input = parseBatchSearchInput(toolCall.arguments);
+    const startedAtMs = nowMs(deps);
+    const startedAt = isoFromMs(startedAtMs);
+    const batchId = makeBatchId(input.jobId, startedAtMs);
+    const searchConcurrency = clampBatchSearchConcurrency(deps.concurrency);
+    const context = sanitizeRetailerContextForJob(
+      await withTimeout(
+        readContextOrNull(deps),
+        deps.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS,
+        "BATCH_CONTEXT_TIMEOUT",
+      ),
     );
-    if (alreadySatisfiedBy) {
-      results.push({
-        requestId: request.requestId,
-        query: request.query,
-        status: "already_satisfied",
-        candidates: [],
-        diagnosticCode: null,
-        alreadySatisfiedBy,
-        cacheHit: false,
-        retryCount: 0,
-      });
-      continue;
-    }
+    const store = context?.storeContext ?? null;
+    const fulfillmentMode = context?.fulfillmentMode ?? "unknown";
+    deps.cache?.invalidateForStoreChange(store);
+    const cart = await withTimeout(
+      deps.readCurrentCart(),
+      deps.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS,
+      "BATCH_CART_TIMEOUT",
+    );
+    const existingCartItems = sanitizeCartLines(cart.items);
+    const results: BatchSearchResult[] = [];
+    const pendingRequestIds: string[] = [];
+    let cacheHitCount = 0;
 
-    const cached = input.refresh
-      ? null
-      : (deps.cache?.get({
+    for (const request of input.requests) {
+      const alreadySatisfiedBy = existingCartItems.find((line) =>
+        existingCartSatisfiesRequest(line, {
+          ingredient: request.ingredient ?? request.query,
           query: request.query,
-          store,
-          fulfillmentMode,
-          preferredPackageText: request.preferredPackageText,
-          schemaVersion: deps.schemaVersion,
-        }) ?? null);
-    if (cached) {
-      results.push({
-        ...cached,
-        requestId: request.requestId,
-        query: request.query,
-        cacheHit: true,
-      });
-      cacheHitCount += 1;
-      continue;
+        }),
+      );
+      if (alreadySatisfiedBy) {
+        results.push({
+          requestId: request.requestId,
+          query: request.query,
+          status: "already_satisfied",
+          candidates: [],
+          diagnosticCode: null,
+          alreadySatisfiedBy,
+          cacheHit: false,
+          retryCount: 0,
+        });
+        continue;
+      }
+
+      const cached = input.refresh
+        ? null
+        : (deps.cache?.get({
+            query: request.query,
+            store,
+            fulfillmentMode,
+            preferredPackageText: request.preferredPackageText,
+            schemaVersion: deps.schemaVersion,
+          }) ?? null);
+      if (cached) {
+        results.push({
+          ...cached,
+          requestId: request.requestId,
+          query: request.query,
+          cacheHit: true,
+        });
+        cacheHitCount += 1;
+        continue;
+      }
+
+      pendingRequestIds.push(request.requestId);
     }
 
-    pendingRequestIds.push(request.requestId);
-  }
+    let job: PersistedBatchJob = {
+      schemaVersion: JOB_SCHEMA_VERSION,
+      storageBuildKey: buildStorageKey(deps.buildIdentity),
+      buildIdentity: sanitizeBuildIdentity(deps.buildIdentity),
+      batchSchemaVersion: deps.schemaVersion,
+      conversationId,
+      toolCall,
+      input,
+      jobId: input.jobId,
+      batchId,
+      status: "running",
+      generation: 0,
+      activeWaveLeaseId: null,
+      activeWaveStartedAt: null,
+      activeWaveGeneration: null,
+      startedAt,
+      updatedAt: startedAt,
+      lastProgressAt: startedAt,
+      completedAt: null,
+      searchConcurrency,
+      currentWave: 0,
+      internalSearchCount: 0,
+      cacheHitCount,
+      retryCount: 0,
+      candidateCount: countCandidates(results),
+      existingCartItems,
+      expectedContext: context,
+      expectedStore: store,
+      fulfillmentMode,
+      results,
+      pendingRequestIds,
+      activeRequests: [],
+      workerTabIds: [],
+      poisonedWorkerTabIds: [],
+      cancellationRequested: false,
+      outputDelivered: false,
+      terminalOutput: null,
+      diagnosticCode: null,
+    };
 
-  let job: PersistedBatchJob = {
-    schemaVersion: JOB_SCHEMA_VERSION,
-    storageBuildKey: buildStorageKey(deps.buildIdentity),
-    buildIdentity: sanitizeBuildIdentity(deps.buildIdentity),
-    batchSchemaVersion: deps.schemaVersion,
-    conversationId,
-    toolCall,
-    input,
-    jobId: input.jobId,
-    batchId,
-    status: "running",
-    startedAt,
-    updatedAt: startedAt,
-    lastProgressAt: startedAt,
-    completedAt: null,
-    searchConcurrency,
-    currentWave: 0,
-    internalSearchCount: 0,
-    cacheHitCount,
-    retryCount: 0,
-    candidateCount: countCandidates(results),
-    existingCartItems,
-    expectedContext: context,
-    expectedStore: store,
-    fulfillmentMode,
-    results,
-    pendingRequestIds,
-    activeRequests: [],
-    workerTabIds: [],
-    cancellationRequested: false,
-    outputDelivered: false,
-    terminalOutput: null,
-    diagnosticCode: null,
-  };
-
-  if (pendingRequestIds.length === 0) {
-    job = terminalizeJob(job, deps, "complete", null);
-  }
-  await deps.storage.set(job);
-  return toSnapshot(job, deps);
+    if (pendingRequestIds.length === 0) {
+      job = terminalizeJob(job, deps, "complete", null);
+    }
+    await deps.storage.set(job);
+    return toSnapshot(job, deps);
+  });
 }
 
 export async function getWalmartBatchJob(
   deps: WalmartBatchJobDeps,
-): Promise<BatchJobSnapshot | BatchJobEmptySnapshot> {
+  identity: BatchJobIdentity = {},
+): Promise<BatchJobResponse> {
   const job = await deps.storage.get();
   if (!job) {
     return { ok: true, job: null };
   }
+  const identityError = validateJobIdentity(job, identity, deps, {
+    requireIdentity: false,
+    validateGeneration: false,
+  });
+  if (identityError) {
+    return identityError;
+  }
   const repaired = await failIfStaleBuild(job, deps);
   if (repaired !== job) {
-    await closeWorkerTabs(repaired, deps);
+    await closeTabIds(tabsToCloseForJob(job), deps);
     await deps.storage.set(repaired);
   }
   return toSnapshot(repaired, deps);
@@ -333,18 +439,31 @@ export async function getWalmartBatchJob(
 
 export async function resumeWalmartBatchJob(
   deps: WalmartBatchJobDeps,
-): Promise<BatchJobSnapshot | BatchJobEmptySnapshot> {
-  return getWalmartBatchJob(deps);
+  identity: BatchJobIdentity = {},
+): Promise<BatchJobResponse> {
+  return getWalmartBatchJob(deps, identity);
 }
 
 export async function cancelWalmartBatchJob(
   deps: WalmartBatchJobDeps,
-): Promise<BatchJobSnapshot | BatchJobEmptySnapshot> {
-  const job = await deps.storage.get();
-  if (!job) {
-    return { ok: true, job: null };
-  }
-  if (!isTerminalStatus(job.status)) {
+  identity: BatchJobIdentity,
+): Promise<BatchJobResponse> {
+  const claim = await withBatchJobMutex(async () => {
+    const job = await deps.storage.get();
+    if (!job) {
+      return { response: makeErrorResponse("BATCH_JOB_NOT_FOUND", deps, null), tabsToClose: [] };
+    }
+    const identityError = validateJobIdentity(job, identity, deps, {
+      requireIdentity: true,
+      validateGeneration: false,
+    });
+    if (identityError) {
+      return { response: identityError, tabsToClose: [] };
+    }
+    if (isTerminalStatus(job.status)) {
+      return { response: toSnapshot(job, deps), tabsToClose: [] };
+    }
+    const tabsToClose = [...new Set(job.workerTabIds)];
     const canceled = terminalizeJob(
       {
         ...job,
@@ -355,70 +474,171 @@ export async function cancelWalmartBatchJob(
       "canceled",
       "BATCH_JOB_CANCELED",
     );
-    await closeWorkerTabs(canceled, deps);
     await deps.storage.set(canceled);
-    return toSnapshot(canceled, deps);
-  }
-  return toSnapshot(job, deps);
+    activeWaveLeaseKeys.delete(leaseKey(job));
+    return { response: toSnapshot(canceled, deps), tabsToClose };
+  });
+  await closeTabIds(claim.tabsToClose, deps);
+  return claim.response;
 }
 
-export async function clearWalmartBatchJob(deps: WalmartBatchJobDeps): Promise<{ ok: true }> {
-  const job = await deps.storage.get();
-  if (!job || isTerminalStatus(job.status)) {
+export async function clearWalmartBatchJob(
+  deps: WalmartBatchJobDeps,
+  identity: BatchJobIdentity,
+): Promise<{ ok: true } | BatchJobErrorResponse> {
+  return withBatchJobMutex(async () => {
+    const job = await deps.storage.get();
+    if (!job) {
+      return { ok: true };
+    }
+    const identityError = validateJobIdentity(job, identity, deps, {
+      requireIdentity: true,
+      validateGeneration: false,
+    });
+    if (identityError) {
+      return identityError;
+    }
+    if (!isTerminalStatus(job.status) || !job.outputDelivered) {
+      return makeErrorResponse("BATCH_JOB_TERMINAL", deps, job);
+    }
     await deps.storage.clear();
-  }
-  return { ok: true };
+    return { ok: true };
+  });
 }
 
 export async function markWalmartBatchJobOutputDelivered(
   deps: WalmartBatchJobDeps,
-): Promise<BatchJobSnapshot | BatchJobEmptySnapshot> {
-  const job = await deps.storage.get();
-  if (!job) {
-    return { ok: true, job: null };
-  }
-  const updated = {
-    ...job,
-    outputDelivered: true,
-    updatedAt: isoFromMs(nowMs(deps)),
-  };
-  await deps.storage.set(updated);
-  return toSnapshot(updated, deps);
+  identity: BatchJobIdentity,
+): Promise<BatchJobResponse> {
+  return withBatchJobMutex(async () => {
+    const job = await deps.storage.get();
+    if (!job) {
+      return makeErrorResponse("BATCH_JOB_NOT_FOUND", deps, null);
+    }
+    const identityError = validateJobIdentity(job, identity, deps, {
+      requireIdentity: true,
+      validateGeneration: false,
+    });
+    if (identityError) {
+      return identityError;
+    }
+    if (!isTerminalStatus(job.status)) {
+      return makeErrorResponse("BATCH_JOB_TERMINAL", deps, job);
+    }
+    const updated = {
+      ...job,
+      generation: job.generation + 1,
+      outputDelivered: true,
+      updatedAt: isoFromMs(nowMs(deps)),
+    };
+    await deps.storage.set(updated);
+    return toSnapshot(updated, deps);
+  });
 }
 
 export async function runNextWalmartBatchWave(
   deps: WalmartBatchJobDeps,
-): Promise<BatchJobSnapshot | BatchJobEmptySnapshot> {
-  const stored = await deps.storage.get();
-  if (!stored) {
-    return { ok: true, job: null };
-  }
-  let job = await failIfStaleBuild(stored, deps);
-  if (isTerminalStatus(job.status)) {
-    await deps.storage.set(job);
-    return toSnapshot(job, deps);
-  }
-  if (job.cancellationRequested || job.status === "canceling") {
-    job = terminalizeJob(job, deps, "canceled", "BATCH_JOB_CANCELED");
-    await closeWorkerTabs(job, deps);
-    await deps.storage.set(job);
-    return toSnapshot(job, deps);
+  identity: BatchJobIdentity,
+): Promise<BatchJobResponse> {
+  const claimResult = await withBatchJobMutex(async () => claimNextWave(deps, identity));
+  if ("response" in claimResult) {
+    await closeTabIds(claimResult.tabsToClose, deps);
+    return claimResult.response;
   }
 
-  if (job.activeRequests.length > 0) {
-    job = await repairInterruptedActiveRequests(job, deps);
+  const waveRuns = claimResult.activeRequests.map((active) =>
+    runSingleJobRequest(
+      requestById(claimResult.job, active.requestId),
+      active,
+      deps,
+      claimResult.job.expectedContext,
+      claimResult.job.toolCall,
+    ),
+  );
+  const settlement = await settleWaveWithTimeout(
+    waveRuns,
+    deps.waveTimeoutMs ?? DEFAULT_WAVE_TIMEOUT_MS,
+  );
+
+  const commitResult = await withBatchJobMutex(async () =>
+    commitWaveSettlement(deps, claimResult, settlement),
+  );
+  await closeTabIds(commitResult.tabsToClose, deps);
+  return commitResult.response;
+}
+
+async function claimNextWave(
+  deps: WalmartBatchJobDeps,
+  identity: BatchJobIdentity,
+): Promise<WaveClaim | { response: BatchJobResponse; tabsToClose: number[] }> {
+  const stored = await deps.storage.get();
+  if (!stored) {
+    return { response: makeErrorResponse("BATCH_JOB_NOT_FOUND", deps, null), tabsToClose: [] };
+  }
+  let job = stored;
+  const identityError = validateJobIdentity(job, identity, deps, {
+    requireIdentity: true,
+    validateGeneration: false,
+  });
+  if (identityError) {
+    return { response: identityError, tabsToClose: [] };
+  }
+
+  const staleChecked = await failIfStaleBuild(job, deps);
+  if (staleChecked !== job) {
+    const tabsToClose = [...new Set(job.workerTabIds)];
+    activeWaveLeaseKeys.delete(leaseKey(job));
+    await deps.storage.set(staleChecked);
+    return { response: toSnapshot(staleChecked, deps), tabsToClose };
+  }
+  job = staleChecked;
+  if (isTerminalStatus(job.status)) {
+    return { response: toSnapshot(job, deps), tabsToClose: [] };
+  }
+  if (job.cancellationRequested || job.status === "canceling") {
+    const tabsToClose = [...new Set(job.workerTabIds)];
+    const canceled = terminalizeJob(job, deps, "canceled", "BATCH_JOB_CANCELED");
+    activeWaveLeaseKeys.delete(leaseKey(job));
+    await deps.storage.set(canceled);
+    return { response: toSnapshot(canceled, deps), tabsToClose };
+  }
+
+  if (job.activeWaveLeaseId || job.activeRequests.length > 0) {
+    if (job.activeWaveLeaseId && activeWaveLeaseKeys.has(leaseKey(job))) {
+      return {
+        response: makeErrorResponse("BATCH_WAVE_ALREADY_RUNNING", deps, job),
+        tabsToClose: [],
+      };
+    }
+    const repair = repairInterruptedActiveRequests(job, deps);
+    activeWaveLeaseKeys.delete(leaseKey(job));
+    await deps.storage.set(repair.job);
+    reconstructCacheFromJob(repair.job, deps);
+    return { response: toSnapshot(repair.job, deps), tabsToClose: repair.tabsToClose };
+  }
+
+  const generationError = validateJobIdentity(job, identity, deps, {
+    requireIdentity: true,
+    validateGeneration: true,
+  });
+  if (generationError) {
+    return { response: generationError, tabsToClose: [] };
   }
 
   if (job.pendingRequestIds.length === 0) {
-    job = terminalizeJob(job, deps, statusFromResults(job.results, false), job.diagnosticCode);
-    await closeWorkerTabs(job, deps);
-    await deps.storage.set(job);
-    return toSnapshot(job, deps);
+    const terminal = terminalizeJob(job, deps, statusFromResults(job.results, false), job.diagnosticCode);
+    const tabsToClose = [...new Set(job.workerTabIds)];
+    activeWaveLeaseKeys.delete(leaseKey(job));
+    await deps.storage.set(terminal);
+    return { response: toSnapshot(terminal, deps), tabsToClose };
   }
 
+  reconstructCacheFromJob(job, deps);
   const waveRequestIds = job.pendingRequestIds.slice(0, job.searchConcurrency);
   const remainingPending = job.pendingRequestIds.slice(waveRequestIds.length);
   const currentWave = job.currentWave + 1;
+  const waveLeaseId = makeOpaqueId("wave");
+  const waveGeneration = job.generation + 1;
   const activeRequests: ActiveBatchRequest[] = [];
   const workerTabIds = [...job.workerTabIds];
   const waveStartedAt = isoFromMs(nowMs(deps));
@@ -428,6 +648,9 @@ export async function runNextWalmartBatchWave(
     const tab = await ensureWorkerTab(workerTabIds, index, request, deps);
     activeRequests.push({
       requestId: request.requestId,
+      operationId: makeOpaqueId("op"),
+      waveLeaseId,
+      generation: waveGeneration,
       tabId: tab.id,
       slot: index,
       attempt: 0,
@@ -435,58 +658,79 @@ export async function runNextWalmartBatchWave(
     });
   }
 
-  job = {
+  const claimed: PersistedBatchJob = {
     ...job,
     status: "running",
+    generation: waveGeneration,
+    activeWaveLeaseId: waveLeaseId,
+    activeWaveStartedAt: waveStartedAt,
+    activeWaveGeneration: waveGeneration,
     currentWave,
     pendingRequestIds: remainingPending,
     activeRequests,
     workerTabIds,
     updatedAt: waveStartedAt,
   };
-  await deps.storage.set(job);
+  await deps.storage.set(claimed);
+  activeWaveLeaseKeys.add(leaseKey(claimed));
+  return {
+    job: claimed,
+    activeRequests,
+    waveLeaseId,
+    generation: waveGeneration,
+  };
+}
 
-  const waveRuns = activeRequests.map((active) =>
-    runSingleJobRequest(
-      requestById(job, active.requestId),
-      active.tabId,
-      deps,
-      job.expectedContext,
-      job.toolCall,
-    ),
-  );
-  const settled = await settleWaveWithTimeout(
-    waveRuns,
-    deps.waveTimeoutMs ?? DEFAULT_WAVE_TIMEOUT_MS,
-  );
+async function commitWaveSettlement(
+  deps: WalmartBatchJobDeps,
+  claim: WaveClaim,
+  settlement: WaveSettlement,
+): Promise<{ response: BatchJobResponse; tabsToClose: number[] }> {
+  const authoritative = await deps.storage.get();
+  const claimedTabIds = claim.activeRequests.map((request) => request.tabId);
+  if (!authoritative) {
+    activeWaveLeaseKeys.delete(leaseKey(claim.job));
+    return {
+      response: makeErrorResponse("BATCH_JOB_NOT_FOUND", deps, null),
+      tabsToClose: claimedTabIds,
+    };
+  }
+  const validClaim = waveClaimStillOwnsJob(authoritative, claim);
+  if (!validClaim) {
+    activeWaveLeaseKeys.delete(leaseKey(claim.job));
+    return {
+      response: isTerminalStatus(authoritative.status)
+        ? toSnapshot(authoritative, deps)
+        : makeErrorResponse("BATCH_LATE_RESULT_DISCARDED", deps, authoritative),
+      tabsToClose: claimedTabIds,
+    };
+  }
 
   let challengeDetected = false;
-  const nextResults = new Map(job.results.map((result) => [result.requestId, result]));
+  const nextResults = new Map(authoritative.results.map((result) => [result.requestId, result]));
+  const poisonedTabIds = new Set(authoritative.poisonedWorkerTabIds);
+  const tabsToClose = new Set<number>();
   let additionalSearches = 0;
   let additionalRetries = 0;
-  let diagnosticCode = job.diagnosticCode;
+  let diagnosticCode = authoritative.diagnosticCode;
 
-  for (let index = 0; index < activeRequests.length; index += 1) {
-    const active = activeRequests[index]!;
-    const request = requestById(job, active.requestId);
-    const result = settled[index];
-    const run =
-      result?.status === "fulfilled"
-        ? result.value
-        : {
-            request,
-            result: makeFailedResult(
-              request,
-              result?.reason instanceof BatchJobTimeoutError
-                ? result.reason.code
-                : "BATCH_REQUEST_FAILED",
-              0,
-            ),
-            searchAttempts: 0,
-          };
+  for (let index = 0; index < claim.activeRequests.length; index += 1) {
+    const active = claim.activeRequests[index]!;
+    const request = requestById(authoritative, active.requestId);
+    const settled = settlement.settled[index] ?? null;
+    const run = normalizeSettledRun(settled, request, active, settlement.waveTimedOut);
     additionalSearches += run.searchAttempts;
     additionalRetries += run.result.retryCount;
     diagnosticCode = run.result.diagnosticCode ?? diagnosticCode;
+    if (run.poisonedTabId !== null) {
+      poisonedTabIds.add(run.poisonedTabId);
+      tabsToClose.add(run.poisonedTabId);
+      diagnosticCode = "BATCH_WORKER_POISONED";
+    }
+    if (!runMatchesActiveRequest(run, active)) {
+      diagnosticCode = "BATCH_LATE_RESULT_DISCARDED";
+      continue;
+    }
     nextResults.set(request.requestId, run.result);
     if (run.result.diagnosticCode === "WALMART_CHALLENGE_OR_LOGIN") {
       challengeDetected = true;
@@ -495,10 +739,10 @@ export async function runNextWalmartBatchWave(
       deps.cache?.set(
         {
           query: request.query,
-          store: job.expectedStore,
-          fulfillmentMode: job.fulfillmentMode,
+          store: authoritative.expectedStore,
+          fulfillmentMode: authoritative.fulfillmentMode,
           preferredPackageText: request.preferredPackageText,
-          schemaVersion: job.batchSchemaVersion,
+          schemaVersion: authoritative.batchSchemaVersion,
         },
         run.result,
       );
@@ -506,43 +750,48 @@ export async function runNextWalmartBatchWave(
   }
 
   const updatedAt = isoFromMs(nowMs(deps));
-  job = {
-    ...job,
+  let job: PersistedBatchJob = {
+    ...authoritative,
+    generation: authoritative.generation + 1,
+    activeWaveLeaseId: null,
+    activeWaveStartedAt: null,
+    activeWaveGeneration: null,
     activeRequests: [],
-    results: job.input.requests
+    workerTabIds: authoritative.workerTabIds.filter((tabId) => !poisonedTabIds.has(tabId)),
+    poisonedWorkerTabIds: [...poisonedTabIds],
+    results: authoritative.input.requests
       .map((request) => nextResults.get(request.requestId))
       .filter((result): result is BatchSearchResult => Boolean(result)),
-    internalSearchCount: job.internalSearchCount + additionalSearches,
-    retryCount: job.retryCount + additionalRetries,
+    internalSearchCount: authoritative.internalSearchCount + additionalSearches,
+    retryCount: authoritative.retryCount + additionalRetries,
     candidateCount: countCandidates(Array.from(nextResults.values())),
     diagnosticCode,
     updatedAt,
     lastProgressAt: updatedAt,
   };
 
+  activeWaveLeaseKeys.delete(leaseKey(authoritative));
+
   if (challengeDetected) {
+    tabsToCloseForJob(job).forEach((tabId) => tabsToClose.add(tabId));
     job = {
       ...job,
       pendingRequestIds: [],
       results: appendMissingResults(job, "BATCH_STOPPED_FOR_CHALLENGE"),
     };
     job = terminalizeJob(job, deps, "challenge", "WALMART_CHALLENGE_OR_LOGIN");
-    await closeWorkerTabs(job, deps);
-  } else if (job.cancellationRequested) {
-    job = terminalizeJob(job, deps, "canceled", "BATCH_JOB_CANCELED");
-    await closeWorkerTabs(job, deps);
   } else if (job.pendingRequestIds.length === 0) {
+    tabsToCloseForJob(job).forEach((tabId) => tabsToClose.add(tabId));
     job = terminalizeJob(job, deps, statusFromResults(job.results, false), job.diagnosticCode);
-    await closeWorkerTabs(job, deps);
   }
 
   await deps.storage.set(job);
-  return toSnapshot(job, deps);
+  return { response: toSnapshot(job, deps), tabsToClose: [...tabsToClose] };
 }
 
 async function runSingleJobRequest(
   request: BatchSearchWalmartRequest,
-  tabId: number,
+  activeRequest: ActiveBatchRequest,
   deps: WalmartBatchJobDeps,
   expectedContext: RetailerContext | null,
   parentToolCall: ToolCall,
@@ -552,13 +801,19 @@ async function runSingleJobRequest(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await withTimeout(
-        deps.navigateSearchTab(tabId, deps.buildSearchUrl(request.query)),
+        deps.navigateSearchTab(activeRequest.tabId, deps.buildSearchUrl(request.query)),
         deps.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
         "BATCH_NAVIGATION_TIMEOUT",
       );
       searchAttempts += 1;
       const search = await withTimeout(
-        deps.searchRequestInTab(tabId, request, attempt, expectedContext, parentToolCall),
+        deps.searchRequestInTab(
+          activeRequest.tabId,
+          request,
+          attempt,
+          expectedContext,
+          parentToolCall,
+        ),
         deps.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
         "BATCH_REQUEST_TIMEOUT",
       );
@@ -567,6 +822,8 @@ async function runSingleJobRequest(
           request,
           result: makeFailedResult(request, "WALMART_CHALLENGE_OR_LOGIN", retryCount),
           searchAttempts,
+          activeRequest,
+          poisonedTabId: null,
         };
       }
       if (search.status === "complete") {
@@ -574,6 +831,8 @@ async function runSingleJobRequest(
           request,
           result: makeCandidateResult(request, search.candidates, retryCount),
           searchAttempts,
+          activeRequest,
+          poisonedTabId: null,
         };
       }
       if (search.status === "no_results") {
@@ -589,6 +848,8 @@ async function runSingleJobRequest(
             retryCount,
           },
           searchAttempts,
+          activeRequest,
+          poisonedTabId: null,
         };
       }
       if (attempt === 0 && shouldRetrySearch(search.diagnosticCode)) {
@@ -599,8 +860,19 @@ async function runSingleJobRequest(
         request,
         result: makeFailedResult(request, search.diagnosticCode ?? "BATCH_SEARCH_FAILED", retryCount),
         searchAttempts,
+        activeRequest,
+        poisonedTabId: null,
       };
     } catch (error) {
+      if (error instanceof BatchJobTimeoutError) {
+        return {
+          request,
+          result: makeFailedResult(request, error.code, retryCount),
+          searchAttempts,
+          activeRequest,
+          poisonedTabId: activeRequest.tabId,
+        };
+      }
       if (attempt === 0) {
         retryCount += 1;
         continue;
@@ -615,6 +887,8 @@ async function runSingleJobRequest(
         request,
         result: makeFailedResult(request, diagnostic, retryCount),
         searchAttempts,
+        activeRequest,
+        poisonedTabId: null,
       };
     }
   }
@@ -622,21 +896,107 @@ async function runSingleJobRequest(
     request,
     result: makeFailedResult(request, "BATCH_SEARCH_FAILED", retryCount),
     searchAttempts,
+    activeRequest,
+    poisonedTabId: null,
   };
 }
 
 async function settleWaveWithTimeout(
   runs: Array<Promise<SingleRequestRunResult>>,
   waveTimeoutMs: number,
-): Promise<Array<PromiseSettledResult<SingleRequestRunResult>>> {
-  try {
-    return await withTimeout(Promise.allSettled(runs), waveTimeoutMs, "BATCH_WAVE_TIMEOUT");
-  } catch (error) {
-    return runs.map(() => ({
-      status: "rejected",
-      reason: error,
-    }));
+): Promise<WaveSettlement> {
+  const settled: Array<PromiseSettledResult<SingleRequestRunResult> | null> = runs.map(() => null);
+  let remaining = runs.length;
+  let resolved = false;
+  return new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      if (resolved) {
+        return;
+      }
+      resolved = true;
+      resolve({ settled, waveTimedOut: true });
+    }, waveTimeoutMs);
+
+    runs.forEach((run, index) => {
+      run
+        .then((value) => {
+          settled[index] = { status: "fulfilled", value };
+        })
+        .catch((reason: unknown) => {
+          settled[index] = { status: "rejected", reason };
+        })
+        .finally(() => {
+          remaining -= 1;
+          if (!resolved && remaining === 0) {
+            resolved = true;
+            clearTimeout(timeout);
+            resolve({ settled, waveTimedOut: false });
+          }
+        });
+    });
+  });
+}
+
+function normalizeSettledRun(
+  settled: PromiseSettledResult<SingleRequestRunResult> | null,
+  request: BatchSearchWalmartRequest,
+  activeRequest: ActiveBatchRequest,
+  waveTimedOut: boolean,
+): SingleRequestRunResult {
+  if (settled?.status === "fulfilled") {
+    return settled.value;
   }
+  const reason = settled?.status === "rejected" ? settled.reason : null;
+  const diagnostic =
+    reason instanceof BatchJobTimeoutError
+      ? reason.code
+      : waveTimedOut && !settled
+        ? "BATCH_WAVE_TIMEOUT"
+        : "BATCH_REQUEST_FAILED";
+  return {
+    request,
+    result: makeFailedResult(request, diagnostic, 0),
+    searchAttempts: 0,
+    activeRequest,
+    poisonedTabId: activeRequest.tabId,
+  };
+}
+
+function runMatchesActiveRequest(
+  run: SingleRequestRunResult,
+  activeRequest: ActiveBatchRequest,
+): boolean {
+  return (
+    run.activeRequest.operationId === activeRequest.operationId &&
+    run.activeRequest.waveLeaseId === activeRequest.waveLeaseId &&
+    run.activeRequest.generation === activeRequest.generation &&
+    run.activeRequest.requestId === activeRequest.requestId &&
+    run.activeRequest.tabId === activeRequest.tabId
+  );
+}
+
+function waveClaimStillOwnsJob(job: PersistedBatchJob, claim: WaveClaim): boolean {
+  return (
+    job.jobId === claim.job.jobId &&
+    job.batchId === claim.job.batchId &&
+    job.toolCall.callId === claim.job.toolCall.callId &&
+    job.status === "running" &&
+    !job.cancellationRequested &&
+    job.generation === claim.generation &&
+    job.activeWaveLeaseId === claim.waveLeaseId &&
+    job.activeWaveGeneration === claim.generation &&
+    job.activeRequests.length === claim.activeRequests.length &&
+    claim.activeRequests.every((active) =>
+      job.activeRequests.some(
+        (stored) =>
+          stored.operationId === active.operationId &&
+          stored.waveLeaseId === active.waveLeaseId &&
+          stored.generation === active.generation &&
+          stored.requestId === active.requestId &&
+          stored.tabId === active.tabId,
+      ),
+    )
+  );
 }
 
 async function ensureWorkerTab(
@@ -658,16 +1018,20 @@ async function ensureWorkerTab(
   return tab;
 }
 
-async function repairInterruptedActiveRequests(
+function repairInterruptedActiveRequests(
   job: PersistedBatchJob,
   deps: WalmartBatchJobDeps,
-): Promise<PersistedBatchJob> {
+): { job: PersistedBatchJob; tabsToClose: number[] } {
   const activeIds = job.activeRequests.map((request) => request.requestId);
-  for (const tabId of job.workerTabIds) {
-    await deps.closeTab(tabId).catch(() => undefined);
-  }
+  const tabsToClose = [...new Set(job.workerTabIds)];
   return {
+    tabsToClose,
+    job: {
     ...job,
+    generation: job.generation + 1,
+    activeWaveLeaseId: null,
+    activeWaveStartedAt: null,
+    activeWaveGeneration: null,
     pendingRequestIds: [...activeIds, ...job.pendingRequestIds].filter(
       (requestId, index, all) => all.indexOf(requestId) === index,
     ),
@@ -675,6 +1039,7 @@ async function repairInterruptedActiveRequests(
     workerTabIds: [],
     diagnosticCode: "BATCH_JOB_RESUMED_AFTER_INTERRUPTION",
     updatedAt: isoFromMs(nowMs(deps)),
+    },
   };
 }
 
@@ -708,9 +1073,14 @@ function terminalizeJob(
   return {
     ...job,
     status,
+    generation: job.generation + 1,
     results,
     pendingRequestIds: [],
+    activeWaveLeaseId: null,
+    activeWaveStartedAt: null,
+    activeWaveGeneration: null,
     activeRequests: [],
+    workerTabIds: [],
     cancellationRequested: status === "canceled" ? true : job.cancellationRequested,
     diagnosticCode: diagnosticCode ? sanitizeDiagnosticCode(diagnosticCode) : job.diagnosticCode,
     updatedAt,
@@ -845,9 +1215,60 @@ async function failIfStaleBuild(
   return terminalizeJob(job, deps, "failed", "BATCH_JOB_STALE_EXTENSION_BUILD");
 }
 
-async function closeWorkerTabs(job: PersistedBatchJob, deps: WalmartBatchJobDeps): Promise<void> {
-  const uniqueTabIds = [...new Set(job.workerTabIds)];
+async function closeTabIds(tabIds: number[], deps: WalmartBatchJobDeps): Promise<void> {
+  const uniqueTabIds = [...new Set(tabIds)];
   await Promise.all(uniqueTabIds.map((tabId) => deps.closeTab(tabId).catch(() => undefined)));
+}
+
+function tabsToCloseForJob(job: PersistedBatchJob): number[] {
+  return [...new Set([...job.workerTabIds, ...job.activeRequests.map((request) => request.tabId)])];
+}
+
+function validateJobIdentity(
+  job: PersistedBatchJob,
+  identity: BatchJobIdentity,
+  deps: WalmartBatchJobDeps,
+  options: { requireIdentity: boolean; validateGeneration: boolean },
+): BatchJobErrorResponse | null {
+  if (options.requireIdentity && (!identity.jobId || !identity.batchId)) {
+    return makeErrorResponse("BATCH_JOB_NOT_FOUND", deps, job);
+  }
+  if (identity.jobId && identity.jobId !== job.jobId) {
+    return makeErrorResponse("BATCH_JOB_ID_MISMATCH", deps, job);
+  }
+  if (identity.batchId && identity.batchId !== job.batchId) {
+    return makeErrorResponse("BATCH_JOB_ID_MISMATCH", deps, job);
+  }
+  if (
+    options.validateGeneration &&
+    typeof identity.expectedGeneration === "number" &&
+    identity.expectedGeneration !== job.generation
+  ) {
+    return makeErrorResponse("BATCH_JOB_GENERATION_MISMATCH", deps, job);
+  }
+  return null;
+}
+
+function reconstructCacheFromJob(job: PersistedBatchJob, deps: WalmartBatchJobDeps): void {
+  if (!deps.cache) {
+    return;
+  }
+  for (const request of job.input.requests) {
+    const result = job.results.find((entry) => entry.requestId === request.requestId);
+    if (!result || (result.status !== "complete" && result.status !== "no_results")) {
+      continue;
+    }
+    deps.cache.set(
+      {
+        query: request.query,
+        store: job.expectedStore,
+        fulfillmentMode: job.fulfillmentMode,
+        preferredPackageText: request.preferredPackageText,
+        schemaVersion: job.batchSchemaVersion,
+      },
+      result,
+    );
+  }
 }
 
 function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJobSnapshot {
@@ -861,6 +1282,9 @@ function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJob
     jobId: job.jobId,
     batchId: job.batchId,
     status: job.status,
+    generation: job.generation,
+    activeWaveLeaseId: job.activeWaveLeaseId,
+    activeWaveGeneration: job.activeWaveGeneration,
     phase: phaseForStatus(job.status),
     completed,
     total: job.input.requests.length,
@@ -878,6 +1302,7 @@ function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJob
     activeRequestIds: job.activeRequests.map((request) => request.requestId),
     pendingCount: job.pendingRequestIds.length,
     workerTabCount: job.workerTabIds.length,
+    poisonedWorkerTabCount: job.poisonedWorkerTabIds.length,
     cancellationRequested: job.cancellationRequested,
     outputDelivered: job.outputDelivered,
     diagnosticCode: job.diagnosticCode,
@@ -940,6 +1365,15 @@ function isoFromMs(value: number): string {
 function makeBatchId(jobId: string, startedAt: number): string {
   const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
   return `${jobId}-${Math.floor(startedAt).toString(36)}-${random}`.slice(0, 120);
+}
+
+function makeOpaqueId(prefix: string): string {
+  const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+  return `${prefix}-${random}`.slice(0, 120);
+}
+
+function leaseKey(job: PersistedBatchJob): string {
+  return `${job.jobId}:${job.batchId}:${job.activeWaveLeaseId ?? "none"}`;
 }
 
 function buildStorageKey(identity: SmartCartBuildIdentity): string {
