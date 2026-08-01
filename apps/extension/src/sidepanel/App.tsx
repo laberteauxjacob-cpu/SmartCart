@@ -27,6 +27,12 @@ import {
   type ShoppingProgressUpdate,
 } from "./conversationLoop.js";
 import {
+  acknowledgeBatchDelivery,
+  batchDeliveryFromSnapshot,
+  clearDeliveredBatchJob,
+  type BatchDeliveryContext,
+} from "./batchDelivery.js";
+import {
   buildIdentitiesMismatch,
   formatBuildLabel,
   makeBuildDiagnosticsPayload,
@@ -197,7 +203,6 @@ export function App() {
   const cancelRequestedRef = useRef(false);
   const resumeAttemptedRef = useRef(false);
   const activeBatchSnapshotRef = useRef<BatchJobSnapshot | null>(null);
-  const deliveredBatchSnapshotRef = useRef<BatchJobSnapshot | null>(null);
 
   const subtotalDelta = useMemo(() => {
     if (!proposal?.budget || proposal.estimatedSubtotal === null) {
@@ -340,7 +345,7 @@ export function App() {
     toolCall: ToolCall,
     onProgress: (update: ShoppingProgressUpdate) => void,
     isCanceled: () => boolean,
-  ): Promise<unknown> {
+  ): Promise<BatchJobSnapshot> {
     const start = await chrome.runtime.sendMessage({
       type: "SMARTCART_BATCH_JOB_START",
       toolCall,
@@ -357,7 +362,7 @@ export function App() {
     initialSnapshot: BatchJobSnapshot,
     onProgress: (update: ShoppingProgressUpdate) => void,
     isCanceled: () => boolean,
-  ): Promise<unknown> {
+  ): Promise<BatchJobSnapshot> {
     let snapshot = initialSnapshot;
     activeBatchSnapshotRef.current = snapshot;
     onProgress(progressFromBatchSnapshot(snapshot));
@@ -381,8 +386,7 @@ export function App() {
       activeBatchSnapshotRef.current = snapshot;
       onProgress(progressFromBatchSnapshot(snapshot));
     }
-    deliveredBatchSnapshotRef.current = snapshot;
-    return snapshot.terminalOutput;
+    return snapshot;
   }
 
   async function resumeStoredBatchJob() {
@@ -393,7 +397,14 @@ export function App() {
     try {
       const response = await chrome.runtime.sendMessage({ type: "SMARTCART_BATCH_JOB_RESUME" });
       const snapshot = normalizeBatchJobSnapshot(response);
-      if (!snapshot || snapshot.outputDelivered) {
+      if (!snapshot) {
+        return;
+      }
+      if (snapshot.outputDelivered && snapshot.terminalOutput) {
+        await clearDeliveredBatchJob(
+          (message) => chrome.runtime.sendMessage(message),
+          batchDeliveryFromSnapshot(snapshot),
+        );
         return;
       }
       setShoppingProgress(progressFromBatchSnapshot(snapshot));
@@ -405,10 +416,16 @@ export function App() {
       appendMessage("status", "Resuming the saved Walmart batch search.");
       busyRef.current = true;
       setBusy(true);
-      const output = snapshot.terminalOutput
-        ? snapshot.terminalOutput
+      const terminalSnapshot = snapshot.terminalOutput
+        ? snapshot
         : await continueBatchJob(snapshot, setShoppingProgress, () => cancelRequestedRef.current);
-      await runConversation({ toolOutputs: [makeToolOutput(snapshot.toolCall, output)] });
+      if (!terminalSnapshot.terminalOutput) {
+        throw new Error("The saved batch search did not produce a terminal output.");
+      }
+      await runConversation({
+        toolOutputs: [makeToolOutput(terminalSnapshot.toolCall, terminalSnapshot.terminalOutput)],
+        batchDelivery: batchDeliveryFromSnapshot(terminalSnapshot),
+      });
     } catch (error) {
       appendMessage(
         "error",
@@ -423,12 +440,13 @@ export function App() {
   async function runConversation(payload: {
     message?: string;
     toolOutputs?: ToolOutput[];
+    batchDelivery?: BatchDeliveryContext;
   }): Promise<void> {
     busyRef.current = true;
     cancelRequestedRef.current = false;
-    deliveredBatchSnapshotRef.current = null;
     setBusy(true);
     let conversationLoopError = false;
+    let batchDelivery = payload.batchDelivery ?? null;
     try {
       await runSmartCartConversationLoop({
         initialConversationId: conversationIdRef.current,
@@ -444,7 +462,14 @@ export function App() {
           }
           return output;
         },
-        executeBatchTool,
+        executeBatchTool: async (toolCall, onProgress, isCanceled) => {
+          const terminalSnapshot = await executeBatchTool(toolCall, onProgress, isCanceled);
+          if (!terminalSnapshot.terminalOutput) {
+            throw new Error("The batch search did not produce a terminal output.");
+          }
+          batchDelivery = batchDeliveryFromSnapshot(terminalSnapshot);
+          return terminalSnapshot.terminalOutput;
+        },
         onResponse: async (response) => {
           setDiagnostics((current) => [...current.slice(-8), response]);
           conversationIdRef.current = response.conversationId;
@@ -467,24 +492,11 @@ export function App() {
           appendMessage("error", message);
         },
       });
-      if (!conversationLoopError) {
-        const delivered = deliveredBatchSnapshotRef.current as BatchJobSnapshot | null;
-        if (delivered) {
-          await chrome.runtime
-            .sendMessage({
-              type: "SMARTCART_BATCH_JOB_MARK_DELIVERED",
-              jobId: delivered.jobId,
-              batchId: delivered.batchId,
-            })
-            .catch(() => undefined);
-          await chrome.runtime
-            .sendMessage({
-              type: "SMARTCART_BATCH_JOB_CLEAR",
-              jobId: delivered.jobId,
-              batchId: delivered.batchId,
-            })
-            .catch(() => undefined);
-        }
+      if (!conversationLoopError && batchDelivery) {
+        await acknowledgeBatchDelivery(
+          (message) => chrome.runtime.sendMessage(message),
+          batchDelivery,
+        );
       }
     } catch (error) {
       appendMessage(
@@ -507,7 +519,6 @@ export function App() {
     setExecutionReport(null);
     setShoppingProgress(null);
     activeBatchSnapshotRef.current = null;
-    deliveredBatchSnapshotRef.current = null;
     cancelRequestedRef.current = false;
     await clearStoredConversationId();
   }
