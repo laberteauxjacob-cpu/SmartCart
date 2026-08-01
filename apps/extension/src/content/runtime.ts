@@ -77,6 +77,28 @@ export async function getSmartCartContentReadyStatus(documentId: string): Promis
   };
 }
 
+export function getSmartCartLightweightPageStatus(documentId: string): {
+  ready: true;
+  documentNonce: string;
+  readyState: DocumentReadyState;
+  pageType: ReturnType<typeof detectPageType>;
+  currentUrl: string | null;
+  challengeDetected: boolean;
+  productCardCount: number;
+  noResultsVisible: boolean;
+} {
+  return {
+    ready: true,
+    documentNonce: documentId,
+    readyState: document.readyState,
+    pageType: detectPageType(),
+    currentUrl: normalizeWalmartUrl(window.location.href),
+    challengeDetected: detectChallenge(),
+    productCardCount: getVisibleProductCardCount(),
+    noResultsVisible: detectNoResultsState(),
+  };
+}
+
 export function getSmartCartPageType(): ReturnType<typeof detectPageType> {
   return detectPageType();
 }
@@ -110,6 +132,9 @@ export async function handleSmartCartContentMessage(
 
   if (typedMessage.type === "SMARTCART_CONTENT_READY") {
     return getSmartCartContentReadyStatus(documentId);
+  }
+  if (typedMessage.type === "SMARTCART_LIGHTWEIGHT_PAGE_STATUS") {
+    return getSmartCartLightweightPageStatus(documentId);
   }
   if (typedMessage.type === "SMARTCART_SUBMIT_WALMART_SEARCH") {
     return submitWalmartHeaderSearch(

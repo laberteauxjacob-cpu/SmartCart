@@ -221,7 +221,10 @@ export function recordBatchSearchJobOutput(
   observedAt = new Date(),
 ): ShoppingJobState {
   const failedRequestIds = output.results
-    .filter((result) => result.status === "failed" || result.status === "no_results")
+    .filter(
+      (result) =>
+        result.status === "failed" || result.status === "no_results" || result.status === "canceled",
+    )
     .map((result) => result.requestId);
   const successfulRequestIds = output.results
     .filter((result) => result.status === "complete" || result.status === "already_satisfied")
@@ -231,9 +234,11 @@ export function recordBatchSearchJobOutput(
       ? "OPTIMIZING_CART"
       : output.status === "partial"
         ? "PARTIAL"
-        : output.status === "challenge"
-          ? "FAILED"
-          : "FAILED";
+        : output.status === "canceled"
+          ? "CANCELED"
+          : output.status === "challenge"
+            ? "FAILED"
+            : "FAILED";
   const timestamp = observedAt.toISOString();
   const existing = session.shoppingJob?.jobId === output.jobId ? session.shoppingJob : null;
   const state: ShoppingJobState = {

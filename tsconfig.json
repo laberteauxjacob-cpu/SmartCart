@@ -4,7 +4,7 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["tests/**/*.ts", "vitest.config.ts"],
+  "include": ["tests/**/*.ts", "scripts/**/*.ts", "vitest.config.ts"],
   "references": [
     { "path": "./packages/contracts" },
     { "path": "./packages/retailer-core" },

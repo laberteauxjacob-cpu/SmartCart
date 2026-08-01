@@ -211,6 +211,7 @@ export const BatchSearchResultStatusSchema = z.enum([
   "already_satisfied",
   "no_results",
   "failed",
+  "canceled",
 ]);
 export type BatchSearchResultStatus = z.infer<typeof BatchSearchResultStatusSchema>;
 
@@ -232,7 +233,7 @@ export const BatchSearchWalmartProductsOutputSchema = z
   .object({
     jobId: z.string().max(80),
     batchId: z.string().max(120),
-    status: z.enum(["complete", "partial", "challenge", "failed"]),
+    status: z.enum(["complete", "partial", "challenge", "failed", "canceled"]),
     results: z.array(BatchSearchResultSchema).max(25),
     completedCount: z.number().int().min(0).max(25),
     failedCount: z.number().int().min(0).max(25),

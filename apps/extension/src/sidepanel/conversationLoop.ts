@@ -18,6 +18,11 @@ export interface ShoppingProgressUpdate {
   currentWave: number | null;
   elapsedMs: number;
   failed: number;
+  startedAt?: string;
+  updatedAt?: string;
+  lastProgressAt?: string;
+  stalled?: boolean;
+  diagnosticCode?: string | null;
 }
 
 export interface SmartCartConversationLoopOptions {
@@ -25,6 +30,11 @@ export interface SmartCartConversationLoopOptions {
   payload: ConversationPayload;
   postChat: (request: ChatStepRequest) => Promise<ChatResponse>;
   executeTool: (toolCall: ToolCall) => Promise<unknown>;
+  executeBatchTool?: (
+    toolCall: ToolCall,
+    onProgress: (update: ShoppingProgressUpdate) => void,
+    isCanceled: () => boolean,
+  ) => Promise<unknown>;
   onResponse: (response: ChatResponse) => Promise<void> | void;
   onAssistantText: (text: string) => void;
   onStatus: (text: string) => void;
@@ -124,7 +134,14 @@ export async function runSmartCartConversationLoop(
             elapsedMs: 0,
             failed: 0,
           });
-          const output = await options.executeTool(toolCall);
+          const output = await (options.executeBatchTool
+            ? options.executeBatchTool(
+              toolCall,
+              (update) => options.onShoppingProgress?.(update),
+              () => options.isCanceled?.() === true,
+            )
+            : options.executeTool(toolCall)
+          );
           options.onShoppingProgress?.(progressFromBatchOutput(output, total));
           outputs.push(makeToolOutput(toolCall, output));
         } else {
@@ -158,7 +175,14 @@ function progressFromBatchOutput(output: unknown, fallbackTotal: number): Shoppi
     typeof value.failedCount === "number" ? value.failedCount : Math.max(0, total - completed);
   const status = typeof value.status === "string" ? value.status : "";
   return {
-    phase: status === "complete" ? "OPTIMIZING_CART" : status === "partial" ? "PARTIAL" : "FAILED",
+    phase:
+      status === "complete"
+        ? "OPTIMIZING_CART"
+        : status === "partial"
+          ? "PARTIAL"
+          : status === "canceled"
+            ? "CANCELED"
+            : "FAILED",
     completed,
     total,
     currentWave: null,

@@ -56,7 +56,19 @@ import {
   type WalmartContentScriptConnectionDeps,
   type WalmartContentScriptOperation,
 } from "./walmartContentScriptConnection.js";
-import { executeWalmartBatchSearch, type BatchSearchTabResult } from "./walmartBatchSearch.js";
+import { type BatchSearchTabResult } from "./walmartBatchSearch.js";
+import {
+  ACTIVE_BATCH_JOB_STORAGE_KEY,
+  cancelWalmartBatchJob,
+  clearWalmartBatchJob,
+  getWalmartBatchJob,
+  markWalmartBatchJobOutputDelivered,
+  resumeWalmartBatchJob,
+  runNextWalmartBatchWave,
+  startWalmartBatchJob,
+  type BatchJobStorage,
+  type WalmartBatchJobDeps,
+} from "./walmartBatchJob.js";
 
 const BACKGROUND_TURN_ID = "00000000-0000-4000-8000-000000000000";
 const BACKGROUND_RESPONSE_ID = "background";
@@ -69,6 +81,20 @@ const contentScriptReadinessByTab = new Map<number, ContentScriptReadiness>();
 const connectorDiagnosticsByTab = new Map<number, ConnectorDiagnostics>();
 const lastSearchNavigationIdByTab = new Map<number, string>();
 const batchSearchCache = new BatchSearchCache<BatchSearchResult>();
+const batchJobStorage: BatchJobStorage = {
+  get: async () => {
+    const stored = await chrome.storage.session.get(ACTIVE_BATCH_JOB_STORAGE_KEY);
+    return (stored[ACTIVE_BATCH_JOB_STORAGE_KEY] ?? null) as Awaited<
+      ReturnType<BatchJobStorage["get"]>
+    >;
+  },
+  set: async (job) => {
+    await chrome.storage.session.set({ [ACTIVE_BATCH_JOB_STORAGE_KEY]: job });
+  },
+  clear: async () => {
+    await chrome.storage.session.remove(ACTIVE_BATCH_JOB_STORAGE_KEY);
+  },
+};
 
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
@@ -112,6 +138,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         case "SMARTCART_EXECUTE_TOOL":
           sendResponse(await executeToolCall(message.toolCall as ToolCall));
+          return;
+        case "SMARTCART_BATCH_JOB_START":
+          sendResponse(
+            await startWalmartBatchJob(
+              message.toolCall as ToolCall,
+              typeof message.conversationId === "string" ? message.conversationId : null,
+              makeBatchJobDeps(),
+            ),
+          );
+          return;
+        case "SMARTCART_BATCH_JOB_GET":
+          sendResponse(await getWalmartBatchJob(makeBatchJobDeps()));
+          return;
+        case "SMARTCART_BATCH_JOB_RUN_NEXT_WAVE":
+          sendResponse(await runNextWalmartBatchWave(makeBatchJobDeps()));
+          return;
+        case "SMARTCART_BATCH_JOB_CANCEL":
+          sendResponse(await cancelWalmartBatchJob(makeBatchJobDeps()));
+          return;
+        case "SMARTCART_BATCH_JOB_RESUME":
+          sendResponse(await resumeWalmartBatchJob(makeBatchJobDeps()));
+          return;
+        case "SMARTCART_BATCH_JOB_MARK_DELIVERED":
+          sendResponse(await markWalmartBatchJobOutputDelivered(makeBatchJobDeps()));
+          return;
+        case "SMARTCART_BATCH_JOB_CLEAR":
+          sendResponse(await clearWalmartBatchJob(makeBatchJobDeps()));
           return;
         case "SMARTCART_TEST_WALMART_SEARCH":
           sendResponse(await runWalmartSearchDiagnostic());
@@ -301,6 +354,9 @@ function inferContentScriptOperation(message: unknown): WalmartContentScriptOper
   if (type === "SMARTCART_CONTENT_READY") {
     return "status";
   }
+  if (type === "SMARTCART_LIGHTWEIGHT_PAGE_STATUS") {
+    return "status";
+  }
   if (type === "SMARTCART_SUBMIT_WALMART_SEARCH") {
     return "search";
   }
@@ -431,6 +487,21 @@ async function getContentReady(tabId: number): Promise<ContentReadySnapshot | nu
     return response;
   }
   return contentReadinessByTab.get(tabId) ?? null;
+}
+
+async function getLightweightContentStatus(tabId: number): Promise<ContentReadySnapshot | null> {
+  const response = await trySendToContent<ContentReadySnapshot>(
+    tabId,
+    {
+      type: "SMARTCART_LIGHTWEIGHT_PAGE_STATUS",
+    },
+    "status",
+  );
+  if (isContentReadySnapshot(response)) {
+    contentReadinessByTab.set(tabId, response);
+    return response;
+  }
+  return null;
 }
 
 async function waitForContentReady(
@@ -569,39 +640,54 @@ async function getWalmartStatus(): Promise<{
   }
 }
 
+function makeBatchJobDeps(): WalmartBatchJobDeps {
+  return {
+    storage: batchJobStorage,
+    concurrency: __SMARTCART_BATCH_SEARCH_CONCURRENCY__ ?? 3,
+    schemaVersion: `${EXTENSION_BUILD_IDENTITY.extensionVersion}:${EXTENSION_BUILD_IDENTITY.commit}`,
+    buildIdentity: EXTENSION_BUILD_IDENTITY,
+    cache: batchSearchCache,
+    buildSearchUrl: buildWalmartSearchUrl,
+    createSearchTab: async (url) => {
+      const created = await chrome.tabs.create({ url, active: false });
+      if (!created.id) {
+        throw new Error("SmartCart could not create a temporary Walmart search tab.");
+      }
+      return { id: created.id };
+    },
+    navigateSearchTab: async (tabId, url) => {
+      contentReadinessByTab.delete(tabId);
+      invalidateWalmartContentReadiness(contentScriptReadinessByTab, tabId);
+      connectorDiagnosticsByTab.delete(tabId);
+      await chrome.tabs.update(tabId, { url, active: false });
+      await waitForTabComplete(tabId, 15000);
+    },
+    closeTab: async (tabId) => {
+      await chrome.tabs.remove(tabId);
+    },
+    readCurrentContext: async () => {
+      const tab = await ensureWalmartTab();
+      if (!tab.id) {
+        throw new Error("No usable Walmart tab is available.");
+      }
+      return getFreshWalmartContext(tab.id);
+    },
+    readCurrentCart: readCurrentCartSnapshotFromTemporaryTab,
+    searchRequestInTab: (tabId, request, attempt, expectedContext, parentToolCall) =>
+      executeBatchSearchRequestInTab(tabId, request, parentToolCall, expectedContext, attempt),
+  };
+}
+
 async function executeToolCall(toolCall: ToolCall): Promise<unknown> {
   if (toolCall.toolName === "present_cart_proposal") {
     throw new Error("present_cart_proposal is handled by the SmartCart side panel.");
   }
+  if (toolCall.toolName === "batch_search_walmart_products") {
+    throw new Error("batch_search_walmart_products must use the SmartCart batch job API.");
+  }
   const tab = await ensureWalmartTab();
   if (!tab.id) {
     throw new Error("No usable Walmart tab is available.");
-  }
-  if (toolCall.toolName === "batch_search_walmart_products") {
-    let expectedContext: RetailerContext | null = null;
-    return executeWalmartBatchSearch(toolCall.arguments, {
-      concurrency: __SMARTCART_BATCH_SEARCH_CONCURRENCY__ ?? 3,
-      schemaVersion: `${EXTENSION_BUILD_IDENTITY.extensionVersion}:${EXTENSION_BUILD_IDENTITY.commit}`,
-      cache: batchSearchCache,
-      buildSearchUrl: buildWalmartSearchUrl,
-      createSearchTab: async (url) => {
-        const created = await chrome.tabs.create({ url, active: false });
-        if (!created.id) {
-          throw new Error("SmartCart could not create a temporary Walmart search tab.");
-        }
-        return { id: created.id };
-      },
-      closeTab: async (tabId) => {
-        await chrome.tabs.remove(tabId);
-      },
-      readCurrentContext: async () => {
-        expectedContext = await getFreshWalmartContext(tab.id!, toolCall);
-        return expectedContext;
-      },
-      readCurrentCart: readCurrentCartSnapshotFromTemporaryTab,
-      searchRequestInTab: (tabId, request, attempt) =>
-        executeBatchSearchRequestInTab(tabId, request, toolCall, expectedContext, attempt),
-    });
   }
   if (toolCall.toolName === "search_walmart_products") {
     return executeWalmartSearch(tab.id, toolCall);
@@ -871,7 +957,7 @@ async function waitForSearchLanding(
   while (Date.now() - startedAt < options.timeoutMs) {
     const tab = await chrome.tabs.get(tabId);
     const tabUrl = normalizeWalmartUrlForDiagnostics(tab.url ?? null);
-    const ready = await getContentReady(tabId);
+    const ready = (await getLightweightContentStatus(tabId)) ?? (await getContentReady(tabId));
     const contentScriptReady = contentReadyMatchesCurrentTab(
       ready,
       tabUrl,

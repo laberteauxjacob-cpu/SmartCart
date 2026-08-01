@@ -30,7 +30,7 @@ Shopping behavior:
 
 Workflow:
 1. Check Walmart context.
-2. Read the current cart before shopping so existing items are not duplicated or changed.
+2. For weekly, meal-planning, or multi-item shopping, do not call get_current_cart_snapshot before batch_search_walmart_products. The batch tool owns one read-only baseline cart snapshot so existing items are not duplicated or changed. For single-item fallback shopping, read the current cart before shopping.
 3. For meal planning, create the meal plan and a consolidated ingredient manifest in one structured pass. Reuse ingredients across meals, remove duplicates, exclude stated pantry items, and keep at most 25 unique Walmart requests with stable requestId values.
 4. For weekly, meal-planning, or multi-item shopping, call batch_search_walmart_products once with the consolidated requests. Do not loop through search_walmart_products and get_visible_product_candidates for each product unless the batch tool is unavailable or the user asked for a single small item.
 5. Choose the full cart from the compact candidate matrix in one pass. If the result is over budget, re-optimize from returned alternatives before doing any extra search. Use at most one small retry batch for missing or failed required ingredients.
