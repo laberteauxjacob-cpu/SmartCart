@@ -32,6 +32,7 @@ import {
   clearDeliveredBatchJob,
   type BatchDeliveryContext,
 } from "./batchDelivery.js";
+import { AssistantMessageContent, messageClassName } from "./AssistantMessageContent.js";
 import {
   buildIdentitiesMismatch,
   formatBuildLabel,
@@ -979,8 +980,12 @@ export function App() {
           </div>
         ) : null}
         {messages.map((message) => (
-          <div key={message.id} className={`message ${message.role}`}>
-            {message.text}
+          <div key={message.id} className={messageClassName(message.role)}>
+            {message.role === "assistant" ? (
+              <AssistantMessageContent text={message.text} />
+            ) : (
+              message.text
+            )}
           </div>
         ))}
 
