@@ -6,9 +6,11 @@ import type {
   CartProposalItem,
   ChatResponse,
   StoreVerificationResult,
+  ToolCall,
   ToolOutput,
 } from "@smartcart/contracts";
 import type { ConnectorDiagnostics } from "../background/walmartContentScriptConnection.js";
+import type { BatchJobSnapshot } from "../background/walmartBatchJob.js";
 import type { WalmartCartParserDiagnostics } from "@smartcart/retailer-core/walmart-cart-extraction";
 import type { WalmartSearchParserDiagnostics } from "@smartcart/retailer-core/walmart-search-extraction";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -19,10 +21,17 @@ import {
   setStoredConversationId,
 } from "../storage/conversationStorage.js";
 import {
+  makeToolOutput,
   runSmartCartConversationLoop,
   type ChatStepRequest,
   type ShoppingProgressUpdate,
 } from "./conversationLoop.js";
+import {
+  acknowledgeBatchDelivery,
+  batchDeliveryFromSnapshot,
+  clearDeliveredBatchJob,
+  type BatchDeliveryContext,
+} from "./batchDelivery.js";
 import {
   buildIdentitiesMismatch,
   formatBuildLabel,
@@ -192,6 +201,8 @@ export function App() {
   const conversationIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   const cancelRequestedRef = useRef(false);
+  const resumeAttemptedRef = useRef(false);
+  const activeBatchSnapshotRef = useRef<BatchJobSnapshot | null>(null);
 
   const subtotalDelta = useMemo(() => {
     if (!proposal?.budget || proposal.estimatedSubtotal === null) {
@@ -230,6 +241,7 @@ export function App() {
   useEffect(() => {
     void getStoredConversationId().then((storedConversationId) => {
       conversationIdRef.current = storedConversationId;
+      void resumeStoredBatchJob();
     });
     void refreshBackend();
     void refreshWalmartStatus();
@@ -238,6 +250,29 @@ export function App() {
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [messages, proposal, executionReport, shoppingProgress]);
+
+  useEffect(() => {
+    if (!shoppingProgress?.startedAt || isTerminalShoppingPhase(shoppingProgress.phase)) {
+      return undefined;
+    }
+    const interval = window.setInterval(() => {
+      setShoppingProgress((current) => {
+        if (!current?.startedAt || isTerminalShoppingPhase(current.phase)) {
+          return current;
+        }
+        const startedAtMs = Date.parse(current.startedAt);
+        const lastProgressAtMs = Date.parse(current.lastProgressAt ?? current.startedAt);
+        return {
+          ...current,
+          elapsedMs: Number.isFinite(startedAtMs) ? Math.max(0, Date.now() - startedAtMs) : 0,
+          stalled: Number.isFinite(lastProgressAtMs)
+            ? Date.now() - lastProgressAtMs > 45000
+            : false,
+        };
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [shoppingProgress?.phase, shoppingProgress?.startedAt]);
 
   async function refreshBackend() {
     try {
@@ -306,13 +341,112 @@ export function App() {
     await runConversation({ message: trimmed });
   }
 
+  async function executeBatchTool(
+    toolCall: ToolCall,
+    onProgress: (update: ShoppingProgressUpdate) => void,
+    isCanceled: () => boolean,
+  ): Promise<BatchJobSnapshot> {
+    const start = await chrome.runtime.sendMessage({
+      type: "SMARTCART_BATCH_JOB_START",
+      toolCall,
+      conversationId: conversationIdRef.current,
+    });
+    const snapshot = normalizeBatchJobSnapshot(start);
+    if (!snapshot) {
+      throw new Error("SmartCart could not start the batch search job.");
+    }
+    return continueBatchJob(snapshot, onProgress, isCanceled);
+  }
+
+  async function continueBatchJob(
+    initialSnapshot: BatchJobSnapshot,
+    onProgress: (update: ShoppingProgressUpdate) => void,
+    isCanceled: () => boolean,
+  ): Promise<BatchJobSnapshot> {
+    let snapshot = initialSnapshot;
+    activeBatchSnapshotRef.current = snapshot;
+    onProgress(progressFromBatchSnapshot(snapshot));
+    while (!snapshot.terminalOutput) {
+      if (isCanceled()) {
+        const canceled = await chrome.runtime.sendMessage({
+          type: "SMARTCART_BATCH_JOB_CANCEL",
+          jobId: snapshot.jobId,
+          batchId: snapshot.batchId,
+        });
+        snapshot = requireBatchJobSnapshot(canceled, "SmartCart could not cancel the batch job.");
+      } else {
+        const next = await chrome.runtime.sendMessage({
+          type: "SMARTCART_BATCH_JOB_RUN_NEXT_WAVE",
+          jobId: snapshot.jobId,
+          batchId: snapshot.batchId,
+          expectedGeneration: snapshot.generation,
+        });
+        snapshot = requireBatchJobSnapshot(next, "SmartCart could not continue the batch job.");
+      }
+      activeBatchSnapshotRef.current = snapshot;
+      onProgress(progressFromBatchSnapshot(snapshot));
+    }
+    return snapshot;
+  }
+
+  async function resumeStoredBatchJob() {
+    if (resumeAttemptedRef.current || busyRef.current) {
+      return;
+    }
+    resumeAttemptedRef.current = true;
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "SMARTCART_BATCH_JOB_RESUME" });
+      const snapshot = normalizeBatchJobSnapshot(response);
+      if (!snapshot) {
+        return;
+      }
+      if (snapshot.outputDelivered && snapshot.terminalOutput) {
+        await clearDeliveredBatchJob(
+          (message) => chrome.runtime.sendMessage(message),
+          batchDeliveryFromSnapshot(snapshot),
+        );
+        return;
+      }
+      setShoppingProgress(progressFromBatchSnapshot(snapshot));
+      activeBatchSnapshotRef.current = snapshot;
+      if (snapshot.conversationId) {
+        conversationIdRef.current = snapshot.conversationId;
+        await setStoredConversationId(snapshot.conversationId);
+      }
+      appendMessage("status", "Resuming the saved Walmart batch search.");
+      busyRef.current = true;
+      setBusy(true);
+      const terminalSnapshot = snapshot.terminalOutput
+        ? snapshot
+        : await continueBatchJob(snapshot, setShoppingProgress, () => cancelRequestedRef.current);
+      if (!terminalSnapshot.terminalOutput) {
+        throw new Error("The saved batch search did not produce a terminal output.");
+      }
+      await runConversation({
+        toolOutputs: [makeToolOutput(terminalSnapshot.toolCall, terminalSnapshot.terminalOutput)],
+        batchDelivery: batchDeliveryFromSnapshot(terminalSnapshot),
+      });
+    } catch (error) {
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Could not resume the saved batch search.",
+      );
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
   async function runConversation(payload: {
     message?: string;
     toolOutputs?: ToolOutput[];
+    batchDelivery?: BatchDeliveryContext;
   }): Promise<void> {
     busyRef.current = true;
     cancelRequestedRef.current = false;
     setBusy(true);
+    let conversationLoopError = false;
+    let batchDelivery = payload.batchDelivery ?? null;
     try {
       await runSmartCartConversationLoop({
         initialConversationId: conversationIdRef.current,
@@ -327,6 +461,14 @@ export function App() {
             throw new Error(String(output.error));
           }
           return output;
+        },
+        executeBatchTool: async (toolCall, onProgress, isCanceled) => {
+          const terminalSnapshot = await executeBatchTool(toolCall, onProgress, isCanceled);
+          if (!terminalSnapshot.terminalOutput) {
+            throw new Error("The batch search did not produce a terminal output.");
+          }
+          batchDelivery = batchDeliveryFromSnapshot(terminalSnapshot);
+          return terminalSnapshot.terminalOutput;
         },
         onResponse: async (response) => {
           setDiagnostics((current) => [...current.slice(-8), response]);
@@ -345,8 +487,17 @@ export function App() {
           );
           appendMessage("status", "Your cart is ready to review.");
         },
-        onError: (message) => appendMessage("error", message),
+        onError: (message) => {
+          conversationLoopError = true;
+          appendMessage("error", message);
+        },
       });
+      if (!conversationLoopError && batchDelivery) {
+        await acknowledgeBatchDelivery(
+          (message) => chrome.runtime.sendMessage(message),
+          batchDelivery,
+        );
+      }
     } catch (error) {
       appendMessage(
         "error",
@@ -367,14 +518,30 @@ export function App() {
     setApprovedPlan(null);
     setExecutionReport(null);
     setShoppingProgress(null);
+    activeBatchSnapshotRef.current = null;
     cancelRequestedRef.current = false;
     await clearStoredConversationId();
   }
 
-  function cancelShoppingJob() {
+  async function cancelShoppingJob() {
     cancelRequestedRef.current = true;
     setShoppingProgress((current) => (current ? { ...current, phase: "CANCELED" } : current));
-    appendMessage("status", "Cancel requested. SmartCart will stop before the next shopping step.");
+    try {
+      const currentBatch = activeBatchSnapshotRef.current;
+      const response = await chrome.runtime.sendMessage({
+        type: "SMARTCART_BATCH_JOB_CANCEL",
+        jobId: currentBatch?.jobId,
+        batchId: currentBatch?.batchId,
+      });
+      const snapshot = normalizeBatchJobSnapshot(response);
+      if (snapshot) {
+        activeBatchSnapshotRef.current = snapshot;
+        setShoppingProgress(progressFromBatchSnapshot(snapshot));
+      }
+      appendMessage("status", "Canceled the Walmart batch search. No cart changes were made.");
+    } catch {
+      appendMessage("status", "Cancel requested. SmartCart will stop before the next shopping step.");
+    }
   }
 
   function updateProposalItem(requestId: string, update: Partial<CartProposalItem>) {
@@ -580,6 +747,18 @@ export function App() {
       appendMessage("status", "Copied sanitized build diagnostics.");
     } catch {
       appendMessage("error", "Could not copy diagnostics to the clipboard.");
+    }
+  }
+
+  async function copyBatchDiagnostics() {
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "SMARTCART_BATCH_JOB_GET" });
+      await navigator.clipboard.writeText(
+        JSON.stringify(makeBatchDiagnosticsPayload(normalizeBatchJobSnapshot(response)), null, 2),
+      );
+      appendMessage("status", "Copied sanitized batch diagnostics.");
+    } catch {
+      appendMessage("error", "Could not copy batch diagnostics to the clipboard.");
     }
   }
 
@@ -819,12 +998,16 @@ export function App() {
               ) : null}
               <span>{formatElapsedMs(shoppingProgress.elapsedMs)}</span>
               {shoppingProgress.failed > 0 ? <span>{shoppingProgress.failed} failed</span> : null}
+              {shoppingProgress.stalled ? <span className="warning-text">No new progress</span> : null}
+              {shoppingProgress.diagnosticCode ? (
+                <span>{shoppingProgress.diagnosticCode}</span>
+              ) : null}
             </div>
             <button
               type="button"
               className="secondary-button"
               disabled={!busy || shoppingProgress.phase === "CANCELED"}
-              onClick={cancelShoppingJob}
+              onClick={() => void cancelShoppingJob()}
             >
               Cancel
             </button>
@@ -1134,6 +1317,9 @@ export function App() {
           <button type="button" className="secondary-button" onClick={copyBuildDiagnostics}>
             Copy diagnostics
           </button>
+          <button type="button" className="secondary-button" onClick={copyBatchDiagnostics}>
+            Copy Batch Diagnostics
+          </button>
           <button
             type="button"
             className="secondary-button"
@@ -1273,6 +1459,129 @@ function formatElapsedMs(value: number): string {
   return seconds < 60
     ? `${seconds}s elapsed`
     : `${Math.floor(seconds / 60)}m ${seconds % 60}s elapsed`;
+}
+
+function normalizeBatchJobSnapshot(value: unknown): BatchJobSnapshot | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.error) {
+    throw new Error(String(record.error));
+  }
+  if (record.ok === false) {
+    throw new Error(String(record.code ?? "BATCH_JOB_ERROR"));
+  }
+  if (record.job === null) {
+    return null;
+  }
+  if (record.ok === true && typeof record.jobId === "string") {
+    return value as BatchJobSnapshot;
+  }
+  return null;
+}
+
+function requireBatchJobSnapshot(value: unknown, fallbackMessage: string): BatchJobSnapshot {
+  const snapshot = normalizeBatchJobSnapshot(value);
+  if (!snapshot) {
+    throw new Error(fallbackMessage);
+  }
+  return snapshot;
+}
+
+function progressFromBatchSnapshot(snapshot: BatchJobSnapshot): ShoppingProgressUpdate {
+  const lastProgressAtMs = Date.parse(snapshot.lastProgressAt);
+  return {
+    phase: snapshot.phase,
+    completed: snapshot.completed,
+    total: snapshot.total,
+    currentWave: snapshot.currentWave,
+    elapsedMs: snapshot.elapsedMs,
+    failed: snapshot.failed,
+    startedAt: snapshot.startedAt,
+    updatedAt: snapshot.updatedAt,
+    lastProgressAt: snapshot.lastProgressAt,
+    stalled:
+      snapshot.phase === "BATCH_SEARCHING" &&
+      Number.isFinite(lastProgressAtMs) &&
+      Date.now() - lastProgressAtMs > 45000,
+    diagnosticCode: snapshot.diagnosticCode,
+  };
+}
+
+function isTerminalShoppingPhase(phase: ShoppingProgressUpdate["phase"]): boolean {
+  return (
+    phase === "OPTIMIZING_CART" ||
+    phase === "PROPOSAL_READY" ||
+    phase === "AWAITING_APPROVAL" ||
+    phase === "COMMITTING" ||
+    phase === "VERIFYING" ||
+    phase === "COMPLETED" ||
+    phase === "PARTIAL" ||
+    phase === "FAILED" ||
+    phase === "CANCELED"
+  );
+}
+
+function makeBatchDiagnosticsPayload(snapshot: BatchJobSnapshot | null) {
+  return {
+    generatedAt: new Date().toISOString(),
+    extensionBuildIdentity: EXTENSION_BUILD_IDENTITY,
+    batchJob: snapshot
+      ? {
+          jobId: sanitizeDiagnosticsField(snapshot.jobId),
+          batchId: sanitizeDiagnosticsField(snapshot.batchId),
+          status: sanitizeDiagnosticsField(snapshot.status),
+          generation: snapshot.generation,
+          activeWaveLeaseId: snapshot.activeWaveLeaseId
+            ? sanitizeDiagnosticsField(snapshot.activeWaveLeaseId)
+            : null,
+          activeWaveGeneration: snapshot.activeWaveGeneration,
+          phase: sanitizeDiagnosticsField(snapshot.phase),
+          completed: snapshot.completed,
+          total: snapshot.total,
+          failed: snapshot.failed,
+          currentWave: snapshot.currentWave,
+          elapsedMs: snapshot.elapsedMs,
+          searchConcurrency: snapshot.searchConcurrency,
+          internalSearchCount: snapshot.internalSearchCount,
+          cacheHitCount: snapshot.cacheHitCount,
+          retryCount: snapshot.retryCount,
+          candidateCount: snapshot.candidateCount,
+          pendingCount: snapshot.pendingCount,
+          activeRequestCount: snapshot.activeRequestIds.length,
+          workerTabCount: snapshot.workerTabCount,
+          poisonedWorkerTabCount: snapshot.poisonedWorkerTabCount,
+          cancellationRequested: snapshot.cancellationRequested,
+          outputDelivered: snapshot.outputDelivered,
+          diagnosticCode: snapshot.diagnosticCode
+            ? sanitizeDiagnosticsField(snapshot.diagnosticCode)
+            : null,
+          buildIdentity: snapshot.buildIdentity,
+          terminalOutput: snapshot.terminalOutput
+            ? {
+                status: snapshot.terminalOutput.status,
+                completedCount: snapshot.terminalOutput.completedCount,
+                failedCount: snapshot.terminalOutput.failedCount,
+                elapsedMs: snapshot.terminalOutput.elapsedMs,
+                internalSearchCount: snapshot.terminalOutput.internalSearchCount,
+                searchConcurrency: snapshot.terminalOutput.searchConcurrency,
+                candidateCount: snapshot.terminalOutput.candidateCount,
+                cacheHitCount: snapshot.terminalOutput.cacheHitCount,
+                retryCount: snapshot.terminalOutput.retryCount,
+                zeroWriteActions: snapshot.terminalOutput.zeroWriteActions,
+                checkoutInvoked: snapshot.terminalOutput.checkoutInvoked,
+              }
+            : null,
+        }
+      : null,
+  };
+}
+
+function sanitizeDiagnosticsField(value: unknown): string {
+  return String(value ?? "unknown")
+    .replace(/[^A-Za-z0-9:_.+\-TZ]/g, "_")
+    .slice(0, 120);
 }
 
 function normalizeBackendBuildIdentity(value: unknown): SmartCartBuildIdentity | null {

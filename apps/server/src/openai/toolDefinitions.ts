@@ -61,7 +61,7 @@ export const smartCartToolDefinitions = [
     type: "function",
     name: "batch_search_walmart_products",
     description:
-      "Search Walmart for up to 25 consolidated grocery or household requests in one controlled read-only batch. Use this once for weekly, meal-planning, or multi-item shopping after reading context and current cart.",
+      "Search Walmart for up to 25 consolidated grocery or household requests in one controlled read-only batch. Use this once for weekly, meal-planning, or multi-item shopping after reading context. Do not call get_current_cart_snapshot first; this batch tool owns one read-only baseline cart read.",
     strict: true,
     parameters: {
       type: "object",

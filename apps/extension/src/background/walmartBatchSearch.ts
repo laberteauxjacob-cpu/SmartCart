@@ -186,7 +186,7 @@ export async function executeWalmartBatchSearch(
   };
 }
 
-function parseBatchSearchInput(input: unknown): BatchSearchWalmartProductsInput {
+export function parseBatchSearchInput(input: unknown): BatchSearchWalmartProductsInput {
   const value = asRecord(input, "Batch search input must be an object.");
   const requests = value.requests;
   if (!Array.isArray(requests) || requests.length < 1 || requests.length > 25) {
@@ -249,7 +249,7 @@ function boundedString(
   return text;
 }
 
-async function runSingleBatchRequest(
+export async function runSingleBatchRequest(
   request: BatchSearchWalmartRequest,
   deps: WalmartBatchSearchDeps,
 ): Promise<{
@@ -349,7 +349,7 @@ async function runSingleBatchRequest(
   };
 }
 
-function makeFailedResult(
+export function makeFailedResult(
   request: BatchSearchWalmartRequest,
   diagnosticCode: string,
   retryCount: number,
@@ -385,6 +385,6 @@ function makeBatchId(jobId: string, startedAt: number): string {
   return `${jobId}-${Math.floor(startedAt).toString(36)}-${random}`.slice(0, 120);
 }
 
-function sanitizeDiagnosticCode(value: string): string {
+export function sanitizeDiagnosticCode(value: string): string {
   return value.replace(/[^A-Z0-9_:-]+/gi, "_").slice(0, 120);
 }
