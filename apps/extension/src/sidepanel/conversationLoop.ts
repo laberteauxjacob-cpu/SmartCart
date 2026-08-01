@@ -1,4 +1,4 @@
-import type { ChatResponse, ToolCall, ToolOutput } from "@smartcart/contracts";
+import type { ChatResponse, ShoppingJobPhase, ToolCall, ToolOutput } from "@smartcart/contracts";
 
 export interface ChatStepRequest {
   conversationId?: string;
@@ -11,6 +11,15 @@ export interface ConversationPayload {
   toolOutputs?: ToolOutput[];
 }
 
+export interface ShoppingProgressUpdate {
+  phase: ShoppingJobPhase;
+  completed: number;
+  total: number;
+  currentWave: number | null;
+  elapsedMs: number;
+  failed: number;
+}
+
 export interface SmartCartConversationLoopOptions {
   initialConversationId: string | null;
   payload: ConversationPayload;
@@ -19,6 +28,8 @@ export interface SmartCartConversationLoopOptions {
   onResponse: (response: ChatResponse) => Promise<void> | void;
   onAssistantText: (text: string) => void;
   onStatus: (text: string) => void;
+  onShoppingProgress?: (update: ShoppingProgressUpdate) => void;
+  isCanceled?: () => boolean;
   onProposalReady: (response: ChatResponse) => void;
   onError: (message: string) => void;
   maxSteps?: number;
@@ -33,6 +44,10 @@ export function toolProgressText(toolCall: ToolCall): string {
     const requestedItem = String(toolCall.arguments.requestedItem ?? "products");
     return `Comparing available ${requestedItem}...`;
   }
+  if (toolCall.toolName === "batch_search_walmart_products") {
+    const requests = Array.isArray(toolCall.arguments.requests) ? toolCall.arguments.requests : [];
+    return `Searching Walmart for ${requests.length || "the requested"} groceries in one batch...`;
+  }
   if (toolCall.toolName === "get_current_cart_snapshot") {
     return "Checking the current Walmart cart...";
   }
@@ -45,20 +60,20 @@ export function makeToolOutput(toolCall: ToolCall, output: unknown): ToolOutput 
     toolName: toolCall.toolName,
     turnId: toolCall.turnId,
     openAIResponseId: toolCall.openAIResponseId,
-    output
+    output,
   };
 }
 
 export async function runSmartCartConversationLoop(
-  options: SmartCartConversationLoopOptions
+  options: SmartCartConversationLoopOptions,
 ): Promise<void> {
   let activeConversationId = options.initialConversationId ?? undefined;
   let nextPayload: ConversationPayload = options.payload;
-  const maxSteps = options.maxSteps ?? 24;
+  const maxSteps = options.maxSteps ?? 12;
 
   for (let step = 0; step < maxSteps; step += 1) {
     const request: ChatStepRequest = {
-      toolOutputs: nextPayload.toolOutputs ?? []
+      toolOutputs: nextPayload.toolOutputs ?? [],
     };
     if (activeConversationId) {
       request.conversationId = activeConversationId;
@@ -84,8 +99,37 @@ export async function runSmartCartConversationLoop(
     if (response.status === "requires_tools") {
       const outputs: ToolOutput[] = [];
       for (const toolCall of response.toolCalls) {
+        if (options.isCanceled?.()) {
+          options.onShoppingProgress?.({
+            phase: "CANCELED",
+            completed: 0,
+            total: countBatchRequests(toolCall),
+            currentWave: null,
+            elapsedMs: 0,
+            failed: 0,
+          });
+          options.onError(
+            "SmartCart canceled the current shopping job. No cart changes were made.",
+          );
+          return;
+        }
         options.onStatus(toolProgressText(toolCall));
-        outputs.push(makeToolOutput(toolCall, await options.executeTool(toolCall)));
+        if (toolCall.toolName === "batch_search_walmart_products") {
+          const total = countBatchRequests(toolCall);
+          options.onShoppingProgress?.({
+            phase: "BATCH_SEARCHING",
+            completed: 0,
+            total,
+            currentWave: 1,
+            elapsedMs: 0,
+            failed: 0,
+          });
+          const output = await options.executeTool(toolCall);
+          options.onShoppingProgress?.(progressFromBatchOutput(output, total));
+          outputs.push(makeToolOutput(toolCall, output));
+        } else {
+          outputs.push(makeToolOutput(toolCall, await options.executeTool(toolCall)));
+        }
       }
       nextPayload = { toolOutputs: outputs };
       continue;
@@ -93,5 +137,32 @@ export async function runSmartCartConversationLoop(
     return;
   }
 
-  options.onError("SmartCart stopped after too many tool steps. Please try again.");
+  options.onError(
+    "SmartCart paused while preparing your cart. Your meal plan and completed searches were saved. Continue the current cart or review the partial results. No cart changes were made.",
+  );
+}
+
+function countBatchRequests(toolCall: ToolCall): number {
+  if (toolCall.toolName !== "batch_search_walmart_products") {
+    return 0;
+  }
+  return Array.isArray(toolCall.arguments.requests) ? toolCall.arguments.requests.length : 0;
+}
+
+function progressFromBatchOutput(output: unknown, fallbackTotal: number): ShoppingProgressUpdate {
+  const value = output && typeof output === "object" ? (output as Record<string, unknown>) : {};
+  const resultCount = Array.isArray(value.results) ? value.results.length : fallbackTotal;
+  const total = Math.max(fallbackTotal, resultCount);
+  const completed = typeof value.completedCount === "number" ? value.completedCount : 0;
+  const failed =
+    typeof value.failedCount === "number" ? value.failedCount : Math.max(0, total - completed);
+  const status = typeof value.status === "string" ? value.status : "";
+  return {
+    phase: status === "complete" ? "OPTIMIZING_CART" : status === "partial" ? "PARTIAL" : "FAILED",
+    completed,
+    total,
+    currentWave: null,
+    elapsedMs: typeof value.elapsedMs === "number" ? value.elapsedMs : 0,
+    failed,
+  };
 }

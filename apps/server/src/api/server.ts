@@ -3,7 +3,7 @@ import {
   ChatRequestSchema,
   ProposalApprovalRequestSchema,
   type ApprovedCartPlan,
-  ApprovedCartPlanSchema
+  ApprovedCartPlanSchema,
 } from "@smartcart/contracts";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { SmartCartConfig } from "../config.js";
@@ -16,8 +16,8 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
   const fastify = Fastify({
     logger: {
       level: "info",
-      redact: ["OPENAI_API_KEY", "SMARTCART_APPROVAL_SECRET", "approvalSecret", "openAiApiKey"]
-    }
+      redact: ["OPENAI_API_KEY", "SMARTCART_APPROVAL_SECRET", "approvalSecret", "openAiApiKey"],
+    },
   });
   const agent = new SmartCartAgent(config);
 
@@ -36,7 +36,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
         origin.startsWith("http://localhost:") ||
         origin.startsWith("http://127.0.0.1:");
       callback(null, allowed);
-    }
+    },
   });
 
   fastify.get("/health", async () => ({
@@ -45,9 +45,11 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     openAiConfigured: Boolean(config.openAiApiKey),
     allowedOriginConfigured: Boolean(config.allowedOrigin),
     liveWritesEnabled: config.liveWritesEnabled,
+    approvalSecretConfigured: !config.usingDevelopmentApprovalSecret,
+    batchSearchConcurrency: config.batchSearchConcurrency,
     toolSchemaRevision: SMARTCART_TOOL_SCHEMA_REVISION,
     buildIdentity: BACKEND_BUILD_IDENTITY,
-    usingDevelopmentApprovalSecret: config.usingDevelopmentApprovalSecret
+    usingDevelopmentApprovalSecret: config.usingDevelopmentApprovalSecret,
   }));
 
   fastify.post("/api/chat", async (request, reply) => {
@@ -61,7 +63,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
         cartProposal: null,
         status: "error",
         error: parsed.error.message,
-        errorCode: "INVALID_REQUEST"
+        errorCode: "INVALID_REQUEST",
       });
     }
     return agent.chat(parsed.data);

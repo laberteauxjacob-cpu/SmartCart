@@ -24,6 +24,9 @@
       "@smartcart/retailer-core/walmart-search-extraction": [
         "packages/retailer-core/src/walmart/walmartSearchExtraction.ts"
       ],
+      "@smartcart/retailer-core/walmart-batch-shopping": [
+        "packages/retailer-core/src/walmart/walmartBatchShopping.ts"
+      ],
       "@smartcart/test-fixtures": ["packages/test-fixtures/src/index.ts"]
     }
   }

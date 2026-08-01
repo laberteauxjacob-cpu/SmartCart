@@ -4,26 +4,29 @@ import {
   walmartStoreSnapshotsMatch,
   type CartProposal,
   type RetailerContext,
-  type WalmartStoreSnapshot
+  type WalmartStoreSnapshot,
 } from "@smartcart/contracts";
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
 import {
   compareStoreContextToExpected,
   confirmedStoreSnapshotFromContext,
-  isStoreVerificationReadyToAdd
+  isStoreVerificationReadyToAdd,
 } from "../apps/extension/src/background/walmartStoreContinuity.js";
 import { addApprovedItem } from "../apps/extension/src/content/walmart/walmartProductPage.js";
 import {
   detectWalmartStoreContext,
-  waitForWalmartStoreContext
+  waitForWalmartStoreContext,
 } from "../apps/extension/src/content/walmart/walmartStoreContext.js";
 import { resolveModelCartProposal } from "../apps/server/src/agent/proposalResolver.js";
-import { createApprovedCartPlan, validateApprovedCartPlan } from "../apps/server/src/security/approval.js";
+import {
+  createApprovedCartPlan,
+  validateApprovedCartPlan,
+} from "../apps/server/src/security/approval.js";
 import type { ConversationSession } from "../apps/server/src/sessions/conversationStore.js";
 import {
   recordConfirmedStoreContext,
-  registerCandidate
+  registerCandidate,
 } from "../apps/server/src/sessions/conversationStore.js";
 import {
   mockCandidates,
@@ -35,7 +38,7 @@ import {
   walmartPhoenixProductFulfillmentStoreFixtureHtml,
   walmartPhoenixSearchStoreFixtureHtml,
   walmartPhoenixTruncatedHeaderFixtureHtml,
-  walmartStoreUnavailableFixtureHtml
+  walmartStoreUnavailableFixtureHtml,
 } from "../packages/test-fixtures/src/index.js";
 
 const secret = "store-continuity-test-secret-with-more-than-thirty-two-characters";
@@ -45,7 +48,11 @@ const productUrl = "https://www.walmart.com/ip/Great-Value-White-Sandwich-Bread-
 describe("Walmart store continuity", () => {
   it("attaches a confirmed store snapshot to the resolved proposal and signed approved plan", () => {
     const session = createSession();
-    const context = retailerContextFromFixture(walmartPhoenixSearchStoreFixtureHtml, "search-doc", "search");
+    const context = retailerContextFromFixture(
+      walmartPhoenixSearchStoreFixtureHtml,
+      "search-doc",
+      "search",
+    );
     const expectedStore = recordConfirmedStoreContext(session, context);
     registerCandidate(session, breadCandidate(), "white bread");
 
@@ -61,13 +68,13 @@ describe("Walmart store continuity", () => {
             quantity: 1,
             reason: "Best matching observed bread candidate.",
             confidence: "high",
-            alternativeCandidateIds: []
-          }
+            alternativeCandidateIds: [],
+          },
         ],
         estimatedSavingsNotes: [],
-        warnings: []
+        warnings: [],
       }),
-      expectedStore
+      expectedStore,
     } satisfies CartProposal;
     const plan = createApprovedCartPlan(resolved, secret, session.latestConfirmedStore);
 
@@ -81,7 +88,7 @@ describe("Walmart store continuity", () => {
       summary: "One loaf.",
       budget: null,
       expectedStore: {
-        selectedStoreText: "Model should not control this"
+        selectedStoreText: "Model should not control this",
       },
       items: [
         {
@@ -91,11 +98,11 @@ describe("Walmart store continuity", () => {
           quantity: 1,
           reason: "Unsafe model override attempt.",
           confidence: "high",
-          alternativeCandidateIds: []
-        }
+          alternativeCandidateIds: [],
+        },
       ],
       estimatedSavingsNotes: [],
-      warnings: []
+      warnings: [],
     });
 
     expect(parsed.success).toBe(false);
@@ -106,7 +113,7 @@ describe("Walmart store continuity", () => {
     const truncated = storeFromFixture(walmartPhoenixTruncatedHeaderFixtureHtml, "short-doc");
 
     expect(normalizeWalmartStoreKey("Walmart Phoenix N Metro Parkway W Supercenter")).toBe(
-      "phoenix-n-metro-parkway-w"
+      "phoenix-n-metro-parkway-w",
     );
     expect(truncated.normalizedStoreKey).toBe("phoenix-n-metro-parkw");
     expect(walmartStoreSnapshotsMatch(full, truncated)).toBe(true);
@@ -114,20 +121,22 @@ describe("Walmart store continuity", () => {
 
   it("identifies the same Phoenix store from search, product, and cart page variants", () => {
     const search = storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "search-doc");
-    const product = storeFromFixture(walmartPhoenixProductFulfillmentStoreFixtureHtml, "product-doc");
+    const product = storeFromFixture(
+      walmartPhoenixProductFulfillmentStoreFixtureHtml,
+      "product-doc",
+    );
     const cart = storeFromFixture(walmartPhoenixCartFulfillmentStoreFixtureHtml, "cart-doc");
 
     expect(walmartStoreSnapshotsMatch(search, product)).toBe(true);
     expect(walmartStoreSnapshotsMatch(search, cart)).toBe(true);
-    expect(new Set([search.detectionSource, product.detectionSource, cart.detectionSource]).size).toBe(3);
+    expect(
+      new Set([search.detectionSource, product.detectionSource, cart.detectionSource]).size,
+    ).toBe(3);
   });
 
   it("blocks a different current store before any Add click", async () => {
     const expectedStore = storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc");
-    const document = installDom(
-      productHtmlWithStore(walmartDifferentStoreFixtureHtml),
-      productUrl
-    );
+    const document = installDom(productHtmlWithStore(walmartDifferentStoreFixtureHtml), productUrl);
     let clicks = 0;
     document.querySelector("#main-add")?.addEventListener("click", () => {
       clicks += 1;
@@ -145,11 +154,11 @@ describe("Walmart store continuity", () => {
     const deliveryContext = retailerContextFromFixture(
       walmartPhoenixDeliveryStoreFixtureHtml,
       "delivery-doc",
-      "product"
+      "product",
     );
     const verification = compareStoreContextToExpected(expectedStore, deliveryContext, {
       tabId: 44,
-      expectedDocumentNonce: "delivery-doc"
+      expectedDocumentNonce: "delivery-doc",
     });
 
     expect(verification.status).toBe("FULFILLMENT_CHANGED");
@@ -158,10 +167,14 @@ describe("Walmart store continuity", () => {
 
   it("keeps the signed expected store when cart-page store context is temporarily unavailable", () => {
     const expectedStore = storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc");
-    const cartContext = retailerContextFromFixture(walmartStoreUnavailableFixtureHtml, "cart-doc", "cart");
+    const cartContext = retailerContextFromFixture(
+      walmartStoreUnavailableFixtureHtml,
+      "cart-doc",
+      "cart",
+    );
     const verification = compareStoreContextToExpected(expectedStore, cartContext, {
       tabId: 44,
-      expectedDocumentNonce: "cart-doc"
+      expectedDocumentNonce: "cart-doc",
     });
 
     expect(verification.status).toBe("STORE_CONTEXT_TEMPORARILY_UNAVAILABLE");
@@ -180,7 +193,7 @@ describe("Walmart store continuity", () => {
     const verification = compareStoreContextToExpected(
       expectedStore,
       retailerContextFromDocument(document, "product-doc", "product"),
-      { tabId: 44, expectedDocumentNonce: "product-doc" }
+      { tabId: 44, expectedDocumentNonce: "product-doc" },
     );
     const result = await addApprovedItem(approvedBreadItem(), false, expectedStore, "product-doc");
 
@@ -191,7 +204,10 @@ describe("Walmart store continuity", () => {
 
   it("blocks unavailable product-page store context with zero Add clicks", async () => {
     const expectedStore = storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc");
-    const document = installDom(productHtmlWithStore(walmartStoreUnavailableFixtureHtml), productUrl);
+    const document = installDom(
+      productHtmlWithStore(walmartStoreUnavailableFixtureHtml),
+      productUrl,
+    );
     let clicks = 0;
     document.querySelector("#main-add")?.addEventListener("click", () => {
       clicks += 1;
@@ -209,33 +225,37 @@ describe("Walmart store continuity", () => {
     const staleContext = retailerContextFromFixture(
       walmartPhoenixSearchStoreFixtureHtml,
       "old-search-doc",
-      "product"
+      "product",
     );
     const verification = compareStoreContextToExpected(expectedStore, staleContext, {
       tabId: 44,
-      expectedDocumentNonce: "fresh-product-doc"
+      expectedDocumentNonce: "fresh-product-doc",
     });
 
     expect(verification.status).toBe("STALE_STORE_CONTEXT");
   });
 
   it("hydrates store context after initial load", async () => {
-    await withDom(walmartHydratingStoreShellFixtureHtml, "https://www.walmart.com/", async (dom) => {
-      const promise = waitForWalmartStoreContext(1000, 20, "hydrating-doc");
-      dom.window.setTimeout(() => {
-        dom.window.document
-          .querySelector("header")
-          ?.insertAdjacentHTML(
-            "beforeend",
-            `<button aria-label="Pickup today ${phoenixStore} store #2512">${phoenixStore}</button>`
-          );
-      }, 30);
+    await withDom(
+      walmartHydratingStoreShellFixtureHtml,
+      "https://www.walmart.com/",
+      async (dom) => {
+        const promise = waitForWalmartStoreContext(1000, 20, "hydrating-doc");
+        dom.window.setTimeout(() => {
+          dom.window.document
+            .querySelector("header")
+            ?.insertAdjacentHTML(
+              "beforeend",
+              `<button aria-label="Pickup today ${phoenixStore} store #2512">${phoenixStore}</button>`,
+            );
+        }, 30);
 
-      const context = await promise;
+        const context = await promise;
 
-      expect(context.selectedStoreConfirmed).toBe(true);
-      expect(context.normalizedStoreKey).toBe("phoenix-n-metro-parkway-w");
-    });
+        expect(context.selectedStoreConfirmed).toBe(true);
+        expect(context.normalizedStoreKey).toBe("phoenix-n-metro-parkway-w");
+      },
+    );
   });
 
   it("produces sanitized continuity diagnostics and keeps cart/checkout unchanged", async () => {
@@ -243,11 +263,11 @@ describe("Walmart store continuity", () => {
     const productContext = retailerContextFromFixture(
       walmartPhoenixProductFulfillmentStoreFixtureHtml,
       "product-doc",
-      "product"
+      "product",
     );
     const verification = compareStoreContextToExpected(expectedStore, productContext, {
       tabId: 44,
-      expectedDocumentNonce: "product-doc"
+      expectedDocumentNonce: "product-doc",
     });
 
     expect(verification.currentUrl).toBe(productUrl);
@@ -259,7 +279,7 @@ describe("Walmart store continuity", () => {
   it("keeps approval integrity when expected-store fields are tampered", () => {
     const proposal = {
       ...sampleProposal(),
-      expectedStore: storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc")
+      expectedStore: storeFromFixture(walmartPhoenixSearchStoreFixtureHtml, "expected-doc"),
     };
     const plan = createApprovedCartPlan(proposal, secret, proposal.expectedStore);
     const tampered = {
@@ -267,8 +287,8 @@ describe("Walmart store continuity", () => {
       expectedStore: {
         ...plan.expectedStore!,
         selectedStoreText: "Mesa Riverview Supercenter",
-        normalizedStoreKey: "mesa-riverview"
-      }
+        normalizedStoreKey: "mesa-riverview",
+      },
     };
 
     expect(() => validateApprovedCartPlan(tampered, secret)).toThrow(/source hash/i);
@@ -287,7 +307,7 @@ function storeFromFixture(html: string, documentNonce: string): WalmartStoreSnap
 function retailerContextFromFixture(
   html: string,
   documentNonce: string,
-  pageType: RetailerContext["pageType"]
+  pageType: RetailerContext["pageType"],
 ): RetailerContext {
   const dom = new JSDOM(html, { url: urlForPageType(pageType), pretendToBeVisual: true });
   try {
@@ -300,9 +320,12 @@ function retailerContextFromFixture(
 function retailerContextFromDocument(
   document: Document,
   documentNonce: string,
-  pageType: RetailerContext["pageType"]
+  pageType: RetailerContext["pageType"],
 ): RetailerContext {
-  const store = detectWalmartStoreContext(document, { documentNonce, observedAt: "2026-07-31T00:00:00.000Z" });
+  const store = detectWalmartStoreContext(document, {
+    documentNonce,
+    observedAt: "2026-07-31T00:00:00.000Z",
+  });
   return {
     isWalmart: true,
     pageType,
@@ -317,7 +340,7 @@ function retailerContextFromDocument(
     signedInHint: true,
     challengeDetected: false,
     currentUrl: urlForPageType(pageType),
-    ...(store.diagnostic ? { diagnostic: store.diagnostic } : {})
+    ...(store.diagnostic ? { diagnostic: store.diagnostic } : {}),
   };
 }
 
@@ -325,7 +348,7 @@ function installDom(html: string, url: string): Document {
   const dom = new JSDOM(html, { url, pretendToBeVisual: true });
   Object.defineProperty(dom.window.document, "readyState", {
     value: "complete",
-    configurable: true
+    configurable: true,
   });
   Object.defineProperty(dom.window.HTMLElement.prototype, "getBoundingClientRect", {
     value: () => ({
@@ -337,9 +360,9 @@ function installDom(html: string, url: string): Document {
       bottom: 32,
       x: 0,
       y: 0,
-      toJSON: () => ({})
+      toJSON: () => ({}),
     }),
-    configurable: true
+    configurable: true,
   });
   (globalThis as any).window = dom.window;
   (globalThis as any).document = dom.window.document;
@@ -348,13 +371,17 @@ function installDom(html: string, url: string): Document {
   return dom.window.document;
 }
 
-async function withDom<T>(html: string, url: string, run: (dom: JSDOM) => Promise<T> | T): Promise<T> {
+async function withDom<T>(
+  html: string,
+  url: string,
+  run: (dom: JSDOM) => Promise<T> | T,
+): Promise<T> {
   const dom = new JSDOM(html, { url, pretendToBeVisual: true });
   const previous = {
     window: (globalThis as any).window,
     document: (globalThis as any).document,
     MutationObserver: (globalThis as any).MutationObserver,
-    NodeFilter: (globalThis as any).NodeFilter
+    NodeFilter: (globalThis as any).NodeFilter,
   };
   (globalThis as any).window = dom.window;
   (globalThis as any).document = dom.window.document;
@@ -402,7 +429,7 @@ function approvedBreadItem() {
     canonicalProductUrl: productUrl,
     quantity: 1,
     unitPrice: 1.62,
-    estimatedLineTotal: 1.62
+    estimatedLineTotal: 1.62,
   };
 }
 
@@ -417,7 +444,7 @@ function breadCandidate() {
     currentPrice: 1.62,
     unitPriceText: "8.1 cents/oz",
     productUrl,
-    fulfillmentText: "Pickup today"
+    fulfillmentText: "Pickup today",
   };
 }
 
@@ -442,11 +469,11 @@ function sampleProposal(): CartProposal {
         reason: "Best matching observed bread candidate.",
         confidence: "high",
         availability: "Pickup today",
-        alternatives: []
-      }
+        alternatives: [],
+      },
     ],
     estimatedSavingsNotes: [],
-    warnings: []
+    warnings: [],
   };
 }
 
@@ -462,12 +489,19 @@ function createSession(): ConversationSession {
     processedToolOutputBatches: new Map(),
     candidates: new Map(),
     latestConfirmedStore: null,
+    shoppingJob: null,
     createdAt: new Date(),
-    updatedAt: new Date()
+    updatedAt: new Date(),
   };
 }
 
-function urlForPageType(pageType: RetailerContext["pageType"]): "https://www.walmart.com/" | typeof productUrl | "https://www.walmart.com/search?q=white%20bread" | "https://www.walmart.com/cart" {
+function urlForPageType(
+  pageType: RetailerContext["pageType"],
+):
+  | "https://www.walmart.com/"
+  | typeof productUrl
+  | "https://www.walmart.com/search?q=white%20bread"
+  | "https://www.walmart.com/cart" {
   if (pageType === "product") {
     return productUrl;
   }

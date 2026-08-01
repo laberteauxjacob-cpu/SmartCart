@@ -3,9 +3,12 @@ import { ModelCartProposalSchema } from "@smartcart/contracts";
 import { describe, expect, it } from "vitest";
 import {
   resolveEditableCartProposal,
-  resolveModelCartProposal
+  resolveModelCartProposal,
 } from "../apps/server/src/agent/proposalResolver.js";
-import { createApprovedCartPlan, validateApprovedCartPlan } from "../apps/server/src/security/approval.js";
+import {
+  createApprovedCartPlan,
+  validateApprovedCartPlan,
+} from "../apps/server/src/security/approval.js";
 import type { ConversationSession } from "../apps/server/src/sessions/conversationStore.js";
 import { registerCandidate } from "../apps/server/src/sessions/conversationStore.js";
 import { mockCandidates } from "../packages/test-fixtures/src/index.js";
@@ -24,8 +27,9 @@ function createSession(id: string): ConversationSession {
     processedToolOutputBatches: new Map(),
     candidates: new Map(),
     latestConfirmedStore: null,
+    shoppingJob: null,
     createdAt: new Date(),
-    updatedAt: new Date()
+    updatedAt: new Date(),
   };
 }
 
@@ -41,11 +45,11 @@ function modelProposal(candidateId = "cand-ground-beef"): ModelCartProposal {
         quantity: 2,
         reason: "The observed candidate matches the requested grocery item.",
         confidence: "high",
-        alternativeCandidateIds: ["cand-buns"]
-      }
+        alternativeCandidateIds: ["cand-buns"],
+      },
     ],
     estimatedSavingsNotes: [],
-    warnings: []
+    warnings: [],
   };
 }
 
@@ -63,11 +67,11 @@ describe("proposal candidate registry resolver", () => {
       title: "Great Value 80/20 Ground Beef, 2 lb",
       productUrl: "https://www.walmart.com/ip/Great-Value-80-20-Ground-Beef-2-lb/1001",
       unitPrice: 8.94,
-      estimatedLineTotal: 17.88
+      estimatedLineTotal: 17.88,
     });
     expect(proposal.items[0]?.alternatives[0]).toMatchObject({
       candidateId: "cand-buns",
-      productUrl: "https://www.walmart.com/ip/Great-Value-Hamburger-Buns-8-Count/2001"
+      productUrl: "https://www.walmart.com/ip/Great-Value-Hamburger-Buns-8-Count/2001",
     });
   });
 
@@ -80,9 +84,9 @@ describe("proposal candidate registry resolver", () => {
           title: "Justin's Classic Peanut Butter, 16 oz",
           itemId: "3333",
           productUrl: "https://www.walmart.com/ip/Justins-Classic-Peanut-Butter-16-oz/3333",
-          unitPrice: 6.98
-        }
-      ]
+          unitPrice: 6.98,
+        },
+      ],
     });
 
     expect(parsed.success).toBe(false);
@@ -94,10 +98,10 @@ describe("proposal candidate registry resolver", () => {
     registerCandidate(session, mockCandidates[0]!, "80/20 ground beef");
 
     expect(() => resolveModelCartProposal(session, modelProposal("missing-candidate"))).toThrow(
-      /unknown|cross-conversation/i
+      /unknown|cross-conversation/i,
     );
     expect(() => resolveModelCartProposal(otherSession, modelProposal())).toThrow(
-      /unknown|cross-conversation/i
+      /unknown|cross-conversation/i,
     );
 
     const staleSession = createSession("stale-session");
@@ -105,7 +109,7 @@ describe("proposal candidate registry resolver", () => {
       staleSession,
       mockCandidates[0]!,
       "80/20 ground beef",
-      new Date(Date.now() - 3 * 60 * 60 * 1000)
+      new Date(Date.now() - 3 * 60 * 60 * 1000),
     );
     expect(() => resolveModelCartProposal(staleSession, modelProposal())).toThrow(/stale/i);
   });
@@ -134,11 +138,11 @@ describe("proposal candidate registry resolver", () => {
           reason: "Tampered identity should not be signed.",
           confidence: "high",
           availability: "Pickup today",
-          alternatives: []
-        }
+          alternatives: [],
+        },
       ],
       estimatedSavingsNotes: [],
-      warnings: []
+      warnings: [],
     };
 
     const resolved = resolveEditableCartProposal(session, tamperedProposal);
@@ -150,7 +154,7 @@ describe("proposal candidate registry resolver", () => {
       title: "Great Value 80/20 Ground Beef, 2 lb",
       productUrl: "https://www.walmart.com/ip/Great-Value-80-20-Ground-Beef-2-lb/1001",
       canonicalProductUrl: "https://www.walmart.com/ip/Great-Value-80-20-Ground-Beef-2-lb/1001",
-      unitPrice: 8.94
+      unitPrice: 8.94,
     });
     expect(validateApprovedCartPlan(plan, secret).planId).toBe(plan.planId);
     expect(() =>
@@ -160,13 +164,13 @@ describe("proposal candidate registry resolver", () => {
           items: [
             {
               ...plan.items[0]!,
-              productUrl: "https://www.walmart.com/ip/Justins-Classic-Peanut-Butter-16-oz/3333"
+              productUrl: "https://www.walmart.com/ip/Justins-Classic-Peanut-Butter-16-oz/3333",
             },
-            ...plan.items.slice(1)
-          ]
+            ...plan.items.slice(1),
+          ],
         },
-        secret
-      )
+        secret,
+      ),
     ).toThrow(/source hash/i);
   });
 });

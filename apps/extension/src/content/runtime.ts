@@ -1,4 +1,9 @@
-import type { ApprovedCartPlan, ApprovedCartPlanItem, ToolCall, WalmartStoreSnapshot } from "@smartcart/contracts";
+import type {
+  ApprovedCartPlan,
+  ApprovedCartPlanItem,
+  ToolCall,
+  WalmartStoreSnapshot,
+} from "@smartcart/contracts";
 import { analyzeCurrentCartPage, getCurrentCartSnapshot } from "./walmart/walmartCartParser.js";
 import { reconcileCartQuantities } from "./walmart/walmartCartReconciler.js";
 import { detectChallenge } from "./walmart/walmartChallengeDetector.js";
@@ -8,7 +13,7 @@ import {
   analyzeCurrentSearchPage,
   detectNoResultsState,
   getVisibleProductCandidates,
-  getVisibleProductCardCount
+  getVisibleProductCardCount,
 } from "./walmart/walmartSearchParser.js";
 import { submitWalmartHeaderSearch } from "./walmart/walmartSearchSubmitter.js";
 import { waitForStablePage } from "./walmart/walmartWaitForStablePage.js";
@@ -25,12 +30,12 @@ async function executeTool(toolCall: ToolCall, documentId: string): Promise<unkn
           requestedItem: String(toolCall.arguments.requestedItem ?? ""),
           candidates: [],
           challengeDetected: false,
-          diagnostic: `PRODUCT_CANDIDATES_SKIPPED_NON_SEARCH_PAGE:${detectPageType()}`
+          diagnostic: `PRODUCT_CANDIDATES_SKIPPED_NON_SEARCH_PAGE:${detectPageType()}`,
         };
       }
       return getVisibleProductCandidates(
         String(toolCall.arguments.requestedItem ?? ""),
-        Number(toolCall.arguments.maximumResults ?? 8)
+        Number(toolCall.arguments.maximumResults ?? 8),
       );
     case "get_current_cart_snapshot":
       return getCurrentCartSnapshot();
@@ -38,8 +43,12 @@ async function executeTool(toolCall: ToolCall, documentId: string): Promise<unkn
       return {
         query: String(toolCall.arguments.query ?? ""),
         pageLoaded: true,
-        challengeDetected: (await getWalmartContext(documentId)).challengeDetected
+        challengeDetected: (await getWalmartContext(documentId)).challengeDetected,
       };
+    case "batch_search_walmart_products":
+      throw new Error(
+        "batch_search_walmart_products is handled by the SmartCart background worker.",
+      );
     case "present_cart_proposal":
       throw new Error("present_cart_proposal is handled by the SmartCart UI.");
   }
@@ -64,7 +73,7 @@ export async function getSmartCartContentReadyStatus(documentId: string): Promis
     currentUrl: normalizeWalmartUrl(window.location.href),
     challengeDetected: detectChallenge(),
     productCardCount: getVisibleProductCardCount(),
-    noResultsVisible: detectNoResultsState()
+    noResultsVisible: detectNoResultsState(),
   };
 }
 
@@ -77,15 +86,15 @@ export function startSmartCartContentRuntime(documentId: string): void {
     .then((status) =>
       chrome.runtime.sendMessage({
         type: "SMARTCART_CONTENT_READY_EVENT",
-        status
-      })
+        status,
+      }),
     )
     .catch(() => undefined);
 }
 
 export async function handleSmartCartContentMessage(
   message: unknown,
-  documentId: string
+  documentId: string,
 ): Promise<unknown> {
   const typedMessage = message as {
     type?: string;
@@ -103,12 +112,16 @@ export async function handleSmartCartContentMessage(
     return getSmartCartContentReadyStatus(documentId);
   }
   if (typedMessage.type === "SMARTCART_SUBMIT_WALMART_SEARCH") {
-    return submitWalmartHeaderSearch(String(typedMessage.query ?? "").trim().slice(0, 120));
+    return submitWalmartHeaderSearch(
+      String(typedMessage.query ?? "")
+        .trim()
+        .slice(0, 120),
+    );
   }
   if (typedMessage.type === "SMARTCART_ANALYZE_SEARCH_PAGE") {
     return analyzeCurrentSearchPage(
       documentId,
-      typeof typedMessage.navigationIdSuffix === "string" ? typedMessage.navigationIdSuffix : null
+      typeof typedMessage.navigationIdSuffix === "string" ? typedMessage.navigationIdSuffix : null,
     );
   }
   if (typedMessage.type === "SMARTCART_ANALYZE_CART_PAGE") {
@@ -122,13 +135,15 @@ export async function handleSmartCartContentMessage(
       typedMessage.item as ApprovedCartPlanItem,
       Boolean(typedMessage.liveWritesEnabled),
       (typedMessage.expectedStore as WalmartStoreSnapshot | null | undefined) ?? null,
-      documentId
+      documentId,
     );
   }
   if (typedMessage.type === "SMARTCART_RECONCILE_CART") {
     return reconcileCartQuantities(
       typedMessage.approvedPlan as ApprovedCartPlan,
-      isExpectedQuantityMap(typedMessage.expectedFinalQuantities) ? typedMessage.expectedFinalQuantities : {}
+      isExpectedQuantityMap(typedMessage.expectedFinalQuantities)
+        ? typedMessage.expectedFinalQuantities
+        : {},
     );
   }
   if (typedMessage.type === "SMARTCART_CART_SNAPSHOT") {
@@ -142,6 +157,7 @@ function isExpectedQuantityMap(value: unknown): value is Record<string, number> 
     return false;
   }
   return Object.values(value).every(
-    (quantity) => typeof quantity === "number" && Number.isInteger(quantity) && quantity >= 0 && quantity <= 99
+    (quantity) =>
+      typeof quantity === "number" && Number.isInteger(quantity) && quantity >= 0 && quantity <= 99,
   );
 }

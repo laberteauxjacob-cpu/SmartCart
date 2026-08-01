@@ -6,7 +6,7 @@ import type {
   CartProposalItem,
   ChatResponse,
   StoreVerificationResult,
-  ToolOutput
+  ToolOutput,
 } from "@smartcart/contracts";
 import type { ConnectorDiagnostics } from "../background/walmartContentScriptConnection.js";
 import type { WalmartCartParserDiagnostics } from "@smartcart/retailer-core/walmart-cart-extraction";
@@ -16,16 +16,17 @@ import { EXTENSION_BUILD_IDENTITY, type SmartCartBuildIdentity } from "../buildI
 import {
   clearStoredConversationId,
   getStoredConversationId,
-  setStoredConversationId
+  setStoredConversationId,
 } from "../storage/conversationStorage.js";
 import {
   runSmartCartConversationLoop,
-  type ChatStepRequest
+  type ChatStepRequest,
+  type ShoppingProgressUpdate,
 } from "./conversationLoop.js";
 import {
   buildIdentitiesMismatch,
   formatBuildLabel,
-  makeBuildDiagnosticsPayload
+  makeBuildDiagnosticsPayload,
 } from "./buildDiagnostics.js";
 
 const SERVER_URL = import.meta.env.VITE_SMARTCART_SERVER_URL ?? "http://127.0.0.1:4317";
@@ -147,7 +148,7 @@ async function postJson<TResponse>(path: string, body: unknown): Promise<TRespon
   const response = await fetch(`${SERVER_URL}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
   });
   if (!response.ok) {
     throw new Error(await response.text());
@@ -162,7 +163,7 @@ export function App() {
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({
     ok: false,
     liveWritesEnabled: false,
-    buildIdentity: null
+    buildIdentity: null,
   });
   const [walmartStatus, setWalmartStatus] = useState<WalmartStatus>({
     ok: false,
@@ -175,11 +176,12 @@ export function App() {
     normalizedStoreKey: null,
     visibleStoreId: null,
     connectorStatus: "missing",
-    connectorDiagnostics: null
+    connectorDiagnostics: null,
   });
   const [proposal, setProposal] = useState<CartProposal | null>(null);
   const [approvedPlan, setApprovedPlan] = useState<ApprovedCartPlan | null>(null);
   const [executionReport, setExecutionReport] = useState<CartExecutionReport | null>(null);
+  const [shoppingProgress, setShoppingProgress] = useState<ShoppingProgressUpdate | null>(null);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
   const [parserAnalysis, setParserAnalysis] = useState<SearchPageParserAnalysis | null>(null);
   const [cartParserAnalysis, setCartParserAnalysis] = useState<CartPageParserAnalysis | null>(null);
@@ -189,6 +191,7 @@ export function App() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
+  const cancelRequestedRef = useRef(false);
 
   const subtotalDelta = useMemo(() => {
     if (!proposal?.budget || proposal.estimatedSubtotal === null) {
@@ -198,7 +201,8 @@ export function App() {
   }, [proposal]);
 
   const connectorBuildMismatch = useMemo(() => {
-    const diagnostics = walmartStatus.connectorDiagnostics ?? connectorTestResult?.connectorDiagnostics;
+    const diagnostics =
+      walmartStatus.connectorDiagnostics ?? connectorTestResult?.connectorDiagnostics;
     if (!diagnostics) {
       return false;
     }
@@ -215,12 +219,12 @@ export function App() {
       (backendHealth.ok &&
         buildIdentitiesMismatch(EXTENSION_BUILD_IDENTITY, backendHealth.buildIdentity)) ||
       connectorBuildMismatch,
-    [backendHealth, connectorBuildMismatch]
+    [backendHealth, connectorBuildMismatch],
   );
 
   const buildDiagnosticsPayload = useMemo(
     () => makeBuildDiagnosticsPayload(EXTENSION_BUILD_IDENTITY, backendHealth.buildIdentity),
-    [backendHealth.buildIdentity]
+    [backendHealth.buildIdentity],
   );
 
   useEffect(() => {
@@ -233,7 +237,7 @@ export function App() {
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
-  }, [messages, proposal, executionReport]);
+  }, [messages, proposal, executionReport, shoppingProgress]);
 
   async function refreshBackend() {
     try {
@@ -242,7 +246,7 @@ export function App() {
       setBackendHealth({
         ok: response.ok && Boolean(health.ok),
         liveWritesEnabled: health.liveWritesEnabled === true,
-        buildIdentity: normalizeBackendBuildIdentity(health.buildIdentity)
+        buildIdentity: normalizeBackendBuildIdentity(health.buildIdentity),
       });
     } catch {
       setBackendHealth({ ok: false, liveWritesEnabled: false, buildIdentity: null });
@@ -264,7 +268,7 @@ export function App() {
         visibleStoreId: response?.visibleStoreId ?? null,
         connectorStatus: normalizeConnectorStatus(response?.connectorStatus),
         connectorDiagnostics: normalizeConnectorDiagnostics(response?.connectorDiagnostics),
-        ...(response?.diagnostic ? { diagnostic: String(response.diagnostic) } : {})
+        ...(response?.diagnostic ? { diagnostic: String(response.diagnostic) } : {}),
       });
     } catch {
       setWalmartStatus({
@@ -278,7 +282,7 @@ export function App() {
         normalizedStoreKey: null,
         visibleStoreId: null,
         connectorStatus: "failed",
-        connectorDiagnostics: null
+        connectorDiagnostics: null,
       });
     }
   }
@@ -296,6 +300,8 @@ export function App() {
     setProposal(null);
     setApprovedPlan(null);
     setExecutionReport(null);
+    setShoppingProgress(null);
+    cancelRequestedRef.current = false;
     appendMessage("user", trimmed);
     await runConversation({ message: trimmed });
   }
@@ -305,6 +311,7 @@ export function App() {
     toolOutputs?: ToolOutput[];
   }): Promise<void> {
     busyRef.current = true;
+    cancelRequestedRef.current = false;
     setBusy(true);
     try {
       await runSmartCartConversationLoop({
@@ -314,7 +321,7 @@ export function App() {
         executeTool: async (toolCall) => {
           const output = await chrome.runtime.sendMessage({
             type: "SMARTCART_EXECUTE_TOOL",
-            toolCall
+            toolCall,
           });
           if (output?.error) {
             throw new Error(String(output.error));
@@ -328,15 +335,23 @@ export function App() {
         },
         onAssistantText: (text) => appendMessage("assistant", text),
         onStatus: (text) => appendMessage("status", text),
+        onShoppingProgress: setShoppingProgress,
+        isCanceled: () => cancelRequestedRef.current,
         onProposalReady: (response) => {
           setProposal(response.cartProposal);
           setApprovedPlan(response.approvedPlan ?? null);
+          setShoppingProgress((current) =>
+            current ? { ...current, phase: "PROPOSAL_READY" } : current,
+          );
           appendMessage("status", "Your cart is ready to review.");
         },
-        onError: (message) => appendMessage("error", message)
+        onError: (message) => appendMessage("error", message),
       });
     } catch (error) {
-      appendMessage("error", error instanceof Error ? error.message : "Unexpected SmartCart error.");
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Unexpected SmartCart error.",
+      );
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -351,7 +366,15 @@ export function App() {
     setProposal(null);
     setApprovedPlan(null);
     setExecutionReport(null);
+    setShoppingProgress(null);
+    cancelRequestedRef.current = false;
     await clearStoredConversationId();
+  }
+
+  function cancelShoppingJob() {
+    cancelRequestedRef.current = true;
+    setShoppingProgress((current) => (current ? { ...current, phase: "CANCELED" } : current));
+    appendMessage("status", "Cancel requested. SmartCart will stop before the next shopping step.");
   }
 
   function updateProposalItem(requestId: string, update: Partial<CartProposalItem>) {
@@ -374,7 +397,9 @@ export function App() {
       return {
         ...current,
         items,
-        estimatedSubtotal: Math.round(items.reduce((sum, item) => sum + (item.estimatedLineTotal ?? 0), 0) * 100) / 100
+        estimatedSubtotal:
+          Math.round(items.reduce((sum, item) => sum + (item.estimatedLineTotal ?? 0), 0) * 100) /
+          100,
       };
     });
   }
@@ -392,7 +417,9 @@ export function App() {
       return {
         ...current,
         items,
-        estimatedSubtotal: Math.round(items.reduce((sum, item) => sum + (item.estimatedLineTotal ?? 0), 0) * 100) / 100
+        estimatedSubtotal:
+          Math.round(items.reduce((sum, item) => sum + (item.estimatedLineTotal ?? 0), 0) * 100) /
+          100,
       };
     });
   }
@@ -407,7 +434,7 @@ export function App() {
       productUrl: alternative.productUrl,
       unitPrice: alternative.currentPrice,
       availability: alternative.fulfillmentText,
-      reason: "Selected by the user from returned Walmart alternatives."
+      reason: "Selected by the user from returned Walmart alternatives.",
     });
   }
 
@@ -424,7 +451,7 @@ export function App() {
         (
           await postJson<{ approvedPlan: ApprovedCartPlan }>("/api/proposals/approve", {
             conversationId: conversationIdRef.current ?? undefined,
-            proposal
+            proposal,
           })
         ).approvedPlan;
       setApprovedPlan(approved);
@@ -432,12 +459,12 @@ export function App() {
         "status",
         backendHealth.liveWritesEnabled
           ? `Adding approved item 1 of ${approved.items.length}...`
-          : "Verifying approved Walmart items in read-only mode..."
+          : "Verifying approved Walmart items in read-only mode...",
       );
       const report = (await chrome.runtime.sendMessage({
         type: "SMARTCART_COMMIT_PLAN",
         approvedPlan: approved,
-        serverUrl: SERVER_URL
+        serverUrl: SERVER_URL,
       })) as CartExecutionReport;
       setExecutionReport(report);
       appendMessage(
@@ -446,10 +473,13 @@ export function App() {
           ? "The approved items were added and the cart was verified as accurately as possible."
           : report.status === "read_only"
             ? "Read-only verification finished. SmartCart did not click Add or change the Walmart cart."
-          : "SmartCart finished with issues. Review the item-level report below."
+            : "SmartCart finished with issues. Review the item-level report below.",
       );
     } catch (error) {
-      appendMessage("error", error instanceof Error ? error.message : "Could not build the Walmart cart.");
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Could not build the Walmart cart.",
+      );
     } finally {
       setBusy(false);
     }
@@ -467,11 +497,14 @@ export function App() {
         response?.search?.code ? "error" : "status",
         `Test Walmart Search: page ${response?.pageType ?? "unknown"}, candidates ${response?.candidateCount ?? 0}${
           response?.search?.code ? `, ${response.search.code}` : ""
-        }.`
+        }.`,
       );
       await refreshWalmartStatus();
     } catch (error) {
-      appendMessage("error", error instanceof Error ? error.message : "Walmart search diagnostic failed.");
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Walmart search diagnostic failed.",
+      );
     } finally {
       setBusy(false);
     }
@@ -484,14 +517,15 @@ export function App() {
       const connectorDiagnostics = normalizeConnectorDiagnostics(response?.connectorDiagnostics);
       const result: ConnectorTestResult = {
         ok: Boolean(response?.ok),
-        finalState: response?.finalState === "CONNECTOR_READY" ? "CONNECTOR_READY" : "CONNECTOR_FAILED",
+        finalState:
+          response?.finalState === "CONNECTOR_READY" ? "CONNECTOR_READY" : "CONNECTOR_FAILED",
         code: response?.code ? String(response.code) : null,
         ...(response?.error ? { error: String(response.error) } : {}),
         connectorDiagnostics,
         readOnly: true,
         zeroCartReads: true,
         zeroWriteActions: true,
-        checkoutInvoked: false
+        checkoutInvoked: false,
       };
       setConnectorTestResult(result);
       if (connectorDiagnostics) {
@@ -503,17 +537,22 @@ export function App() {
               ? "Walmart connector ready"
               : connectorStatusTextFromDiagnostics(connectorDiagnostics),
           pageType:
-            connectorDiagnostics.pageType === "unknown" ? current.pageType : connectorDiagnostics.pageType,
+            connectorDiagnostics.pageType === "unknown"
+              ? current.pageType
+              : connectorDiagnostics.pageType,
           connectorStatus: connectorDiagnostics.status,
-          connectorDiagnostics
+          connectorDiagnostics,
         }));
       }
       appendMessage(
         result.ok ? "status" : "error",
-        `Test Walmart Connector: ${result.finalState}${result.code ? ` (${result.code})` : ""}.`
+        `Test Walmart Connector: ${result.finalState}${result.code ? ` (${result.code})` : ""}.`,
       );
     } catch (error) {
-      appendMessage("error", error instanceof Error ? error.message : "Walmart connector test failed.");
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "Walmart connector test failed.",
+      );
     } finally {
       setBusy(false);
     }
@@ -522,7 +561,7 @@ export function App() {
   async function copyConnectorDiagnostics() {
     const diagnosticsPayload = makeConnectorDiagnosticsPayload(
       connectorTestResult,
-      walmartStatus.connectorDiagnostics
+      walmartStatus.connectorDiagnostics,
     );
     if (!diagnosticsPayload.connectorDiagnostics) {
       return;
@@ -547,7 +586,7 @@ export function App() {
   async function analyzeCurrentSearchPage() {
     try {
       const response = await chrome.runtime.sendMessage({
-        type: "SMARTCART_ANALYZE_WALMART_SEARCH_PAGE"
+        type: "SMARTCART_ANALYZE_WALMART_SEARCH_PAGE",
       });
       if (response?.error) {
         throw new Error(String(response.error));
@@ -558,12 +597,14 @@ export function App() {
         currentUrl: response?.currentUrl ?? null,
         documentNonce: String(response?.documentNonce ?? "unknown"),
         navigationIdSuffix: response?.navigationIdSuffix ?? null,
-        diagnostics: response?.diagnostics as WalmartSearchParserDiagnostics
+        diagnostics: response?.diagnostics as WalmartSearchParserDiagnostics,
       });
     } catch (error) {
       appendMessage(
         "error",
-        error instanceof Error ? error.message : "Could not analyze the current Walmart search page."
+        error instanceof Error
+          ? error.message
+          : "Could not analyze the current Walmart search page.",
       );
     }
   }
@@ -583,7 +624,7 @@ export function App() {
   async function analyzeCurrentCart() {
     try {
       const response = await chrome.runtime.sendMessage({
-        type: "SMARTCART_ANALYZE_WALMART_CART"
+        type: "SMARTCART_ANALYZE_WALMART_CART",
       });
       if (response?.error) {
         const connectorDiagnostics = normalizeConnectorDiagnostics(response?.connectorDiagnostics);
@@ -593,7 +634,7 @@ export function App() {
             ok: false,
             text: connectorStatusTextFromDiagnostics(connectorDiagnostics),
             connectorStatus: connectorDiagnostics.status,
-            connectorDiagnostics
+            connectorDiagnostics,
           }));
         }
         throw new Error(connectorUserMessage(response?.code) ?? String(response.error));
@@ -610,16 +651,16 @@ export function App() {
         cart: {
           itemCount: Number(response?.cart?.itemCount ?? 0),
           subtotal: response?.cart?.subtotal ?? null,
-          challengeDetected: Boolean(response?.cart?.challengeDetected)
+          challengeDetected: Boolean(response?.cart?.challengeDetected),
         },
-        diagnostics: response?.diagnostics as CartPageParserAnalysis["diagnostics"]
+        diagnostics: response?.diagnostics as CartPageParserAnalysis["diagnostics"],
       });
       appendMessage("status", "Analyzed the current Walmart cart without writes.");
       await refreshWalmartStatus();
     } catch (error) {
       appendMessage(
         "error",
-        error instanceof Error ? error.message : "Could not analyze the current Walmart cart."
+        error instanceof Error ? error.message : "Could not analyze the current Walmart cart.",
       );
     }
   }
@@ -639,7 +680,7 @@ export function App() {
   async function verifyStoreContinuity() {
     try {
       const response = await chrome.runtime.sendMessage({
-        type: "SMARTCART_VERIFY_STORE_CONTINUITY"
+        type: "SMARTCART_VERIFY_STORE_CONTINUITY",
       });
       if (response?.error) {
         throw new Error(String(response.error));
@@ -647,13 +688,13 @@ export function App() {
       setStoreContinuityAnalysis(response as StoreContinuityPreflightAnalysis);
       appendMessage(
         response?.ok ? "status" : "error",
-        `Store continuity preflight: ${String(response?.finalPreflightResult ?? "unknown")}.`
+        `Store continuity preflight: ${String(response?.finalPreflightResult ?? "unknown")}.`,
       );
       await refreshWalmartStatus();
     } catch (error) {
       appendMessage(
         "error",
-        error instanceof Error ? error.message : "Could not verify Walmart store continuity."
+        error instanceof Error ? error.message : "Could not verify Walmart store continuity.",
       );
     }
   }
@@ -701,12 +742,19 @@ export function App() {
           Backend {backendHealth.ok ? "ready" : "offline"}
         </span>
         <span className={backendHealth.liveWritesEnabled ? "status-pill warn" : "status-pill ok"}>
-          {backendHealth.liveWritesEnabled ? "Live cart writes enabled" : "Read-only verification mode"}
+          {backendHealth.liveWritesEnabled
+            ? "Live cart writes enabled"
+            : "Read-only verification mode"}
         </span>
         <button type="button" className="status-pill button-pill" onClick={refreshWalmartStatus}>
           Refresh Walmart Context
         </button>
-        <button type="button" className="status-pill button-pill" disabled={busy} onClick={runConnectorTest}>
+        <button
+          type="button"
+          className="status-pill button-pill"
+          disabled={busy}
+          onClick={runConnectorTest}
+        >
           Test Walmart Connector
         </button>
         <span className={walmartStatus.ok ? "status-pill ok" : "status-pill warn"}>
@@ -718,17 +766,28 @@ export function App() {
         <span className="status-pill">Page {walmartStatus.pageType}</span>
         <span className="status-pill">Current mode {walmartStatus.fulfillmentMode}</span>
         {walmartStatus.selectedStoreText ? (
-          <span className="status-pill">Current observed store {walmartStatus.selectedStoreText}</span>
+          <span className="status-pill">
+            Current observed store {walmartStatus.selectedStoreText}
+          </span>
         ) : null}
-        <span className={walmartStatus.selectedStoreConfirmed ? "status-pill ok" : "status-pill warn"}>
-          {walmartStatus.selectedStoreConfirmed ? "Current tab store confirmed" : "Current tab store unconfirmed"}
+        <span
+          className={walmartStatus.selectedStoreConfirmed ? "status-pill ok" : "status-pill warn"}
+        >
+          {walmartStatus.selectedStoreConfirmed
+            ? "Current tab store confirmed"
+            : "Current tab store unconfirmed"}
         </span>
         <span className="status-pill">Source {walmartStatus.storeDetectionSource}</span>
         {walmartStatus.diagnostic ? (
           <span className="status-pill warn">{walmartStatus.diagnostic}</span>
         ) : null}
         {import.meta.env.DEV ? (
-          <button type="button" className="status-pill button-pill" disabled={busy} onClick={runSearchDiagnostic}>
+          <button
+            type="button"
+            className="status-pill button-pill"
+            disabled={busy}
+            onClick={runSearchDiagnostic}
+          >
             Test Walmart Search
           </button>
         ) : null}
@@ -746,6 +805,32 @@ export function App() {
           </div>
         ))}
 
+        {shoppingProgress ? (
+          <section className="shopping-progress-card" aria-label="Shopping job progress">
+            <div>
+              <span className="progress-phase">{formatShoppingPhase(shoppingProgress.phase)}</span>
+              <strong>
+                {shoppingProgress.completed}/{shoppingProgress.total} searched
+              </strong>
+            </div>
+            <div className="progress-meta">
+              {shoppingProgress.currentWave ? (
+                <span>Wave {shoppingProgress.currentWave}</span>
+              ) : null}
+              <span>{formatElapsedMs(shoppingProgress.elapsedMs)}</span>
+              {shoppingProgress.failed > 0 ? <span>{shoppingProgress.failed} failed</span> : null}
+            </div>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={!busy || shoppingProgress.phase === "CANCELED"}
+              onClick={cancelShoppingJob}
+            >
+              Cancel
+            </button>
+          </section>
+        ) : null}
+
         {proposal ? (
           <section className="proposal">
             <div className="proposal-header">
@@ -754,7 +839,8 @@ export function App() {
                 <p>{proposal.summary}</p>
                 {proposal.expectedStore ? (
                   <p className="store-context-line">
-                    Expected store: {proposal.expectedStore.selectedStoreText} ({proposal.expectedStore.fulfillmentMode})
+                    Expected store: {proposal.expectedStore.selectedStoreText} (
+                    {proposal.expectedStore.fulfillmentMode})
                   </p>
                 ) : null}
               </div>
@@ -762,7 +848,11 @@ export function App() {
                 <span>Estimated</span>
                 <strong>${proposal.estimatedSubtotal?.toFixed(2) ?? "?"}</strong>
                 {subtotalDelta !== null ? (
-                  <small>{subtotalDelta >= 0 ? `$${subtotalDelta.toFixed(2)} left` : `$${Math.abs(subtotalDelta).toFixed(2)} over`}</small>
+                  <small>
+                    {subtotalDelta >= 0
+                      ? `$${subtotalDelta.toFixed(2)} left`
+                      : `$${Math.abs(subtotalDelta).toFixed(2)} over`}
+                  </small>
                 ) : null}
               </div>
             </div>
@@ -790,7 +880,7 @@ export function App() {
                         value={item.quantity}
                         onChange={(event) =>
                           updateProposalItem(item.requestId, {
-                            quantity: Math.max(1, Number(event.currentTarget.value) || 1)
+                            quantity: Math.max(1, Number(event.currentTarget.value) || 1),
                           })
                         }
                       />
@@ -805,7 +895,7 @@ export function App() {
                         aria-label={`Alternatives for ${item.requestedItem}`}
                         onChange={(event) => {
                           const alternative = item.alternatives.find(
-                            (entry) => entry.candidateId === event.currentTarget.value
+                            (entry) => entry.candidateId === event.currentTarget.value,
                           );
                           if (alternative) {
                             chooseAlternative(item, alternative);
@@ -828,7 +918,9 @@ export function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => sendMessage(`Find a cheaper replacement for ${item.requestedItem}.`)}
+                      onClick={() =>
+                        sendMessage(`Find a cheaper replacement for ${item.requestedItem}.`)
+                      }
                     >
                       Find cheaper
                     </button>
@@ -854,7 +946,12 @@ export function App() {
               <button type="button" className="secondary-button" onClick={() => setProposal(null)}>
                 Cancel proposal
               </button>
-              <button type="button" className="primary-button" disabled={busy} onClick={buildWalmartCart}>
+              <button
+                type="button"
+                className="primary-button"
+                disabled={busy}
+                onClick={buildWalmartCart}
+              >
                 {backendHealth.liveWritesEnabled ? "Build Walmart Cart" : "Verify Approved Items"}
               </button>
             </div>
@@ -870,7 +967,10 @@ export function App() {
               </button>
             </div>
             {executionReport.results.map((result) => (
-              <div key={`${result.requestId}-${result.itemId}`} className={`report-line ${result.status}`}>
+              <div
+                key={`${result.requestId}-${result.itemId}`}
+                className={`report-line ${result.status}`}
+              >
                 <strong>{result.title}</strong>
                 <span>
                   {result.status}: {result.message}
@@ -964,7 +1064,11 @@ export function App() {
             </div>
             <div>
               <dt>Connector failure code</dt>
-              <dd>{walmartStatus.connectorDiagnostics?.failureCode ?? connectorTestResult?.code ?? "none"}</dd>
+              <dd>
+                {walmartStatus.connectorDiagnostics?.failureCode ??
+                  connectorTestResult?.code ??
+                  "none"}
+              </dd>
             </div>
             <div>
               <dt>Active tab found</dt>
@@ -978,7 +1082,9 @@ export function App() {
               <dt>Cached document ID used</dt>
               <dd>
                 {walmartStatus.connectorDiagnostics?.initialPingTarget
-                  ? String(walmartStatus.connectorDiagnostics.initialPingTarget.cachedDocumentIdUsed)
+                  ? String(
+                      walmartStatus.connectorDiagnostics.initialPingTarget.cachedDocumentIdUsed,
+                    )
                   : "unknown"}
               </dd>
             </div>
@@ -1016,7 +1122,9 @@ export function App() {
             </div>
             <div>
               <dt>Runtime initialization</dt>
-              <dd>{walmartStatus.connectorDiagnostics?.runtimeInitializationResult ?? "unknown"}</dd>
+              <dd>
+                {walmartStatus.connectorDiagnostics?.runtimeInitializationResult ?? "unknown"}
+              </dd>
             </div>
             <div>
               <dt>Runtime ready</dt>
@@ -1029,7 +1137,9 @@ export function App() {
           <button
             type="button"
             className="secondary-button"
-            disabled={!walmartStatus.connectorDiagnostics && !connectorTestResult?.connectorDiagnostics}
+            disabled={
+              !walmartStatus.connectorDiagnostics && !connectorTestResult?.connectorDiagnostics
+            }
             onClick={copyConnectorDiagnostics}
           >
             Copy Connector Diagnostics
@@ -1038,7 +1148,12 @@ export function App() {
         <div className="parser-diagnostics">
           <div className="parser-diagnostics-actions">
             <p>Walmart connector diagnostics</p>
-            <button type="button" className="secondary-button" disabled={busy} onClick={runConnectorTest}>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={busy}
+              onClick={runConnectorTest}
+            >
               Test Walmart Connector
             </button>
           </div>
@@ -1105,7 +1220,9 @@ export function App() {
           {storeContinuityAnalysis ? (
             <pre>{JSON.stringify(storeContinuityAnalysis, null, 2)}</pre>
           ) : (
-            <p>Store continuity diagnostics have not been collected for the current Walmart page.</p>
+            <p>
+              Store continuity diagnostics have not been collected for the current Walmart page.
+            </p>
           )}
         </div>
         <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
@@ -1119,7 +1236,9 @@ function StoreVerificationLine({ verification }: { verification: StoreVerificati
     <div className={`store-verification-line ${verification.status.toLowerCase()}`}>
       <strong>{formatStoreVerificationHeading(verification)}</strong>
       <span>Expected store: {verification.expectedStore?.selectedStoreText ?? "unknown"}</span>
-      <span>Current observed store: {verification.observedStore?.selectedStoreText ?? "unavailable"}</span>
+      <span>
+        Current observed store: {verification.observedStore?.selectedStoreText ?? "unavailable"}
+      </span>
       <span>Fulfillment observation: {verification.observedFulfillmentMode}</span>
     </div>
   );
@@ -1142,6 +1261,20 @@ function formatStoreVerificationStatus(status: string): string {
     .replace(/^\w/, (letter) => letter.toUpperCase());
 }
 
+function formatShoppingPhase(phase: ShoppingProgressUpdate["phase"]): string {
+  return phase
+    .toLowerCase()
+    .replace(/_/g, " ")
+    .replace(/^\w/, (letter) => letter.toUpperCase());
+}
+
+function formatElapsedMs(value: number): string {
+  const seconds = Math.max(0, Math.round(value / 1000));
+  return seconds < 60
+    ? `${seconds}s elapsed`
+    : `${Math.floor(seconds / 60)}m ${seconds % 60}s elapsed`;
+}
+
 function normalizeBackendBuildIdentity(value: unknown): SmartCartBuildIdentity | null {
   if (!value || typeof value !== "object") {
     return null;
@@ -1151,7 +1284,7 @@ function normalizeBackendBuildIdentity(value: unknown): SmartCartBuildIdentity |
     commit: String(record.commit ?? "unknown"),
     buildTime: String(record.buildTime ?? "unknown"),
     extensionVersion: String(record.extensionVersion ?? "unknown"),
-    buildMode: String(record.buildMode ?? "unknown")
+    buildMode: String(record.buildMode ?? "unknown"),
   };
 }
 
@@ -1219,7 +1352,7 @@ function connectorStatusTextFromDiagnostics(diagnostics: ConnectorDiagnostics): 
 
 function makeConnectorDiagnosticsPayload(
   connectorTestResult: ConnectorTestResult | null,
-  fallbackDiagnostics: ConnectorDiagnostics | null
+  fallbackDiagnostics: ConnectorDiagnostics | null,
 ) {
   const diagnostics = connectorTestResult?.connectorDiagnostics ?? fallbackDiagnostics;
   return {
@@ -1233,7 +1366,7 @@ function makeConnectorDiagnosticsPayload(
           readOnly: connectorTestResult.readOnly,
           zeroCartReads: connectorTestResult.zeroCartReads,
           zeroWriteActions: connectorTestResult.zeroWriteActions,
-          checkoutInvoked: connectorTestResult.checkoutInvoked
+          checkoutInvoked: connectorTestResult.checkoutInvoked,
         }
       : null,
     connectorDiagnostics: diagnostics
@@ -1269,9 +1402,9 @@ function makeConnectorDiagnosticsPayload(
           retryCount: diagnostics.retryCount,
           sanitizedErrorMessage: diagnostics.sanitizedErrorMessage,
           message: diagnostics.message,
-          stateMachine: diagnostics.stateMachine
+          stateMachine: diagnostics.stateMachine,
         }
-      : null
+      : null,
   };
 }
 

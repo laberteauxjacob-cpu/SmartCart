@@ -21,9 +21,13 @@ const EnvSchema = z.object({
   SMARTCART_APPROVAL_SECRET: z.preprocess(blankToUndefined, z.string().min(32).optional()),
   SMARTCART_LIVE_WRITES_ENABLED: z.preprocess(
     blankToUndefined,
-    z.enum(["true", "false"]).default("false")
+    z.enum(["true", "false"]).default("false"),
   ),
-  NODE_ENV: z.string().optional()
+  SMARTCART_BATCH_SEARCH_CONCURRENCY: z.preprocess(
+    blankToUndefined,
+    z.coerce.number().int().min(1).max(4).default(3),
+  ),
+  NODE_ENV: z.string().optional(),
 });
 
 export interface SmartCartConfig {
@@ -33,6 +37,7 @@ export interface SmartCartConfig {
   allowedOrigin: string | null;
   approvalSecret: string;
   liveWritesEnabled: boolean;
+  batchSearchConcurrency: number;
   usingDevelopmentApprovalSecret: boolean;
 }
 
@@ -52,6 +57,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): SmartC
     allowedOrigin: parsed.SMARTCART_ALLOWED_ORIGIN ?? null,
     approvalSecret,
     liveWritesEnabled: parsed.SMARTCART_LIVE_WRITES_ENABLED === "true",
+    batchSearchConcurrency: parsed.SMARTCART_BATCH_SEARCH_CONCURRENCY,
     usingDevelopmentApprovalSecret: !parsed.SMARTCART_APPROVAL_SECRET,
   };
 }

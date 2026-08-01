@@ -11,6 +11,7 @@ This proof-of-concept never checks out, never selects payment, never reserves de
 - Conversation continuity for the current SmartCart conversation via `chrome.storage.local`.
 - Strict schema-validated SmartCart tool calls.
 - Read-only Walmart context/search/product/cart inspection through the extension.
+- Batch Walmart search for weekly or multi-item shopping jobs, with at most 25 consolidated requests and default search concurrency 3.
 - Sanitized visible product candidate extraction.
 - AI-produced cart proposal resolved through a server-side candidate registry with deterministic server approval token.
 - Editable proposal UI with remove, quantity change, alternatives, cheaper replacement request, cancellation, and one explicit approval button.
@@ -71,6 +72,8 @@ Use `SET_OPENAI_KEY.cmd` to store the OpenAI API key locally without showing it 
 
 `OPENAI_MODEL` is configurable. If your account does not have access to the default model, set it to another Responses API model available to you.
 
+`SMARTCART_BATCH_SEARCH_CONCURRENCY` controls the local read-only batch search runner. The default is `3`; valid values are `1` through `4`.
+
 ## Development Commands
 
 ```powershell
@@ -102,7 +105,7 @@ pnpm typecheck
 
 Use this sequence whenever SmartCart code changes and Chrome may still be running a stale extension or backend:
 
-1. Rebuild the extension and backend with `pnpm build`.
+1. Rebuild the extension with `pnpm build`.
 2. Restart the backend with `START_SMARTCART.cmd` or `pnpm dev:server`.
 3. Open `chrome://extensions`.
 4. Click **Reload** on the SmartCart unpacked extension.
@@ -120,11 +123,12 @@ The extension never reads Walmart passwords, cookies, payment details, checkout 
 ## Approval Model
 
 1. The model may inspect Walmart through read-only tools and may produce a proposal that references observed `candidateId` values only.
-2. The server resolves candidate IDs from the current conversation's candidate registry, then normalizes and signs the resulting product identities with `SMARTCART_APPROVAL_SECRET`.
-3. The UI lets the user review and edit the proposal.
-4. Clicking the approval button locks the reviewed plan and validates it with the backend.
-5. The extension verifies it is on the exact approved Walmart product page before any Add click.
-6. If the plan payload changes after signing, validation fails.
+2. For weekly or multi-item requests, the model consolidates meal ingredients and calls one batch Walmart search tool instead of looping one product at a time.
+3. The server resolves candidate IDs from the current conversation's candidate registry, then normalizes and signs the resulting product identities with `SMARTCART_APPROVAL_SECRET`.
+4. The UI lets the user review and edit the proposal.
+5. Clicking the approval button locks the reviewed plan and validates it with the backend.
+6. The extension verifies it is on the exact approved Walmart product page before any Add click.
+7. If the plan payload changes after signing, validation fails.
 
 No product is added before the explicit approval button is clicked. By default, `.env` sets `SMARTCART_LIVE_WRITES_ENABLED=false`, so the approval button performs read-only product-page verification and clicks zero Add buttons. Set it to `true` only for an intentional live-cart test after reloading/restarting SmartCart.
 
@@ -153,7 +157,7 @@ pnpm test
 
 The automated suite uses sanitized local fixtures and a mock Walmart connector. It does not run against live Walmart.com.
 
-Coverage includes page-type detection, challenge detection, product extraction, product-card coherence, stable candidate IDs, price parsing, sponsored detection, out-of-stock detection, Walmart URL validation, cart-line parsing, proposal registry resolution, approval-token validation, modified-plan rejection, arbitrary URL rejection, read-only zero-click behavior, product-page identity gates, scoped Add-button selection, failure reporting, cancellation-before-approval behavior, budget calculations, and the sample grocery-trip acceptance flow.
+Coverage includes page-type detection, challenge detection, product extraction, product-card coherence, stable candidate IDs, price parsing, sponsored detection, out-of-stock detection, Walmart URL validation, cart-line parsing, proposal registry resolution, batch search consolidation, concurrency, cache behavior, partial failures, progress aggregation, approval-token validation, modified-plan rejection, arbitrary URL rejection, read-only zero-click behavior, product-page identity gates, scoped Add-button selection, failure reporting, cancellation-before-approval behavior, budget calculations, and the sample grocery-trip acceptance flow.
 
 ## Known Fragility
 

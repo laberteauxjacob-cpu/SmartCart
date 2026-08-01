@@ -17,6 +17,10 @@
     "./walmart-search-extraction": {
       "types": "./dist/walmart/walmartSearchExtraction.d.ts",
       "import": "./dist/walmart/walmartSearchExtraction.js"
+    },
+    "./walmart-batch-shopping": {
+      "types": "./dist/walmart/walmartBatchShopping.d.ts",
+      "import": "./dist/walmart/walmartBatchShopping.js"
     }
   },
   "scripts": {

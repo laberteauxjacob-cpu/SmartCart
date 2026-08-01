@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ProductCandidate } from "@smartcart/contracts";
 import {
   analyzeCurrentSearchPage,
-  getVisibleProductCandidates
+  getVisibleProductCandidates,
 } from "../apps/extension/src/content/walmart/walmartSearchParser.js";
 import { resolveEditableCartProposal } from "../apps/server/src/agent/proposalResolver.js";
 import { createApprovedCartPlan } from "../apps/server/src/security/approval.js";
@@ -11,13 +11,13 @@ import type { ConversationSession } from "../apps/server/src/sessions/conversati
 import { registerCandidate } from "../apps/server/src/sessions/conversationStore.js";
 import {
   extractWalmartSearchCandidates,
-  type WalmartSearchParserDiagnostics
+  type WalmartSearchParserDiagnostics,
 } from "../packages/retailer-core/src/index.js";
 import {
   MockWalmartConnector,
   walmartDesktopBreadSearchFixtureHtml,
   walmartDesktopCrossContaminationFixtureHtml,
-  walmartGenericInStoreHomeFixtureHtml
+  walmartGenericInStoreHomeFixtureHtml,
 } from "../packages/test-fixtures/src/index.js";
 
 const breadSearchUrl = "https://www.walmart.com/search?q=cheap%20white%20bread%20loaf";
@@ -36,10 +36,15 @@ describe("Walmart desktop search candidate extraction", () => {
   });
 
   it("treats image, title, and tracking links for the same item as one identity", () => {
-    const saraLee = candidateByItemId(extractFixture(walmartDesktopBreadSearchFixtureHtml).candidates, "8201");
+    const saraLee = candidateByItemId(
+      extractFixture(walmartDesktopBreadSearchFixtureHtml).candidates,
+      "8201",
+    );
 
     expect(saraLee.title).toBe("Sara Lee Texas Toast Bread, 24 oz");
-    expect(saraLee.productUrl).toBe("https://www.walmart.com/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201");
+    expect(saraLee.productUrl).toBe(
+      "https://www.walmart.com/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201",
+    );
     expect(saraLee.itemId).toBe("8201");
   });
 
@@ -47,17 +52,22 @@ describe("Walmart desktop search candidate extraction", () => {
     const result = extractFixture(walmartDesktopCrossContaminationFixtureHtml);
 
     expect(result.candidates.map((candidate) => candidate.itemId)).toEqual(["8201", "8301"]);
-    expect(result.diagnostics.samples.some((sample) => sample.uniqueCanonicalIdentitiesInRoot > 1)).toBe(false);
+    expect(
+      result.diagnostics.samples.some((sample) => sample.uniqueCanonicalIdentitiesInRoot > 1),
+    ).toBe(false);
   });
 
   it("keeps Sara Lee title, price, URL, and item ID from the same card", () => {
-    const saraLee = candidateByItemId(extractFixture(walmartDesktopBreadSearchFixtureHtml).candidates, "8201");
+    const saraLee = candidateByItemId(
+      extractFixture(walmartDesktopBreadSearchFixtureHtml).candidates,
+      "8201",
+    );
 
     expect(saraLee).toMatchObject({
       title: "Sara Lee Texas Toast Bread, 24 oz",
       currentPrice: 4.17,
       itemId: "8201",
-      productUrl: "https://www.walmart.com/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201"
+      productUrl: "https://www.walmart.com/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201",
     });
   });
 
@@ -84,11 +94,16 @@ describe("Walmart desktop search candidate extraction", () => {
     const sponsored = result.candidates.filter((candidate) => candidate.sponsored);
 
     expect(sponsored.map((candidate) => candidate.itemId)).toEqual(["8101", "8102"]);
-    expect(result.candidates.every((candidate) => !candidate.title.includes("Sola Sweet Oat Sola Non"))).toBe(true);
+    expect(
+      result.candidates.every((candidate) => !candidate.title.includes("Sola Sweet Oat Sola Non")),
+    ).toBe(true);
   });
 
   it("does not require optional rating, unit price, brand, size, fulfillment, or Add button", () => {
-    const canyon = candidateByItemId(extractFixture(walmartDesktopBreadSearchFixtureHtml).candidates, "8301");
+    const canyon = candidateByItemId(
+      extractFixture(walmartDesktopBreadSearchFixtureHtml).candidates,
+      "8301",
+    );
 
     expect(canyon.title).toBe("Canyon Bakehouse Mountain White Gluten Free Bread, 18 oz");
     expect(canyon.rating).toBeNull();
@@ -107,16 +122,17 @@ describe("Walmart desktop search candidate extraction", () => {
 
   it("keeps candidate IDs stable when desktop results reorder", () => {
     const original = extractFixture(walmartDesktopBreadSearchFixtureHtml).candidates;
-    const reorderedHtml = walmartDesktopBreadSearchFixtureHtml
-      .replace(
-        /<article data-testid="item-card" data-item-id="8201"[\s\S]*?<\/article>\s*<article data-testid="item-card" data-item-id="8301"[\s\S]*?<\/article>/,
-        (match) => {
-          const articles = match.match(/<article[\s\S]*?<\/article>/g) ?? [];
-          return `${articles[1] ?? ""}${articles[0] ?? ""}`;
-        }
-      );
+    const reorderedHtml = walmartDesktopBreadSearchFixtureHtml.replace(
+      /<article data-testid="item-card" data-item-id="8201"[\s\S]*?<\/article>\s*<article data-testid="item-card" data-item-id="8301"[\s\S]*?<\/article>/,
+      (match) => {
+        const articles = match.match(/<article[\s\S]*?<\/article>/g) ?? [];
+        return `${articles[1] ?? ""}${articles[0] ?? ""}`;
+      },
+    );
     const reordered = extractFixture(reorderedHtml).candidates;
-    const idsByItemId = new Map(original.map((candidate) => [candidate.itemId, candidate.candidateId]));
+    const idsByItemId = new Map(
+      original.map((candidate) => [candidate.itemId, candidate.candidateId]),
+    );
 
     for (const candidate of reordered) {
       expect(candidate.candidateId).toBe(idsByItemId.get(candidate.itemId));
@@ -124,10 +140,13 @@ describe("Walmart desktop search candidate extraction", () => {
   });
 
   it("blocks candidate parsing on non-search pages and rejects malicious URLs", () => {
-    const nonSearch = extractWalmartSearchCandidates(new JSDOM(walmartGenericInStoreHomeFixtureHtml).window.document, {
-      pageType: "home",
-      pageUrl: "https://www.walmart.com/"
-    });
+    const nonSearch = extractWalmartSearchCandidates(
+      new JSDOM(walmartGenericInStoreHomeFixtureHtml).window.document,
+      {
+        pageType: "home",
+        pageUrl: "https://www.walmart.com/",
+      },
+    );
     const malicious = extractFixture(`
       <!doctype html><html><body><main>
         <article data-testid="item-card">
@@ -144,7 +163,7 @@ describe("Walmart desktop search candidate extraction", () => {
 
   it("retries during bounded hydration instead of immediately returning zero", async () => {
     await withDom(
-      "<!doctype html><html><body><main data-testid=\"search-results\"></main></body></html>",
+      '<!doctype html><html><body><main data-testid="search-results"></main></body></html>',
       breadSearchUrl,
       async (dom) => {
         const promise = getVisibleProductCandidates("cheap white bread loaf", 8);
@@ -156,7 +175,7 @@ describe("Walmart desktop search candidate extraction", () => {
                 <span data-automation-id="product-title">Great Value White Sandwich Bread, 20 oz</span>
               </a>
               <div aria-label="current price $1.42"></div>
-            </article>`
+            </article>`,
           );
         }, 60);
 
@@ -165,9 +184,9 @@ describe("Walmart desktop search candidate extraction", () => {
         expect(output.candidates[0]).toMatchObject({
           itemId: "8401",
           title: "Great Value White Sandwich Bread, 20 oz",
-          currentPrice: 1.42
+          currentPrice: 1.42,
         });
-      }
+      },
     );
   });
 
@@ -208,11 +227,11 @@ describe("Walmart desktop search candidate extraction", () => {
           estimatedLineTotal: 0.01,
           reason: "User selected bread",
           confidence: "high",
-          alternatives: []
-        }
+          alternatives: [],
+        },
       ],
       estimatedSavingsNotes: [],
-      warnings: []
+      warnings: [],
     });
     const plan = createApprovedCartPlan(resolved, secret);
     const connector = new MockWalmartConnector([saraLee]);
@@ -225,7 +244,7 @@ describe("Walmart desktop search candidate extraction", () => {
       itemId: "8201",
       title: "Sara Lee Texas Toast Bread, 24 oz",
       productUrl: "https://www.walmart.com/ip/Sara-Lee-Texas-Toast-Bread-24-oz/8201",
-      unitPrice: 4.17
+      unitPrice: 4.17,
     });
     expect(before.items).toHaveLength(0);
     expect(after.items).toHaveLength(0);
@@ -241,7 +260,7 @@ function extractFixture(html: string): {
   return extractWalmartSearchCandidates(dom.window.document, {
     maximumResults: 12,
     pageUrl: breadSearchUrl,
-    pageType: "search"
+    pageType: "search",
   });
 }
 
@@ -256,13 +275,13 @@ function candidateByItemId(candidates: ProductCandidate[], itemId: string): Prod
 async function withDom<T>(
   html: string,
   url: string,
-  run: (dom: JSDOM) => Promise<T> | T
+  run: (dom: JSDOM) => Promise<T> | T,
 ): Promise<T> {
   const dom = new JSDOM(html, { url, pretendToBeVisual: true });
   const previous = {
     window: (globalThis as any).window,
     document: (globalThis as any).document,
-    MutationObserver: (globalThis as any).MutationObserver
+    MutationObserver: (globalThis as any).MutationObserver,
   };
   (globalThis as any).window = dom.window;
   (globalThis as any).document = dom.window.document;
@@ -289,7 +308,8 @@ function createSession(): ConversationSession {
     processedToolOutputBatches: new Map(),
     candidates: new Map(),
     latestConfirmedStore: null,
+    shoppingJob: null,
     createdAt: new Date(),
-    updatedAt: new Date()
+    updatedAt: new Date(),
   };
 }

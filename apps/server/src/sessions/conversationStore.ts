@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
+  BatchSearchWalmartProductsOutput,
   ChatResponse,
   ProductCandidate,
   RetailerContext,
+  ShoppingJobPhase,
   SmartCartToolName,
   ToolCall,
-  WalmartStoreSnapshot
+  WalmartStoreSnapshot,
 } from "@smartcart/contracts";
 
 export interface RegisteredCandidate {
@@ -58,6 +60,22 @@ export interface ResponseHistoryItem {
   receivedAt: string;
 }
 
+export interface ShoppingJobState {
+  jobId: string;
+  phase: ShoppingJobPhase;
+  totalRequestCount: number;
+  completedCount: number;
+  failedCount: number;
+  candidateCount: number;
+  cacheHitCount: number;
+  retryCount: number;
+  latestBatchId: string | null;
+  successfulRequestIds: string[];
+  failedRequestIds: string[];
+  startedAt: string;
+  updatedAt: string;
+}
+
 export interface ConversationSession {
   id: string;
   activeTurnId: string | null;
@@ -69,6 +87,7 @@ export interface ConversationSession {
   processedToolOutputBatches: Map<string, ChatResponse>;
   candidates: Map<string, RegisteredCandidate>;
   latestConfirmedStore: WalmartStoreSnapshot | null;
+  shoppingJob: ShoppingJobState | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -100,8 +119,9 @@ export class ConversationStore {
       processedToolOutputBatches: new Map(),
       candidates: new Map(),
       latestConfirmedStore: null,
+      shoppingJob: null,
       createdAt: new Date(),
-      updatedAt: new Date()
+      updatedAt: new Date(),
     };
     this.sessions.set(session.id, session);
     return session;
@@ -153,7 +173,7 @@ export function registerCandidate(
   session: ConversationSession,
   candidate: ProductCandidate,
   sourceQuery: string,
-  observedAt = new Date()
+  observedAt = new Date(),
 ): RegisteredCandidate {
   const record: RegisteredCandidate = {
     candidateId: candidate.candidateId,
@@ -170,7 +190,7 @@ export function registerCandidate(
     sponsored: candidate.sponsored,
     addButtonVisible: candidate.addButtonVisible,
     sourceQuery,
-    observedAt: observedAt.toISOString()
+    observedAt: observedAt.toISOString(),
   };
   session.candidates.set(record.candidateId, record);
   return record;
@@ -178,7 +198,7 @@ export function registerCandidate(
 
 export function recordConfirmedStoreContext(
   session: ConversationSession,
-  context: RetailerContext
+  context: RetailerContext,
 ): WalmartStoreSnapshot | null {
   const store = context.storeContext ?? null;
   return recordConfirmedStoreSnapshot(session, store);
@@ -186,13 +206,69 @@ export function recordConfirmedStoreContext(
 
 export function recordConfirmedStoreSnapshot(
   session: ConversationSession,
-  store: WalmartStoreSnapshot | null | undefined
+  store: WalmartStoreSnapshot | null | undefined,
 ): WalmartStoreSnapshot | null {
   if (!store?.selectedStoreConfirmed) {
     return null;
   }
   session.latestConfirmedStore = store;
   return store;
+}
+
+export function recordBatchSearchJobOutput(
+  session: ConversationSession,
+  output: BatchSearchWalmartProductsOutput,
+  observedAt = new Date(),
+): ShoppingJobState {
+  const failedRequestIds = output.results
+    .filter((result) => result.status === "failed" || result.status === "no_results")
+    .map((result) => result.requestId);
+  const successfulRequestIds = output.results
+    .filter((result) => result.status === "complete" || result.status === "already_satisfied")
+    .map((result) => result.requestId);
+  const phase: ShoppingJobPhase =
+    output.status === "complete"
+      ? "OPTIMIZING_CART"
+      : output.status === "partial"
+        ? "PARTIAL"
+        : output.status === "challenge"
+          ? "FAILED"
+          : "FAILED";
+  const timestamp = observedAt.toISOString();
+  const existing = session.shoppingJob?.jobId === output.jobId ? session.shoppingJob : null;
+  const state: ShoppingJobState = {
+    jobId: output.jobId,
+    phase,
+    totalRequestCount: output.results.length,
+    completedCount: output.completedCount,
+    failedCount: output.failedCount,
+    candidateCount: output.candidateCount,
+    cacheHitCount: output.cacheHitCount,
+    retryCount: output.retryCount,
+    latestBatchId: output.batchId,
+    successfulRequestIds,
+    failedRequestIds,
+    startedAt: existing?.startedAt ?? timestamp,
+    updatedAt: timestamp,
+  };
+  session.shoppingJob = state;
+  return state;
+}
+
+export function recordShoppingJobPhase(
+  session: ConversationSession,
+  phase: ShoppingJobPhase,
+  observedAt = new Date(),
+): ShoppingJobState | null {
+  if (!session.shoppingJob) {
+    return null;
+  }
+  session.shoppingJob = {
+    ...session.shoppingJob,
+    phase,
+    updatedAt: observedAt.toISOString(),
+  };
+  return session.shoppingJob;
 }
 
 export function startConversationTurn(session: ConversationSession): string {
@@ -241,7 +317,7 @@ export function toPendingToolCall(toolCall: ToolCall, issuedAt = new Date()): Pe
     turnId: toolCall.turnId,
     openAIResponseId: toolCall.openAIResponseId,
     status: "pending",
-    issuedAt: issuedAt.toISOString()
+    issuedAt: issuedAt.toISOString(),
   };
 }
 
@@ -251,7 +327,7 @@ export function toToolCall(pending: PendingToolCall): ToolCall {
     toolName: pending.toolName,
     arguments: pending.arguments,
     turnId: pending.turnId,
-    openAIResponseId: pending.openAIResponseId
+    openAIResponseId: pending.openAIResponseId,
   };
 }
 
@@ -259,13 +335,13 @@ export function recordResponseHistory(
   session: ConversationSession,
   turnId: string,
   responseId: string,
-  output: unknown[]
+  output: unknown[],
 ): void {
   session.responseHistory.push({
     responseId,
     turnId,
     output,
-    receivedAt: new Date().toISOString()
+    receivedAt: new Date().toISOString(),
   });
 }
 
@@ -276,7 +352,7 @@ export function makeToolOutputBatchKey(
     turnId: string;
     openAIResponseId: string;
     output: unknown;
-  }>
+  }>,
 ): string {
   const normalized = outputs
     .map((output) => ({
@@ -284,7 +360,7 @@ export function makeToolOutputBatchKey(
       toolName: output.toolName,
       turnId: output.turnId,
       openAIResponseId: output.openAIResponseId,
-      outputHash: hashStructuredValue(output.output)
+      outputHash: hashStructuredValue(output.output),
     }))
     .sort((left, right) => left.callId.localeCompare(right.callId));
   return hashStructuredValue(normalized);
@@ -297,7 +373,7 @@ export function cloneChatResponse(response: ChatResponse): ChatResponse {
 export function getFreshCandidate(
   session: ConversationSession,
   candidateId: string,
-  maxAgeMs = 2 * 60 * 60 * 1000
+  maxAgeMs = 2 * 60 * 60 * 1000,
 ): RegisteredCandidate {
   const candidate = session.candidates.get(candidateId);
   if (!candidate) {

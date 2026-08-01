@@ -5,17 +5,20 @@ import type {
   ModelCartProposal,
   SmartCartToolName,
   ToolCall,
-  ToolOutput
+  ToolOutput,
 } from "@smartcart/contracts";
 import { describe, expect, it } from "vitest";
 import type { SmartCartResponsesClient } from "../apps/server/src/agent/smartCartAgent.js";
 import { SmartCartAgent } from "../apps/server/src/agent/smartCartAgent.js";
 import type { SmartCartConfig } from "../apps/server/src/config.js";
-import { OpenAiResponsesClient, type ResponsesStepResult } from "../apps/server/src/openai/openaiResponsesClient.js";
+import {
+  OpenAiResponsesClient,
+  type ResponsesStepResult,
+} from "../apps/server/src/openai/openaiResponsesClient.js";
 import { ConversationStore } from "../apps/server/src/sessions/conversationStore.js";
 import {
   makeToolOutput,
-  runSmartCartConversationLoop
+  runSmartCartConversationLoop,
 } from "../apps/extension/src/sidepanel/conversationLoop.js";
 import { MockWalmartConnector, mockCandidates } from "../packages/test-fixtures/src/index.js";
 
@@ -28,7 +31,8 @@ const testConfig: SmartCartConfig = {
   allowedOrigin: null,
   approvalSecret,
   liveWritesEnabled: false,
-  usingDevelopmentApprovalSecret: true
+  batchSearchConcurrency: 3,
+  usingDevelopmentApprovalSecret: true,
 };
 
 interface FakeClientCall {
@@ -42,12 +46,14 @@ interface FakeClientCall {
 class FakeResponsesClient implements SmartCartResponsesClient {
   public readonly calls: FakeClientCall[] = [];
 
-  public constructor(private readonly steps: Array<(call: FakeClientCall) => ResponsesStepResult>) {}
+  public constructor(
+    private readonly steps: Array<(call: FakeClientCall) => ResponsesStepResult>,
+  ) {}
 
   public async runUserMessage(
     turnId: string,
     message: string,
-    previousResponseId: string | null
+    previousResponseId: string | null,
   ): Promise<ResponsesStepResult> {
     return this.next({ kind: "user", turnId, previousResponseId, message });
   }
@@ -55,7 +61,7 @@ class FakeResponsesClient implements SmartCartResponsesClient {
   public async runToolOutputs(
     turnId: string,
     previousResponseId: string,
-    outputs: Array<{ callId: string; output: unknown }>
+    outputs: Array<{ callId: string; output: unknown }>,
   ): Promise<ResponsesStepResult> {
     return this.next({ kind: "tools", turnId, previousResponseId, outputs });
   }
@@ -70,10 +76,13 @@ class FakeResponsesClient implements SmartCartResponsesClient {
   }
 }
 
-function makeAgent(fakeClient: FakeResponsesClient, store = new ConversationStore()): SmartCartAgent {
+function makeAgent(
+  fakeClient: FakeResponsesClient,
+  store = new ConversationStore(),
+): SmartCartAgent {
   return new SmartCartAgent(testConfig, {
     conversationStore: store,
-    responsesClientFactory: () => fakeClient
+    responsesClientFactory: () => fakeClient,
   });
 }
 
@@ -87,7 +96,7 @@ function makeResult(
   }> = [],
   assistantText: string | null = null,
   cartProposal: ModelCartProposal | null = null,
-  extraOutputItems: unknown[] = []
+  extraOutputItems: unknown[] = [],
 ): ResponsesStepResult {
   const functionItems = toolCalls.map((toolCall) => ({
     id: `fc_${toolCall.callId}`,
@@ -95,7 +104,7 @@ function makeResult(
     call_id: toolCall.callId,
     name: toolCall.toolName,
     arguments: JSON.stringify(toolCall.arguments),
-    status: "completed"
+    status: "completed",
   }));
   return {
     responseId,
@@ -105,8 +114,8 @@ function makeResult(
     toolCalls: toolCalls.map((toolCall) => ({
       ...toolCall,
       turnId,
-      openAIResponseId: responseId
-    }))
+      openAIResponseId: responseId,
+    })),
   };
 }
 
@@ -117,7 +126,7 @@ function validContextOutput(pageType: "home" | "search" = "home") {
     selectedStoreText: "Mesa Supercenter",
     signedInHint: true,
     challengeDetected: false,
-    currentUrl: "https://www.walmart.com/"
+    currentUrl: "https://www.walmart.com/",
   };
 }
 
@@ -125,9 +134,7 @@ function outputFor(toolCall: ToolCall, output: unknown): ToolOutput {
   return makeToolOutput(toolCall, output);
 }
 
-async function startSingleToolTurn(
-  callId = "call_context"
-): Promise<{
+async function startSingleToolTurn(callId = "call_context"): Promise<{
   agent: SmartCartAgent;
   fakeClient: FakeResponsesClient;
   store: ConversationStore;
@@ -143,9 +150,9 @@ async function startSingleToolTurn(
         [{ callId, toolName: "get_walmart_context", arguments: {} }],
         null,
         null,
-        [{ id: "rs_context", type: "reasoning", summary: [] }]
+        [{ id: "rs_context", type: "reasoning", summary: [] }],
       ),
-    (call) => makeResult(call.turnId, "resp_final_context", [], "Context received.")
+    (call) => makeResult(call.turnId, "resp_final_context", [], "Context received."),
   ]);
   const agent = makeAgent(fakeClient, store);
   const response = await agent.chat({ message: "check context", toolOutputs: [] });
@@ -162,7 +169,7 @@ describe("Responses API tool-loop orchestration", () => {
 
     const final = await agent.chat({
       conversationId: response.conversationId,
-      toolOutputs: [outputFor(toolCall, validContextOutput())]
+      toolOutputs: [outputFor(toolCall, validContextOutput())],
     });
 
     expect(final.status).toBe("completed");
@@ -170,7 +177,7 @@ describe("Responses API tool-loop orchestration", () => {
     expect(fakeClient.calls[1]).toMatchObject({
       kind: "tools",
       previousResponseId: "resp_tool_context",
-      outputs: [{ callId: "call_context" }]
+      outputs: [{ callId: "call_context" }],
     });
 
     const session = store.get(response.conversationId);
@@ -182,8 +189,8 @@ describe("Responses API tool-loop orchestration", () => {
         call_id: "call_context",
         name: "get_walmart_context",
         arguments: "{}",
-        status: "completed"
-      }
+        status: "completed",
+      },
     ]);
   });
 
@@ -197,8 +204,8 @@ describe("Responses API tool-loop orchestration", () => {
         call_id: "call_exact_id",
         name: "get_walmart_context",
         arguments: "{}",
-        status: "completed"
-      }
+        status: "completed",
+      },
     ];
     const rawResponses = [
       { id: "resp_with_tool", output: outputItems, output_text: "" },
@@ -209,11 +216,11 @@ describe("Responses API tool-loop orchestration", () => {
             id: "msg_done",
             type: "message",
             role: "assistant",
-            content: [{ type: "output_text", text: "done" }]
-          }
+            content: [{ type: "output_text", text: "done" }],
+          },
         ],
-        output_text: "done"
-      }
+        output_text: "done",
+      },
     ];
     const client = new OpenAiResponsesClient(
       { apiKey: "test", model: "test-model" },
@@ -221,8 +228,8 @@ describe("Responses API tool-loop orchestration", () => {
         async create(request) {
           createRequests.push(request);
           return rawResponses.shift();
-        }
-      }
+        },
+      },
     );
 
     const first = await client.runUserMessage(randomUUID(), "call the tool", null);
@@ -230,7 +237,7 @@ describe("Responses API tool-loop orchestration", () => {
     expect(first.outputItems).toEqual(outputItems);
 
     await client.runToolOutputs(randomUUID(), "resp_with_tool", [
-      { callId: first.toolCalls[0]!.callId, output: validContextOutput() }
+      { callId: first.toolCalls[0]!.callId, output: validContextOutput() },
     ]);
 
     expect(createRequests[1]).toMatchObject({
@@ -238,9 +245,9 @@ describe("Responses API tool-loop orchestration", () => {
       input: [
         {
           type: "function_call_output",
-          call_id: "call_exact_id"
-        }
-      ]
+          call_id: "call_exact_id",
+        },
+      ],
     });
   });
 
@@ -254,7 +261,7 @@ describe("Responses API tool-loop orchestration", () => {
       toolName: "get_walmart_context",
       arguments: {},
       turnId,
-      openAIResponseId: "resp_tool"
+      openAIResponseId: "resp_tool",
     };
 
     await runSmartCartConversationLoop({
@@ -270,7 +277,7 @@ describe("Responses API tool-loop orchestration", () => {
             toolCalls: [toolCall],
             cartProposal: null,
             approvedPlan: null,
-            status: "requires_tools"
+            status: "requires_tools",
           };
         }
         return {
@@ -280,7 +287,7 @@ describe("Responses API tool-loop orchestration", () => {
           toolCalls: [],
           cartProposal: null,
           approvedPlan: null,
-          status: "completed"
+          status: "completed",
         };
       },
       executeTool: async () => validContextOutput(),
@@ -290,7 +297,7 @@ describe("Responses API tool-loop orchestration", () => {
       onProposalReady: () => undefined,
       onError: (message) => {
         throw new Error(message);
-      }
+      },
     });
 
     expect(requests[0]?.conversationId).toBe(staleConversationId);
@@ -299,21 +306,21 @@ describe("Responses API tool-loop orchestration", () => {
       callId: "call_context",
       toolName: "get_walmart_context",
       turnId,
-      openAIResponseId: "resp_tool"
+      openAIResponseId: "resp_tool",
     });
   });
 
   it("replaces a stale stored conversation ID on the next user message after backend restart", async () => {
     const staleConversationId = randomUUID();
     const fakeClient = new FakeResponsesClient([
-      (call) => makeResult(call.turnId, "resp_done", [], "New conversation started.")
+      (call) => makeResult(call.turnId, "resp_done", [], "New conversation started."),
     ]);
     const agent = makeAgent(fakeClient);
 
     const response = await agent.chat({
       conversationId: staleConversationId,
       message: "start over",
-      toolOutputs: []
+      toolOutputs: [],
     });
 
     expect(response.status).toBe("completed");
@@ -333,9 +340,9 @@ describe("Responses API tool-loop orchestration", () => {
           toolName: "get_walmart_context",
           turnId: randomUUID(),
           openAIResponseId: "resp_old",
-          output: validContextOutput()
-        }
-      ]
+          output: validContextOutput(),
+        },
+      ],
     });
 
     expect(response.status).toBe("error");
@@ -348,12 +355,12 @@ describe("Responses API tool-loop orchestration", () => {
     const { agent, fakeClient, store, response, toolCall } = await startSingleToolTurn();
     const invalidOutput = {
       ...outputFor(toolCall, validContextOutput()),
-      callId: "call_unknown"
+      callId: "call_unknown",
     };
 
     const rejected = await agent.chat({
       conversationId: response.conversationId,
-      toolOutputs: [invalidOutput]
+      toolOutputs: [invalidOutput],
     });
 
     expect(rejected.status).toBe("error");
@@ -369,21 +376,23 @@ describe("Responses API tool-loop orchestration", () => {
       (call) =>
         makeResult(call.turnId, "resp_two_tools", [
           { callId: "call_context", toolName: "get_walmart_context", arguments: {} },
-          { callId: "call_cart", toolName: "get_current_cart_snapshot", arguments: {} }
+          { callId: "call_cart", toolName: "get_current_cart_snapshot", arguments: {} },
         ]),
-      (call) => makeResult(call.turnId, "resp_never", [], "should not run")
+      (call) => makeResult(call.turnId, "resp_never", [], "should not run"),
     ]);
     const agent = makeAgent(fakeClient);
     const response = await agent.chat({ message: "check two things", toolOutputs: [] });
 
     const rejected = await agent.chat({
       conversationId: response.conversationId,
-      toolOutputs: [outputFor(response.toolCalls[1]!, {
-        items: [],
-        subtotal: 0,
-        itemCount: 0,
-        challengeDetected: false
-      })]
+      toolOutputs: [
+        outputFor(response.toolCalls[1]!, {
+          items: [],
+          subtotal: 0,
+          itemCount: 0,
+          challengeDetected: false,
+        }),
+      ],
     });
 
     expect(rejected.status).toBe("error");
@@ -397,11 +406,11 @@ describe("Responses API tool-loop orchestration", () => {
 
     const first = await agent.chat({
       conversationId: response.conversationId,
-      toolOutputs: [output]
+      toolOutputs: [output],
     });
     const duplicate = await agent.chat({
       conversationId: response.conversationId,
-      toolOutputs: [output]
+      toolOutputs: [output],
     });
 
     expect(first.status).toBe("completed");
@@ -413,12 +422,12 @@ describe("Responses API tool-loop orchestration", () => {
     const { agent, fakeClient, response, toolCall } = await startSingleToolTurn();
     await agent.chat({
       conversationId: response.conversationId,
-      toolOutputs: [outputFor(toolCall, validContextOutput("home"))]
+      toolOutputs: [outputFor(toolCall, validContextOutput("home"))],
     });
 
     const conflict = await agent.chat({
       conversationId: response.conversationId,
-      toolOutputs: [outputFor(toolCall, validContextOutput("search"))]
+      toolOutputs: [outputFor(toolCall, validContextOutput("search"))],
     });
 
     expect(conflict.status).toBe("error");
@@ -431,9 +440,9 @@ describe("Responses API tool-loop orchestration", () => {
       (call) =>
         makeResult(call.turnId, "resp_two_tools", [
           { callId: "call_context", toolName: "get_walmart_context", arguments: {} },
-          { callId: "call_cart", toolName: "get_current_cart_snapshot", arguments: {} }
+          { callId: "call_cart", toolName: "get_current_cart_snapshot", arguments: {} },
         ]),
-      (call) => makeResult(call.turnId, "resp_done", [], "both received")
+      (call) => makeResult(call.turnId, "resp_done", [], "both received"),
     ]);
     const agent = makeAgent(fakeClient);
     const response = await agent.chat({ message: "check two things", toolOutputs: [] });
@@ -446,16 +455,16 @@ describe("Responses API tool-loop orchestration", () => {
           items: [],
           subtotal: 0,
           itemCount: 0,
-          challengeDetected: false
+          challengeDetected: false,
         }),
-        outputFor(contextCall!, validContextOutput())
-      ]
+        outputFor(contextCall!, validContextOutput()),
+      ],
     });
 
     expect(final.status).toBe("completed");
     expect(fakeClient.calls[1]).toMatchObject({
       previousResponseId: "resp_two_tools",
-      outputs: [{ callId: "call_context" }, { callId: "call_cart" }]
+      outputs: [{ callId: "call_context" }, { callId: "call_cart" }],
     });
   });
 
@@ -472,6 +481,116 @@ describe("Responses API tool-loop orchestration", () => {
     expect(session?.processedToolOutputBatches.size).toBe(0);
   });
 
+  it("registers batch search candidates for one-pass proposal resolution", async () => {
+    const breadCandidate = {
+      ...mockCandidates[0]!,
+      candidateId: "cand-batch-bread",
+      itemId: "10315752",
+      title: "Great Value White Sandwich Bread, 20 oz",
+      brand: "Great Value",
+      sizeText: "20 oz",
+      currentPrice: 1.62,
+      unitPriceText: "8.1 cents/oz",
+      productUrl: "https://www.walmart.com/ip/Great-Value-White-Sandwich-Bread-20-oz/10315752",
+      localScore: 91,
+      localScoreExplanation: "strong title and package match",
+    };
+    const store = new ConversationStore();
+    const fakeClient = new FakeResponsesClient([
+      (call) =>
+        makeResult(call.turnId, "resp_batch", [
+          {
+            callId: "call_batch",
+            toolName: "batch_search_walmart_products",
+            arguments: {
+              jobId: "weekly-batch",
+              requests: [
+                {
+                  requestId: "bread",
+                  query: "white sandwich bread",
+                  ingredient: "white sandwich bread",
+                  quantityNeededText: "1 loaf",
+                  preferredPackageText: "20 oz loaf",
+                  maximumCandidates: 3,
+                  required: true,
+                  mealUses: ["lunches"],
+                },
+              ],
+              refresh: false,
+            },
+          },
+        ]),
+      (call) =>
+        makeResult(call.turnId, "resp_batch_proposal", [], null, {
+          summary: "Bread for review.",
+          budget: null,
+          items: [
+            {
+              requestId: "bread",
+              requestedItem: "white sandwich bread",
+              candidateId: "cand-batch-bread",
+              quantity: 1,
+              reason: "Selected from the batch candidate matrix.",
+              confidence: "high",
+              alternativeCandidateIds: [],
+            },
+          ],
+          estimatedSavingsNotes: [],
+          warnings: [],
+        }),
+    ]);
+    const agent = makeAgent(fakeClient, store);
+    const response = await agent.chat({ message: "Plan lunches for the week.", toolOutputs: [] });
+    const batchCall = response.toolCalls[0]!;
+
+    const final = await agent.chat({
+      conversationId: response.conversationId,
+      toolOutputs: [
+        outputFor(batchCall, {
+          jobId: "weekly-batch",
+          batchId: "batch-1",
+          status: "complete",
+          results: [
+            {
+              requestId: "bread",
+              query: "white sandwich bread",
+              status: "complete",
+              candidates: [breadCandidate],
+              diagnosticCode: null,
+              cacheHit: false,
+              retryCount: 0,
+            },
+          ],
+          completedCount: 1,
+          failedCount: 0,
+          elapsedMs: 1200,
+          internalSearchCount: 1,
+          searchConcurrency: 3,
+          candidateCount: 1,
+          cacheHitCount: 0,
+          retryCount: 0,
+          existingCartItems: [],
+          zeroWriteActions: true,
+          checkoutInvoked: false,
+        }),
+      ],
+    });
+
+    expect(final.status).toBe("proposal_ready");
+    expect(final.cartProposal?.items[0]).toMatchObject({
+      candidateId: "cand-batch-bread",
+      itemId: "10315752",
+      title: "Great Value White Sandwich Bread, 20 oz",
+      unitPrice: 1.62,
+    });
+    expect(store.get(response.conversationId)?.shoppingJob).toMatchObject({
+      jobId: "weekly-batch",
+      phase: "PROPOSAL_READY",
+      completedCount: 1,
+      failedCount: 0,
+    });
+  });
+
   it("runs the read-only Walmart proposal sequence through mocks without Add clicks or checkout", async () => {
     const breadCandidate = {
       ...mockCandidates[0]!,
@@ -482,7 +601,7 @@ describe("Responses API tool-loop orchestration", () => {
       sizeText: "20 oz",
       currentPrice: 1.42,
       unitPriceText: "7.1 cents/oz",
-      productUrl: "https://www.walmart.com/ip/Great-Value-White-Sandwich-Bread-20-oz/1111"
+      productUrl: "https://www.walmart.com/ip/Great-Value-White-Sandwich-Bread-20-oz/1111",
     };
     const connector = new MockWalmartConnector([breadCandidate]);
     let addButtonClicks = 0;
@@ -490,48 +609,42 @@ describe("Responses API tool-loop orchestration", () => {
     const fakeClient = new FakeResponsesClient([
       (call) =>
         makeResult(call.turnId, "resp_context", [
-          { callId: "call_context", toolName: "get_walmart_context", arguments: {} }
+          { callId: "call_context", toolName: "get_walmart_context", arguments: {} },
         ]),
       (call) =>
         makeResult(call.turnId, "resp_search", [
           {
             callId: "call_search",
             toolName: "search_walmart_products",
-            arguments: { query: "one loaf sandwich bread" }
-          }
+            arguments: { query: "one loaf sandwich bread" },
+          },
         ]),
       (call) =>
         makeResult(call.turnId, "resp_candidates", [
           {
             callId: "call_candidates",
             toolName: "get_visible_product_candidates",
-            arguments: { requestedItem: "sandwich bread", maximumResults: 3 }
-          }
+            arguments: { requestedItem: "sandwich bread", maximumResults: 3 },
+          },
         ]),
       (call) =>
-        makeResult(
-          call.turnId,
-          "resp_proposal",
-          [],
-          null,
-          {
-            summary: "One loaf of bread for review.",
-            budget: null,
-            items: [
-              {
-                requestId: "bread",
-                requestedItem: "sandwich bread",
-                candidateId: proposedCandidateId,
-                quantity: 1,
-                reason: "Selected from visible candidates for a read-only proposal.",
-                confidence: "medium",
-                alternativeCandidateIds: []
-              }
-            ],
-            estimatedSavingsNotes: [],
-            warnings: []
-          }
-        )
+        makeResult(call.turnId, "resp_proposal", [], null, {
+          summary: "One loaf of bread for review.",
+          budget: null,
+          items: [
+            {
+              requestId: "bread",
+              requestedItem: "sandwich bread",
+              candidateId: proposedCandidateId,
+              quantity: 1,
+              reason: "Selected from visible candidates for a read-only proposal.",
+              confidence: "medium",
+              alternativeCandidateIds: [],
+            },
+          ],
+          estimatedSavingsNotes: [],
+          warnings: [],
+        }),
     ]);
     const agent = makeAgent(fakeClient);
     const seenStatuses: ChatResponse["status"][] = [];
@@ -555,7 +668,7 @@ describe("Responses API tool-loop orchestration", () => {
             return {
               requestedItem,
               candidates,
-              challengeDetected: false
+              challengeDetected: false,
             };
           }
           case "get_current_cart_snapshot":
@@ -577,7 +690,7 @@ describe("Responses API tool-loop orchestration", () => {
       },
       onError: (message) => {
         throw new Error(`${message} ${JSON.stringify(seenResponses.at(-1)?.diagnostics ?? {})}`);
-      }
+      },
     });
 
     expect(seenStatuses.at(-1)).toBe("proposal_ready");

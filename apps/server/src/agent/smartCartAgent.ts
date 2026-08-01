@@ -1,10 +1,16 @@
-import type { ChatRequest, ChatResponse, SmartCartErrorCode, ToolOutput } from "@smartcart/contracts";
+import type {
+  ChatRequest,
+  ChatResponse,
+  SmartCartErrorCode,
+  ToolOutput,
+} from "@smartcart/contracts";
 import {
+  BatchSearchWalmartProductsOutputSchema,
   CartProposalSchema,
   GetVisibleProductCandidatesOutputSchema,
   RetailerContextSchema,
   SearchStatusSchema,
-  getToolOutputSchema
+  getToolOutputSchema,
 } from "@smartcart/contracts";
 import type { SmartCartConfig } from "../config.js";
 import { createApprovedCartPlan } from "../security/approval.js";
@@ -13,7 +19,9 @@ import {
   ConversationStore,
   hashStructuredValue,
   makeToolOutputBatchKey,
+  recordBatchSearchJobOutput,
   recordResponseHistory,
+  recordShoppingJobPhase,
   registerCandidate,
   recordConfirmedStoreContext,
   recordConfirmedStoreSnapshot,
@@ -22,13 +30,13 @@ import {
   toPendingToolCall,
   toToolCall,
   type ConversationSession,
-  type PendingToolCall
+  type PendingToolCall,
 } from "../sessions/conversationStore.js";
 import {
   makeErrorChatResponse,
   OpenAiResponsesClient,
   type ResponsesStepResult,
-  type ValidatedToolOutputForOpenAI
+  type ValidatedToolOutputForOpenAI,
 } from "../openai/openaiResponsesClient.js";
 import { resolveEditableCartProposal, resolveModelCartProposal } from "./proposalResolver.js";
 
@@ -45,12 +53,12 @@ export interface SmartCartResponsesClient {
   runUserMessage(
     turnId: string,
     message: string,
-    previousResponseId: string | null
+    previousResponseId: string | null,
   ): Promise<ResponsesStepResult>;
   runToolOutputs(
     turnId: string,
     previousResponseId: string,
-    outputs: ValidatedToolOutputForOpenAI[]
+    outputs: ValidatedToolOutputForOpenAI[],
   ): Promise<ResponsesStepResult>;
 }
 
@@ -79,7 +87,7 @@ export class SmartCartAgent {
 
   public constructor(
     private readonly config: SmartCartConfig,
-    dependencies: SmartCartAgentDependencies = {}
+    dependencies: SmartCartAgentDependencies = {},
   ) {
     this.conversations = dependencies.conversationStore ?? new ConversationStore();
     this.responsesClientFactory =
@@ -90,7 +98,7 @@ export class SmartCartAgent {
         }
         return new OpenAiResponsesClient({
           apiKey: this.config.openAiApiKey,
-          model: this.config.openAiModel
+          model: this.config.openAiModel,
         });
       });
   }
@@ -102,7 +110,7 @@ export class SmartCartAgent {
         session.id,
         "Send either a user message or tool outputs, not both.",
         "INVALID_REQUEST",
-        this.makeDiagnostics(session, "INVALID_REQUEST")
+        this.makeDiagnostics(session, "INVALID_REQUEST"),
       );
     }
 
@@ -124,7 +132,7 @@ export class SmartCartAgent {
           session.id,
           "A message is required.",
           "INVALID_REQUEST",
-          this.makeDiagnostics(session, "INVALID_REQUEST")
+          this.makeDiagnostics(session, "INVALID_REQUEST"),
         );
       }
 
@@ -134,7 +142,7 @@ export class SmartCartAgent {
           "SmartCart is still waiting for the current verification step to finish.",
           "TURN_IN_PROGRESS",
           this.makeDiagnostics(session, "TURN_IN_PROGRESS"),
-          session.activeTurnId
+          session.activeTurnId,
         );
       }
 
@@ -149,7 +157,7 @@ export class SmartCartAgent {
         const result = await this.responsesClientFactory().runUserMessage(
           turnId,
           message,
-          session.lastOpenAIResponseId
+          session.lastOpenAIResponseId,
         );
         return this.applyOpenAiResult(session, turnId, result);
       } catch (error) {
@@ -160,18 +168,27 @@ export class SmartCartAgent {
 
   private async chatWithToolOutputs(request: ChatRequest): Promise<ChatResponse> {
     if (!request.conversationId) {
-      return this.expiredConversationResponse(request.conversationId, request.toolOutputs[0] ?? null);
+      return this.expiredConversationResponse(
+        request.conversationId,
+        request.toolOutputs[0] ?? null,
+      );
     }
 
     const existing = this.conversations.get(request.conversationId);
     if (!existing) {
-      return this.expiredConversationResponse(request.conversationId, request.toolOutputs[0] ?? null);
+      return this.expiredConversationResponse(
+        request.conversationId,
+        request.toolOutputs[0] ?? null,
+      );
     }
 
     return this.conversations.withConversationLock(existing.id, async () => {
       const session = this.conversations.get(existing.id);
       if (!session) {
-        return this.expiredConversationResponse(request.conversationId, request.toolOutputs[0] ?? null);
+        return this.expiredConversationResponse(
+          request.conversationId,
+          request.toolOutputs[0] ?? null,
+        );
       }
 
       if (!this.config.openAiApiKey) {
@@ -191,7 +208,7 @@ export class SmartCartAgent {
           LOST_TOOL_STATE_MESSAGE,
           "TOOL_OUTPUT_CONFLICT",
           this.makeDiagnostics(session, "TOOL_OUTPUT_CONFLICT", conflict),
-          session.activeTurnId
+          session.activeTurnId,
         );
       }
 
@@ -208,7 +225,7 @@ export class SmartCartAgent {
         const result = await this.responsesClientFactory().runToolOutputs(
           session.activeTurnId!,
           validation.previousResponseId,
-          validation.openAiOutputs
+          validation.openAiOutputs,
         );
         const response = this.applyOpenAiResult(session, session.activeTurnId!, result);
         session.processedToolOutputBatches.set(batchKey, cloneChatResponse(response));
@@ -229,13 +246,13 @@ export class SmartCartAgent {
       "OPENAI_API_KEY is not configured. Add it to .env, restart the local server, and try again.",
       "OPENAI_API_KEY_MISSING",
       this.makeDiagnostics(session, "OPENAI_API_KEY_MISSING"),
-      session.activeTurnId
+      session.activeTurnId,
     );
   }
 
   private expiredConversationResponse(
     staleConversationId: string | undefined,
-    output: ToolOutput | null
+    output: ToolOutput | null,
   ): ChatResponse {
     const replacement = this.conversations.create();
     return makeErrorChatResponse(
@@ -249,34 +266,35 @@ export class SmartCartAgent {
         callIdSuffix: idSuffix(output?.callId),
         toolName: output?.toolName ?? null,
         currentState: "expired",
-        expectedPendingCallCount: 0
-      }
+        expectedPendingCallCount: 0,
+      },
     );
   }
 
   private openAiFailureResponse(
     session: ConversationSession,
     error: unknown,
-    turnId: string | null
+    turnId: string | null,
   ): ChatResponse {
     session.status = "error";
     this.conversations.update(session);
-    const technicalMessage = error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+    const technicalMessage =
+      error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
     return makeErrorChatResponse(
       session.id,
       OPENAI_REQUEST_FAILED_MESSAGE,
       "OPENAI_REQUEST_FAILED",
       {
         ...this.makeDiagnostics(session, "OPENAI_REQUEST_FAILED"),
-        technicalMessage
+        technicalMessage,
       },
-      turnId
+      turnId,
     );
   }
 
   private validateToolOutputs(
     session: ConversationSession,
-    outputs: ToolOutput[]
+    outputs: ToolOutput[],
   ): ToolOutputValidation | { response: ChatResponse } {
     const firstOutput = outputs[0] ?? null;
     if (session.status !== "waiting_for_tools" || !session.activeTurnId) {
@@ -286,12 +304,14 @@ export class SmartCartAgent {
           LOST_TOOL_STATE_MESSAGE,
           "UNEXPECTED_TOOL_OUTPUT",
           this.makeDiagnostics(session, "UNEXPECTED_TOOL_OUTPUT", firstOutput),
-          session.activeTurnId
-        )
+          session.activeTurnId,
+        ),
       };
     }
 
-    const pendingCalls = session.pendingToolCalls.filter((toolCall) => toolCall.status === "pending");
+    const pendingCalls = session.pendingToolCalls.filter(
+      (toolCall) => toolCall.status === "pending",
+    );
     if (outputs.length !== pendingCalls.length) {
       return {
         response: makeErrorChatResponse(
@@ -299,8 +319,8 @@ export class SmartCartAgent {
           LOST_TOOL_STATE_MESSAGE,
           "UNEXPECTED_TOOL_OUTPUT",
           this.makeDiagnostics(session, "UNEXPECTED_TOOL_OUTPUT", firstOutput),
-          session.activeTurnId
-        )
+          session.activeTurnId,
+        ),
       };
     }
 
@@ -316,8 +336,8 @@ export class SmartCartAgent {
             LOST_TOOL_STATE_MESSAGE,
             "UNEXPECTED_TOOL_OUTPUT",
             this.makeDiagnostics(session, "UNEXPECTED_TOOL_OUTPUT", output),
-            session.activeTurnId
-          )
+            session.activeTurnId,
+          ),
         };
       }
       seenCallIds.add(output.callId);
@@ -330,8 +350,8 @@ export class SmartCartAgent {
             LOST_TOOL_STATE_MESSAGE,
             "UNEXPECTED_TOOL_OUTPUT",
             this.makeDiagnostics(session, "UNEXPECTED_TOOL_OUTPUT", output),
-            session.activeTurnId
-          )
+            session.activeTurnId,
+          ),
         };
       }
       if (
@@ -346,8 +366,8 @@ export class SmartCartAgent {
             LOST_TOOL_STATE_MESSAGE,
             "UNEXPECTED_TOOL_OUTPUT",
             this.makeDiagnostics(session, "UNEXPECTED_TOOL_OUTPUT", output),
-            session.activeTurnId
-          )
+            session.activeTurnId,
+          ),
         };
       }
 
@@ -359,7 +379,7 @@ export class SmartCartAgent {
         request: output,
         validatedOutput,
         normalizedOutput,
-        outputHash: hashStructuredValue(validatedOutput)
+        outputHash: hashStructuredValue(validatedOutput),
       });
     }
 
@@ -371,8 +391,8 @@ export class SmartCartAgent {
           LOST_TOOL_STATE_MESSAGE,
           "UNEXPECTED_TOOL_OUTPUT",
           this.makeDiagnostics(session, "UNEXPECTED_TOOL_OUTPUT", firstOutput),
-          session.activeTurnId
-        )
+          session.activeTurnId,
+        ),
       };
     }
 
@@ -382,36 +402,44 @@ export class SmartCartAgent {
       acceptedOutputs,
       openAiOutputs: acceptedOutputs.map((accepted) => ({
         callId: accepted.pending.callId,
-        output: accepted.validatedOutput
-      }))
+        output: accepted.validatedOutput,
+      })),
     };
   }
 
   private recordAcceptedToolOutputs(
     session: ConversationSession,
-    acceptedOutputs: AcceptedToolOutput[]
+    acceptedOutputs: AcceptedToolOutput[],
   ): void {
     const now = new Date().toISOString();
     for (const accepted of acceptedOutputs) {
       if (accepted.pending.toolName === "get_visible_product_candidates") {
-        const candidatesOutput = GetVisibleProductCandidatesOutputSchema.parse(accepted.validatedOutput);
+        const candidatesOutput = GetVisibleProductCandidatesOutputSchema.parse(
+          accepted.validatedOutput,
+        );
         const sourceQuery = String(
-          accepted.pending.arguments.requestedItem ?? candidatesOutput.requestedItem
+          accepted.pending.arguments.requestedItem ?? candidatesOutput.requestedItem,
         );
         for (const candidate of candidatesOutput.candidates) {
           registerCandidate(session, candidate, sourceQuery);
         }
       }
+      if (accepted.pending.toolName === "batch_search_walmart_products") {
+        const batchOutput = BatchSearchWalmartProductsOutputSchema.parse(accepted.validatedOutput);
+        recordBatchSearchJobOutput(session, batchOutput);
+        for (const result of batchOutput.results) {
+          for (const candidate of result.candidates) {
+            registerCandidate(session, candidate, result.query);
+          }
+        }
+      }
       if (accepted.pending.toolName === "get_walmart_context") {
-        recordConfirmedStoreContext(
-          session,
-          RetailerContextSchema.parse(accepted.validatedOutput)
-        );
+        recordConfirmedStoreContext(session, RetailerContextSchema.parse(accepted.validatedOutput));
       }
       if (accepted.pending.toolName === "search_walmart_products") {
         recordConfirmedStoreSnapshot(
           session,
-          SearchStatusSchema.parse(accepted.validatedOutput).storeContext
+          SearchStatusSchema.parse(accepted.validatedOutput).storeContext,
         );
       }
       session.processedToolOutputs.set(accepted.pending.callId, {
@@ -421,7 +449,7 @@ export class SmartCartAgent {
         openAIResponseId: accepted.pending.openAIResponseId,
         normalizedOutput: accepted.normalizedOutput,
         outputHash: accepted.outputHash,
-        receivedAt: now
+        receivedAt: now,
       });
       accepted.pending.status = "completed";
     }
@@ -430,7 +458,7 @@ export class SmartCartAgent {
   private applyOpenAiResult(
     session: ConversationSession,
     turnId: string,
-    result: ResponsesStepResult
+    result: ResponsesStepResult,
   ): ChatResponse {
     session.lastOpenAIResponseId = result.responseId;
     recordResponseHistory(session, turnId, result.responseId, result.outputItems);
@@ -439,10 +467,11 @@ export class SmartCartAgent {
     if (result.cartProposal) {
       session.pendingToolCalls = [];
       session.status = "completed";
+      recordShoppingJobPhase(session, "PROPOSAL_READY");
       this.conversations.update(session);
       const cartProposal = CartProposalSchema.parse({
         ...resolveModelCartProposal(session, result.cartProposal),
-        expectedStore: session.latestConfirmedStore
+        expectedStore: session.latestConfirmedStore,
       });
       return {
         conversationId: session.id,
@@ -455,9 +484,9 @@ export class SmartCartAgent {
         approvedPlan: createApprovedCartPlan(
           cartProposal,
           this.config.approvalSecret,
-          session.latestConfirmedStore
+          session.latestConfirmedStore,
         ),
-        status: "proposal_ready"
+        status: "proposal_ready",
       };
     }
 
@@ -470,13 +499,13 @@ export class SmartCartAgent {
       toolCalls: session.pendingToolCalls.map((toolCall) => toToolCall(toolCall)),
       cartProposal: null,
       approvedPlan: null,
-      status: result.toolCalls.length > 0 ? "requires_tools" : "completed"
+      status: result.toolCalls.length > 0 ? "requires_tools" : "completed",
     };
   }
 
   private findProcessedOutputConflict(
     session: ConversationSession,
-    outputs: ToolOutput[]
+    outputs: ToolOutput[],
   ): ToolOutput | null {
     for (const output of outputs) {
       const processed = session.processedToolOutputs.get(output.callId);
@@ -499,7 +528,7 @@ export class SmartCartAgent {
   private makeDiagnostics(
     session: ConversationSession,
     code: SmartCartErrorCode,
-    output?: ToolOutput | null
+    output?: ToolOutput | null,
   ): Record<string, unknown> {
     return {
       code,
@@ -508,9 +537,10 @@ export class SmartCartAgent {
       callIdSuffix: idSuffix(output?.callId),
       toolName: output?.toolName ?? null,
       currentState: session.status,
+      shoppingJob: session.shoppingJob,
       expectedPendingCallCount: session.pendingToolCalls.filter(
-        (toolCall) => toolCall.status === "pending"
-      ).length
+        (toolCall) => toolCall.status === "pending",
+      ).length,
     };
   }
 
@@ -526,9 +556,13 @@ export class SmartCartAgent {
     const session = this.conversations.getOrCreate(conversationId);
     const resolved = CartProposalSchema.parse({
       ...resolveEditableCartProposal(session, CartProposalSchema.parse(proposal)),
-      expectedStore: session.latestConfirmedStore
+      expectedStore: session.latestConfirmedStore,
     });
-    return createApprovedCartPlan(resolved, this.config.approvalSecret, session.latestConfirmedStore);
+    return createApprovedCartPlan(
+      resolved,
+      this.config.approvalSecret,
+      session.latestConfirmedStore,
+    );
   }
 }
 
