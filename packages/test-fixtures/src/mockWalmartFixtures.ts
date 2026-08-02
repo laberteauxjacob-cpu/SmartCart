@@ -538,6 +538,98 @@ export const walmartLiveBreadCartDeliverySelectedFixtureHtml = `
   </body>
 </html>`;
 
+export const walmartLiveBreadEggsSplitIdentityCartFixtureHtml = `
+<!doctype html>
+<html>
+  <body>
+    <main>
+      <h1>Cart (2 items)</h1>
+      <section data-testid="active-cart-items" aria-label="Cart items">
+        <article data-testid="active-cart-line" aria-label="Cart line one">
+          <div data-testid="cart-product-identity-branch">
+            <a
+              data-testid="cart-image-link"
+              href="/ip/seort/10315752?from=/cart"
+              aria-label="Great Value White Sandwich Bread, 20 oz, 8.1¢/oz, 1 in cart"
+            ></a>
+            <div hidden>
+              <a href="/ip/Great-Value-White-Sandwich-Bread-20-oz/10315752?athbdg=L1200">
+                <img alt="Great Value White Sandwich Bread, 20 oz" />
+              </a>
+            </div>
+          </div>
+          <div data-testid="cart-actions-branch">
+            <a role="button" href="#remove-bread" aria-label="Remove Great Value White Sandwich Bread, 20 oz">
+              Remove
+            </a>
+            <a role="button" href="#save-bread" aria-label="Save for later Great Value White Sandwich Bread, 20 oz">
+              Save for later
+            </a>
+          </div>
+          <div data-testid="quantity-stepper" aria-label="Quantity controls">
+            <button aria-label="Remove one Great Value White Sandwich Bread, 20 oz">-</button>
+            <span aria-label="Quantity 1">1</span>
+            <button aria-label="Add one Great Value White Sandwich Bread, 20 oz">+</button>
+          </div>
+        </article>
+
+        <article data-testid="active-cart-line" aria-label="Cart line two">
+          <div data-testid="cart-product-identity-branch">
+            <a
+              data-testid="cart-image-link"
+              href="/ip/seort/103020312?from=/cart"
+              aria-label="Great Value White Large Eggs, 12 Count, 25.7¢/ea, 1 in cart"
+            ></a>
+            <div hidden>
+              <a href="/ip/Great-Value-White-Large-Eggs-12-Count/103020312?athbdg=L1200">
+                <img alt="Great Value White Large Eggs, 12 Count" />
+              </a>
+            </div>
+          </div>
+          <div data-testid="cart-actions-branch">
+            <a role="button" href="#remove-eggs" aria-label="Remove Great Value White Large Eggs, 12 Count">
+              Remove
+            </a>
+            <a role="button" href="#save-eggs" aria-label="Save for later Great Value White Large Eggs, 12 Count">
+              Save for later
+            </a>
+          </div>
+          <div data-testid="quantity-stepper" aria-label="Quantity controls">
+            <button aria-label="Remove one Great Value White Large Eggs, 12 Count">-</button>
+            <span aria-label="Quantity 1">1</span>
+            <button aria-label="Add one Great Value White Large Eggs, 12 Count">+</button>
+          </div>
+        </article>
+      </section>
+
+      <section data-testid="recommendation-carousel" aria-label="Don't forget your usuals">
+        <h2>Don't forget your usuals</h2>
+        <article data-testid="item-card">
+          <a href="/ip/Great-Value-Tortilla-Chips-13-oz/9101">
+            <span>Great Value Tortilla Chips, 13 oz</span>
+          </a>
+          <div data-testid="item-price">$2.24</div>
+          <button aria-label="Add Great Value Tortilla Chips, 13 oz">Add</button>
+        </article>
+      </section>
+
+      <section data-testid="sfl-grid" aria-label="Saved for later">
+        <h2>Saved for later</h2>
+        <div data-testid="sfl-line-items">
+          <article data-testid="saved-item-card">
+            <a href="/ip/Jif-Natural-Creamy-Peanut-Butter-Spread-16-oz/10291062">
+              <span>Jif Natural Creamy Peanut Butter Spread, 16 oz</span>
+            </a>
+            <button aria-label="Remove Jif Natural Creamy Peanut Butter Spread, 16 oz">Remove</button>
+          </article>
+        </div>
+      </section>
+
+      <div data-testid="cart-item-count">Cart (2 items)</div>
+    </main>
+  </body>
+</html>`;
+
 export const walmartLiveOnionCartFixtureHtml = `
 <!doctype html>
 <html>
@@ -956,7 +1048,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Great-Value-80-20-Ground-Beef-2-lb/1001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-buns",
@@ -972,7 +1064,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Great-Value-Hamburger-Buns-8-Count/2001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-cheese",
@@ -988,7 +1080,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Great-Value-Mild-Cheddar-Cheese-Slices/3001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-tortillas",
@@ -1004,7 +1096,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Mission-Soft-Taco-Flour-Tortillas-10-Count/4001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-chicken",
@@ -1020,7 +1112,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Boneless-Skinless-Chicken-Breasts/5001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-broccoli",
@@ -1036,7 +1128,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Great-Value-Frozen-Broccoli-Florets/6001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-eggs",
@@ -1052,7 +1144,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Great-Value-Large-White-Eggs-18-Count/7001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-oatmeal",
@@ -1068,7 +1160,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Great-Value-Old-Fashioned-Oats/8001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-apples",
@@ -1084,7 +1176,7 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Gala-Apples-3-lb-Bag/9001",
-    addButtonVisible: true
+    addButtonVisible: true,
   },
   {
     candidateId: "cand-chips",
@@ -1100,6 +1192,6 @@ export const mockCandidates: ProductCandidate[] = [
     inStock: true,
     fulfillmentText: "Pickup today",
     productUrl: "https://www.walmart.com/ip/Great-Value-Tortilla-Chips-13-oz/9101",
-    addButtonVisible: true
-  }
+    addButtonVisible: true,
+  },
 ];
