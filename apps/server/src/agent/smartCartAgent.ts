@@ -434,15 +434,22 @@ export class SmartCartAgent {
       }
       if (accepted.pending.toolName === "batch_search_walmart_products") {
         const batchOutput = BatchSearchWalmartProductsOutputSchema.parse(accepted.validatedOutput);
+        const batchInput = BatchSearchWalmartProductsInputSchema.parse(accepted.pending.arguments);
         recordBatchSearchJobOutput(session, batchOutput);
         recordRecipeManifestBatchSearch(
           session,
-          BatchSearchWalmartProductsInputSchema.parse(accepted.pending.arguments),
+          batchInput,
           batchOutput,
         );
+        const requestById = new Map(batchInput.requests.map((request) => [request.requestId, request]));
         for (const result of batchOutput.results) {
+          const request = requestById.get(result.requestId);
           for (const candidate of result.candidates) {
-            registerCandidate(session, candidate, result.query);
+            registerCandidate(session, candidate, result.query, new Date(), {
+              manifestId: request?.manifestId ?? null,
+              requirementId: request?.requirementId ?? null,
+              originatingRequestId: request?.requestId ?? null,
+            });
           }
         }
       }
@@ -491,15 +498,58 @@ export class SmartCartAgent {
           turnId,
         );
       }
-      const outputs = internalToolCalls.map((toolCall) => {
+      if (session.manifestRevisionState?.turnId !== turnId) {
+        session.manifestRevisionState = {
+          turnId,
+          count: 0,
+          inputHashes: [],
+          outputHashes: [],
+          blockedOutputHashes: [],
+        };
+      }
+      const outputs: ValidatedToolOutputForOpenAI[] = [];
+      for (const toolCall of internalToolCalls) {
+        if ((session.manifestRevisionState?.count ?? 0) >= 4) {
+          session.status = "error";
+          this.conversations.update(session);
+          return makeErrorChatResponse(
+            session.id,
+            "SmartCart reached the recipe-manifest revision limit. No Walmart actions were made.",
+            "RECIPE_MANIFEST_REVISION_LIMIT",
+            this.makeDiagnostics(session, "RECIPE_MANIFEST_REVISION_LIMIT"),
+            turnId,
+          );
+        }
         const manifestInput = RecipeManifestInputSchema.parse(toolCall.arguments);
+        const inputHash = hashStructuredValue(manifestInput);
         const output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
+        const outputHash = hashStructuredValue(output);
+        session.manifestRevisionState!.count += 1;
+        session.manifestRevisionState!.inputHashes.push(inputHash);
+        session.manifestRevisionState!.outputHashes.push(outputHash);
+        if (
+          output.auditStatus === "blocked" &&
+          session.manifestRevisionState!.blockedOutputHashes.includes(outputHash)
+        ) {
+          session.status = "error";
+          this.conversations.update(session);
+          return makeErrorChatResponse(
+            session.id,
+            "SmartCart repeated the same blocked recipe manifest. No Walmart actions were made.",
+            "RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT",
+            this.makeDiagnostics(session, "RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT"),
+            turnId,
+          );
+        }
+        if (output.auditStatus === "blocked") {
+          session.manifestRevisionState!.blockedOutputHashes.push(outputHash);
+        }
         recordRecipeManifestOutput(session, output, turnId);
-        return {
+        outputs.push({
           callId: toolCall.callId,
           output,
-        };
-      });
+        });
+      }
       this.conversations.update(session);
       const next = await this.responsesClientFactory().runToolOutputs(
         turnId,

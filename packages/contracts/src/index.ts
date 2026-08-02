@@ -53,6 +53,8 @@ export type StoreVerificationStatus = z.infer<typeof StoreVerificationStatusSche
 
 export const ConfidenceSchema = z.enum(["high", "medium", "low"]);
 export type Confidence = z.infer<typeof ConfidenceSchema>;
+export const ProposalModeSchema = z.enum(["direct", "recipe_manifest"]);
+export type ProposalMode = z.infer<typeof ProposalModeSchema>;
 
 export const WalmartSafeUrlSchema = z
   .string()
@@ -352,6 +354,8 @@ export type ModelCartProposalItem = z.infer<typeof ModelCartProposalItemSchema>;
 
 export const ModelCartProposalSchema = z
   .object({
+    proposalMode: ProposalModeSchema.optional(),
+    manifestId: z.string().min(1).max(120).nullable().optional(),
     summary: z.string().min(1).max(240),
     budget: z.number().nonnegative().nullable(),
     items: z.array(ModelCartProposalItemSchema).min(1).max(80),
@@ -400,6 +404,7 @@ export const CartProposalItemSchema = z.object({
 export type CartProposalItem = z.infer<typeof CartProposalItemSchema>;
 
 export const CartProposalSchema = z.object({
+  proposalMode: ProposalModeSchema.optional(),
   summary: z.string().min(1).max(240),
   budget: z.number().nonnegative().nullable(),
   estimatedSubtotal: z.number().nonnegative().nullable(),
@@ -525,6 +530,12 @@ export const SmartCartErrorCodeSchema = z.enum([
   "RECIPE_MANIFEST_BLOCKED",
   "RECIPE_MANIFEST_REQUIREMENT_MISMATCH",
   "RECIPE_MANIFEST_INCOMPLETE",
+  "RECIPE_CANDIDATE_NOT_ALLOWED",
+  "RECIPE_CANDIDATE_STALE",
+  "RECIPE_CANDIDATE_MANIFEST_MISMATCH",
+  "RECIPE_ALTERNATIVE_NOT_ALLOWED",
+  "RECIPE_MANIFEST_REVISION_LIMIT",
+  "RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT",
 ]);
 export type SmartCartErrorCode = z.infer<typeof SmartCartErrorCodeSchema>;
 

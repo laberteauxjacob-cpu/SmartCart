@@ -31,6 +31,28 @@ export interface RegisteredCandidate {
   addButtonVisible: boolean;
   sourceQuery: string;
   observedAt: string;
+  manifestId?: string | null;
+  requirementId?: string | null;
+  originatingRequestId?: string | null;
+}
+
+export interface RecipeCandidateCoverageRecord {
+  manifestId: string;
+  requirementId: string;
+  batchId: string;
+  requestId: string;
+  candidateIds: string[];
+  observedAt: string;
+  resultStatus: BatchSearchWalmartProductsOutput["results"][number]["status"];
+  selectedCandidateId: string | null;
+}
+
+export interface ManifestRevisionState {
+  turnId: string;
+  count: number;
+  inputHashes: string[];
+  outputHashes: string[];
+  blockedOutputHashes: string[];
 }
 
 export type ConversationStatus = "idle" | "running" | "waiting_for_tools" | "completed" | "error";
@@ -91,7 +113,7 @@ export interface ConversationRecipeManifestState {
   originatingTurnId: string;
   searchedRequirementIds: string[];
   unresolvedRequirementIds: string[];
-  candidateCoverageState: Record<string, unknown>;
+  candidateCoverageState: Record<string, RecipeCandidateCoverageRecord>;
 }
 
 export interface ConversationSession {
@@ -105,6 +127,7 @@ export interface ConversationSession {
   processedToolOutputBatches: Map<string, ChatResponse>;
   candidates: Map<string, RegisteredCandidate>;
   recipeManifest?: ConversationRecipeManifestState | null;
+  manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
   createdAt: Date;
@@ -138,6 +161,7 @@ export class ConversationStore {
       processedToolOutputBatches: new Map(),
       candidates: new Map(),
       recipeManifest: null,
+      manifestRevisionState: null,
       latestConfirmedStore: null,
       shoppingJob: null,
       createdAt: new Date(),
@@ -194,6 +218,11 @@ export function registerCandidate(
   candidate: ProductCandidate,
   sourceQuery: string,
   observedAt = new Date(),
+  linkage: {
+    manifestId?: string | null;
+    requirementId?: string | null;
+    originatingRequestId?: string | null;
+  } = {},
 ): RegisteredCandidate {
   const record: RegisteredCandidate = {
     candidateId: candidate.candidateId,
@@ -211,6 +240,9 @@ export function registerCandidate(
     addButtonVisible: candidate.addButtonVisible,
     sourceQuery,
     observedAt: observedAt.toISOString(),
+    manifestId: linkage.manifestId ?? null,
+    requirementId: linkage.requirementId ?? null,
+    originatingRequestId: linkage.originatingRequestId ?? null,
   };
   session.candidates.set(record.candidateId, record);
   return record;
@@ -372,9 +404,10 @@ export function recordRecipeManifestBatchSearch(
     return;
   }
   const manifest = getConversationRecipeManifest(session, input.manifestId);
+  const requestsById = new Map(input.requests.map((request) => [request.requestId, request]));
   const successful = output.results
     .filter((result) => result.status === "complete" || result.status === "already_satisfied")
-    .map((result) => result.requestId);
+    .map((result) => requestsById.get(result.requestId)?.requirementId ?? result.requestId);
   const searched = new Set([...manifest.searchedRequirementIds, ...successful]);
   const required = manifest.output.ingredientRequirements
     .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
@@ -383,6 +416,24 @@ export function recordRecipeManifestBatchSearch(
   manifest.unresolvedRequirementIds = required.filter(
     (requirementId) => !searched.has(requirementId),
   );
+  const observedAt = new Date().toISOString();
+  for (const result of output.results) {
+    const request = requestsById.get(result.requestId);
+    const requirementId = request?.requirementId ?? result.requestId;
+    if (!requirementId) {
+      continue;
+    }
+    manifest.candidateCoverageState[requirementId] = {
+      manifestId: manifest.manifestId,
+      requirementId,
+      batchId: output.batchId,
+      requestId: result.requestId,
+      candidateIds: result.candidates.map((candidate) => candidate.candidateId),
+      observedAt,
+      resultStatus: result.status,
+      selectedCandidateId: manifest.candidateCoverageState[requirementId]?.selectedCandidateId ?? null,
+    };
+  }
 }
 
 export function recordShoppingJobPhase(

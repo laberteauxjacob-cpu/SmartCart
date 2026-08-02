@@ -24,6 +24,35 @@ export const AuditStatusSchema = z.enum(["passed", "review_required", "blocked"]
 export const RecipeConfidenceSchema = z.enum(["high", "medium", "low"]);
 export const RecipeProvenanceTypeSchema = z.enum(["curated", "user_provided", "generated"]);
 export const RoundingPolicySchema = z.enum(["none", "ceil", "nearest"]);
+export const RecipeCategorySchema = z.enum([
+  "grazing",
+  "hummus",
+  "cold_dip",
+  "hot_dip",
+  "meatballs",
+  "sauce",
+  "dressing",
+  "appetizer",
+  "roasted_meat",
+  "fried_meat",
+  "casserole",
+  "pasta",
+  "potato_side",
+  "vegetable_side",
+  "salad",
+  "yeast_bread",
+  "quick_bread",
+  "macaroni_and_cheese",
+  "fruit_service",
+  "brownies",
+  "cookies",
+  "cupcakes",
+  "buttercream",
+  "popcorn",
+  "snack",
+  "custom",
+]);
+export const DensitySourceSchema = z.enum(["built_in", "user_provided", "generated"]);
 
 export type MassUnit = z.infer<typeof MassUnitSchema>;
 export type VolumeUnit = z.infer<typeof VolumeUnitSchema>;
@@ -33,6 +62,8 @@ export type QuantityDimension = z.infer<typeof QuantityDimensionSchema>;
 export type AuditStatus = z.infer<typeof AuditStatusSchema>;
 export type RecipeConfidence = z.infer<typeof RecipeConfidenceSchema>;
 export type RoundingPolicy = z.infer<typeof RoundingPolicySchema>;
+export type RecipeCategory = z.infer<typeof RecipeCategorySchema>;
+export type DensitySource = z.infer<typeof DensitySourceSchema>;
 
 export const RecipeAuditIssueCodeSchema = z.enum([
   "INVALID_RECIPE_YIELD",
@@ -54,6 +85,22 @@ export const RecipeAuditIssueCodeSchema = z.enum([
   "VARIABLE_WEIGHT_REVIEW_REQUIRED",
   "PURCHASE_LIMIT_EXCEEDED",
   "INCOMPATIBLE_INGREDIENT_MERGE",
+  "BUILTIN_INGREDIENT_OVERRIDE",
+  "DUPLICATE_INGREDIENT_ID",
+  "UNKNOWN_GENERATED_INGREDIENT",
+  "CUSTOM_INGREDIENT_PREFIX_REQUIRED",
+  "INGREDIENT_ALIAS_AMBIGUOUS",
+  "DUPLICATE_AUDIENCE_SEGMENT_ID",
+  "DUPLICATE_SERVICE_GROUP_ID",
+  "DUPLICATE_DISH_ID",
+  "DUPLICATE_RECIPE_ID",
+  "DUPLICATE_DENSITY_ENTRY",
+  "UNKNOWN_AUDIENCE_SEGMENT_REFERENCE",
+  "UNKNOWN_SERVICE_GROUP_REFERENCE",
+  "UNKNOWN_COMPONENT_RECIPE",
+  "YIELD_UNIT_MISMATCH",
+  "ZERO_EFFECTIVE_DISH_DEMAND",
+  "EMPTY_SERVICE_GROUP",
 ]);
 export type RecipeAuditIssueCode = z.infer<typeof RecipeAuditIssueCodeSchema>;
 
@@ -110,6 +157,7 @@ export const DensityConversionSchema = z
     ingredientId: z.string().min(1).max(120),
     gramsPerMilliliter: z.number().positive(),
     reference: z.string().min(1).max(160),
+    source: DensitySourceSchema.default("generated"),
   })
   .strict();
 export type DensityConversion = z.infer<typeof DensityConversionSchema>;
@@ -199,7 +247,11 @@ export const RecipeDefinitionSchema = z
   .object({
     recipeId: z.string().min(1).max(120),
     name: z.string().min(1).max(180),
-    category: z.string().min(1).max(80),
+    category: z.preprocess(
+      (value) => (typeof value === "string" ? normalizeRecipeCategory(value) : value),
+      RecipeCategorySchema,
+    ),
+    templateId: z.string().min(1).max(120).nullable().optional(),
     provenance: z
       .object({
         type: RecipeProvenanceTypeSchema,
@@ -214,6 +266,28 @@ export const RecipeDefinitionSchema = z
   })
   .strict();
 export type RecipeDefinition = z.infer<typeof RecipeDefinitionSchema>;
+
+export const RecipeTemplateSchema = z
+  .object({
+    templateId: z.string().min(1).max(120),
+    canonicalName: z.string().min(1).max(180),
+    category: RecipeCategorySchema,
+    version: z.string().min(1).max(40),
+    provenance: z
+      .object({
+        type: z.literal("curated"),
+        label: z.string().min(1).max(160),
+      })
+      .strict(),
+    sourceLabel: z.string().min(1).max(240),
+    baseYield: YieldQuantitySchema,
+    ingredients: z.array(RecipeIngredientLineSchema).default([]),
+    components: z.array(RecipeComponentSchema).default([]),
+    supportedYieldUnits: z.array(YieldUnitSchema).min(1),
+    confidence: z.literal("high"),
+  })
+  .strict();
+export type RecipeTemplate = z.infer<typeof RecipeTemplateSchema>;
 
 export const PantryInventoryItemSchema = z.discriminatedUnion("status", [
   z
@@ -318,6 +392,31 @@ export const ManifestSearchBatchSchema = z
   .strict();
 export type ManifestSearchBatch = z.infer<typeof ManifestSearchBatchSchema>;
 
+export const RecipeUsageSchema = z
+  .object({
+    dishId: z.string().max(100),
+    recipeId: z.string().max(120),
+    targetOutput: YieldQuantitySchema,
+    baseYield: YieldQuantitySchema,
+    scaleFactor: z.number(),
+  })
+  .strict();
+export type RecipeUsage = z.infer<typeof RecipeUsageSchema>;
+
+export const PerServingPlausibilityMetricSchema = z
+  .object({
+    recipeId: z.string().max(120),
+    recipeName: z.string().max(180),
+    category: RecipeCategorySchema,
+    dishId: z.string().max(100).nullable(),
+    outputValue: z.number(),
+    outputUnit: YieldUnitSchema,
+    metrics: z.record(z.string(), z.number().nullable()),
+    issueCodes: z.array(RecipeAuditIssueCodeSchema).default([]),
+  })
+  .strict();
+export type PerServingPlausibilityMetric = z.infer<typeof PerServingPlausibilityMetricSchema>;
+
 export const RecipeManifestOutputSchema = z
   .object({
     manifestId: z.string().min(1).max(120),
@@ -326,7 +425,11 @@ export const RecipeManifestOutputSchema = z
     auditStatus: AuditStatusSchema,
     guestEquivalents: z.number(),
     dishTargets: z.array(DishTargetSchema),
+    dishScaleFactors: z.record(z.string(), z.number()),
+    recipeUsages: z.array(RecipeUsageSchema),
     recipeScaleFactors: z.record(z.string(), z.number()),
+    perServingPlausibility: z.array(PerServingPlausibilityMetricSchema),
+    densityRegistry: z.array(DensityConversionSchema),
     ingredientRequirements: z.array(ConsolidatedIngredientRequirementSchema),
     auditIssues: z.array(RecipeAuditIssueSchema),
     internalSearchBatchPlan: z.array(ManifestSearchBatchSchema),
@@ -486,6 +589,95 @@ function slug(value: string): string {
     .slice(0, 100);
 }
 
+const RECIPE_CATEGORY_ALIASES: Record<string, RecipeCategory> = {
+  brownie: "brownies",
+  brownie_bites: "brownies",
+  "brownie-bites": "brownies",
+  dips: "cold_dip",
+  dip: "cold_dip",
+  "cold dip": "cold_dip",
+  "hot dip": "hot_dip",
+  sauces: "sauce",
+  dressing: "dressing",
+  dressings: "dressing",
+  side: "vegetable_side",
+  sides: "vegetable_side",
+  kids: "fruit_service",
+  frosting: "buttercream",
+  frostings: "buttercream",
+  "roasted chicken": "roasted_meat",
+  "roasted-meat": "roasted_meat",
+  roasted_meats: "roasted_meat",
+  "yeast breads": "yeast_bread",
+  yeast_breads: "yeast_bread",
+  rolls: "yeast_bread",
+  "mac and cheese": "macaroni_and_cheese",
+  macaroni_cheese: "macaroni_and_cheese",
+  fruit: "fruit_service",
+};
+
+export function normalizeRecipeCategory(raw: string): RecipeCategory {
+  const direct = raw.trim().toLowerCase().replace(/\s+/g, "_");
+  const aliasKey = raw.trim().toLowerCase().replace(/\s+/g, " ");
+  const hyphenKey = raw.trim().toLowerCase().replace(/\s+/g, "-");
+  const normalized = RECIPE_CATEGORY_ALIASES[direct] ?? RECIPE_CATEGORY_ALIASES[aliasKey] ?? RECIPE_CATEGORY_ALIASES[hyphenKey] ?? direct;
+  return RecipeCategorySchema.safeParse(normalized).success ? (normalized as RecipeCategory) : "custom";
+}
+
+const MANUAL_INGREDIENT_ALIASES: Record<string, string> = {
+  eggs: "eggs-whole",
+  "whole eggs": "eggs-whole",
+  "large eggs": "eggs-whole",
+  "unsalted butter": "butter-unsalted",
+  "salted butter": "butter-salted",
+  "whole milk": "milk-whole",
+  buttermilk: "buttermilk",
+  "heavy whipping cream": "cream-heavy",
+  "heavy cream": "cream-heavy",
+  "powdered sugar": "sugar-powdered",
+  "confectioners sugar": "sugar-powdered",
+  "confectioners' sugar": "sugar-powdered",
+  "brown sugar": "sugar-brown",
+  "white sugar": "sugar-granulated",
+  "granulated sugar": "sugar-granulated",
+  "all purpose flour": "flour-all-purpose",
+  "all-purpose flour": "flour-all-purpose",
+  "ap flour": "flour-all-purpose",
+  "bread flour": "flour-bread",
+  "olive oil": "olive-oil",
+  "vegetable oil": "neutral-oil",
+  "canola oil": "neutral-oil",
+  "neutral oil": "neutral-oil",
+  "fresh mozzarella": "mozzarella-fresh",
+  "shredded mozzarella": "mozzarella-shredded",
+  "fresh tomatoes": "tomatoes-fresh",
+  "roma tomatoes": "tomatoes-roma-fresh",
+  "fresh roma tomatoes": "tomatoes-roma-fresh",
+  "crushed canned tomatoes": "tomatoes-crushed-canned",
+  "canned crushed tomatoes": "tomatoes-crushed-canned",
+};
+
+function ingredientAliasMap(): Map<string, string> {
+  const aliases = new Map<string, string>();
+  for (const definition of BUILT_IN_INGREDIENTS) {
+    for (const value of [definition.ingredientId, definition.displayName, ...definition.aliases]) {
+      aliases.set(slug(value), definition.ingredientId);
+    }
+  }
+  for (const [alias, ingredientId] of Object.entries(MANUAL_INGREDIENT_ALIASES)) {
+    aliases.set(slug(alias), ingredientId);
+  }
+  return aliases;
+}
+
+export function canonicalIngredientId(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("custom:")) {
+    return `custom:${slug(trimmed.slice("custom:".length))}`;
+  }
+  return ingredientAliasMap().get(slug(trimmed)) ?? trimmed;
+}
+
 export function unitDimension(unit: IngredientUnit): QuantityDimension {
   if (MASS_UNITS.has(unit)) {
     return "mass";
@@ -527,7 +719,11 @@ function densityFor(
   if (!ingredientId) {
     return null;
   }
-  return registry.find((entry) => entry.ingredientId === ingredientId) ?? null;
+  return (
+    registry.find(
+      (entry) => entry.ingredientId === ingredientId && entry.source !== "generated",
+    ) ?? null
+  );
 }
 
 export function convertQuantity(
@@ -743,36 +939,51 @@ export const DEFAULT_DENSITY_REGISTRY: DensityConversion[] = [
     ingredientId: "butter-unsalted",
     gramsPerMilliliter: 0.959,
     reference: "US butter density approximation for explicit butter conversions only.",
+    source: "built_in",
   },
   {
     ingredientId: "butter-salted",
     gramsPerMilliliter: 0.959,
     reference: "US butter density approximation for explicit butter conversions only.",
+    source: "built_in",
   },
   {
     ingredientId: "milk-whole",
     gramsPerMilliliter: 1.03,
     reference: "Whole milk density approximation.",
+    source: "built_in",
   },
   {
     ingredientId: "neutral-oil",
     gramsPerMilliliter: 0.92,
     reference: "Neutral cooking oil density approximation.",
+    source: "built_in",
   },
   {
     ingredientId: "olive-oil",
     gramsPerMilliliter: 0.91,
     reference: "Olive oil density approximation.",
+    source: "built_in",
   },
 ];
 
+function builtInIngredientIds(): Set<string> {
+  return new Set(BUILT_IN_INGREDIENTS.map((entry) => entry.ingredientId));
+}
+
 function catalogFor(input: RecipeManifestInput): Map<string, IngredientDefinition> {
   const catalog = new Map<string, IngredientDefinition>();
+  const builtIns = builtInIngredientIds();
   for (const definition of BUILT_IN_INGREDIENTS) {
     catalog.set(definition.ingredientId, definition);
   }
   for (const definition of input.customIngredients) {
-    catalog.set(definition.ingredientId, definition);
+    if (!definition.ingredientId.startsWith("custom:") || builtIns.has(definition.ingredientId)) {
+      continue;
+    }
+    if (!catalog.has(definition.ingredientId)) {
+      catalog.set(definition.ingredientId, definition);
+    }
   }
   return catalog;
 }
@@ -781,16 +992,17 @@ function findIngredientDefinition(
   ingredientId: string,
   catalog: Map<string, IngredientDefinition>,
   fallbackDimension: QuantityDimension,
-): { definition: IngredientDefinition; unknown: boolean } {
+): { definition: IngredientDefinition; unknown: boolean; customUnknown: boolean } {
   const known = catalog.get(ingredientId);
   if (known) {
-    return { definition: known, unknown: false };
+    return { definition: known, unknown: false, customUnknown: false };
   }
   const displayName = ingredientId.startsWith("custom:")
     ? ingredientId.slice("custom:".length).replace(/-/g, " ")
     : ingredientId.replace(/-/g, " ");
   return {
     unknown: !ingredientId.startsWith("custom:"),
+    customUnknown: ingredientId.startsWith("custom:"),
     definition: IngredientDefinitionSchema.parse({
       ingredientId,
       displayName,
@@ -808,6 +1020,112 @@ function findIngredientDefinition(
   };
 }
 
+export function normalizeRecipeManifestInput(input: RecipeManifestInput): RecipeManifestInput {
+  const parsed = RecipeManifestInputSchema.parse(input);
+  const templated = applyCuratedRecipeTemplates(parsed);
+  const normalized: RecipeManifestInput = {
+    ...templated,
+    recipes: templated.recipes.map((recipe) =>
+      RecipeDefinitionSchema.parse({
+        ...recipe,
+        category: normalizeRecipeCategory(recipe.category),
+        ingredients: recipe.ingredients.map((line) => ({
+          ...line,
+          ingredientId: canonicalIngredientId(line.ingredientId),
+        })),
+      }),
+    ),
+    pantryInventory: templated.pantryInventory.map((item) =>
+      item.status === "known_quantity"
+        ? { ...item, ingredientId: canonicalIngredientId(item.ingredientId) }
+        : { ...item, ingredientId: canonicalIngredientId(item.ingredientId) },
+    ),
+    customIngredients: templated.customIngredients.map((definition) =>
+      IngredientDefinitionSchema.parse({
+        ...definition,
+        ingredientId: canonicalIngredientId(definition.ingredientId),
+      }),
+    ),
+    densityRegistry: templated.densityRegistry.map((entry) =>
+      DensityConversionSchema.parse({
+        ...entry,
+        ingredientId: canonicalIngredientId(entry.ingredientId),
+      }),
+    ),
+  };
+  return RecipeManifestInputSchema.parse(normalized);
+}
+
+function authoritativeDensityRegistry(input: RecipeManifestInput): {
+  registry: DensityConversion[];
+  issues: RecipeAuditIssue[];
+} {
+  const parsed = RecipeManifestInputSchema.parse(input);
+  const issues: RecipeAuditIssue[] = [];
+  const registry = new Map<string, DensityConversion>();
+  for (const entry of DEFAULT_DENSITY_REGISTRY) {
+    registry.set(entry.ingredientId, entry);
+  }
+  const seenInput = new Set<string>();
+  for (const entry of parsed.densityRegistry) {
+    const normalized = DensityConversionSchema.parse({
+      ...entry,
+      ingredientId: canonicalIngredientId(entry.ingredientId),
+    });
+    if (seenInput.has(normalized.ingredientId)) {
+      issues.push(
+        issue(
+          "DUPLICATE_DENSITY_ENTRY",
+          "error",
+          "Density registry contains duplicate ingredient entries.",
+          { ingredientId: normalized.ingredientId },
+        ),
+      );
+      continue;
+    }
+    seenInput.add(normalized.ingredientId);
+    if (registry.has(normalized.ingredientId)) {
+      issues.push(
+        issue(
+          "DUPLICATE_DENSITY_ENTRY",
+          normalized.source === "generated" ? "error" : "warning",
+          "Custom density cannot replace a built-in density; the built-in value is retained.",
+          { ingredientId: normalized.ingredientId, source: normalized.source },
+        ),
+      );
+      continue;
+    }
+    if (normalized.source === "generated") {
+      issues.push(
+        issue(
+          "DENSITY_REQUIRED",
+          "warning",
+          "Generated density data is not authoritative for shopping coverage.",
+          { ingredientId: normalized.ingredientId, source: normalized.source },
+        ),
+      );
+      continue;
+    }
+    if (normalized.source === "user_provided") {
+      issues.push(
+        issue(
+          "GENERATED_LARGE_SCALE_REVIEW_REQUIRED",
+          "warning",
+          "User-provided density data requires visible review.",
+          { ingredientId: normalized.ingredientId, source: normalized.source },
+        ),
+      );
+    }
+    registry.set(normalized.ingredientId, normalized);
+  }
+  return {
+    registry: [...registry.values()].sort((left, right) =>
+      left.ingredientId.localeCompare(right.ingredientId),
+    ),
+    issues,
+  };
+}
+
 function audienceGuestEquivalents(
   segments: AudienceSegment[],
   segmentIds: string[] | null = null,
@@ -821,13 +1139,223 @@ function audienceGuestEquivalents(
   }, new Decimal(0));
 }
 
+function duplicateIds<T>(items: T[], readId: (item: T) => string): string[] {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const item of items) {
+    const id = readId(item);
+    if (seen.has(id)) {
+      duplicates.add(id);
+    }
+    seen.add(id);
+  }
+  return [...duplicates].sort((left, right) => left.localeCompare(right));
+}
+
+function yieldUnitFamily(unit: YieldQuantity["unit"]): "serving" | "batch" | "count" {
+  if (unit === "serving") {
+    return "serving";
+  }
+  if (unit === "batch") {
+    return "batch";
+  }
+  return "count";
+}
+
+function yieldUnitsCompatible(fromUnit: YieldQuantity["unit"], toUnit: YieldQuantity["unit"]): boolean {
+  return yieldUnitFamily(fromUnit) === yieldUnitFamily(toUnit);
+}
+
+function convertYieldQuantity(
+  quantity: YieldQuantity,
+  toUnit: YieldQuantity["unit"],
+): { ok: true; quantity: YieldQuantity } | { ok: false; issue: RecipeAuditIssue } {
+  if (!yieldUnitsCompatible(quantity.unit, toUnit)) {
+    return {
+      ok: false,
+      issue: issue(
+        "YIELD_UNIT_MISMATCH",
+        "error",
+        "Dish target yield unit is incompatible with recipe base yield.",
+        { targetUnit: quantity.unit, baseYieldUnit: toUnit },
+      ),
+    };
+  }
+  if (quantity.unit === toUnit) {
+    return { ok: true, quantity: { value: quantity.value, unit: toUnit } };
+  }
+  if ((quantity.unit === "piece" || quantity.unit === "each" || quantity.unit === "dozen") &&
+      (toUnit === "piece" || toUnit === "each" || toUnit === "dozen")) {
+    const converted = convertQuantity(
+      { value: quantity.value, unit: quantity.unit === "piece" ? "each" : quantity.unit },
+      toUnit === "piece" ? "each" : toUnit,
+    );
+    if (!converted.ok) {
+      return converted;
+    }
+    return { ok: true, quantity: { value: converted.quantity.value, unit: toUnit } };
+  }
+  return {
+    ok: false,
+    issue: issue(
+      "YIELD_UNIT_MISMATCH",
+      "error",
+      "Dish target yield unit is incompatible with recipe base yield.",
+      { targetUnit: quantity.unit, baseYieldUnit: toUnit },
+    ),
+  };
+}
+
+function auditStructuralIntegrity(input: RecipeManifestInput): RecipeAuditIssue[] {
+  const parsed = RecipeManifestInputSchema.parse(input);
+  const issues: RecipeAuditIssue[] = [];
+  const builtIns = builtInIngredientIds();
+  for (const id of duplicateIds(parsed.audienceSegments, (segment) => segment.segmentId)) {
+    issues.push(issue("DUPLICATE_AUDIENCE_SEGMENT_ID", "error", "Audience segment IDs must be unique.", { segmentId: id }));
+  }
+  for (const id of duplicateIds(parsed.serviceGroups, (group) => group.groupId)) {
+    issues.push(issue("DUPLICATE_SERVICE_GROUP_ID", "error", "Service group IDs must be unique.", { groupId: id }));
+  }
+  for (const id of duplicateIds(parsed.dishes, (dish) => dish.dishId)) {
+    issues.push(issue("DUPLICATE_DISH_ID", "error", "Dish IDs must be unique.", { dishId: id }, { dishId: id }));
+  }
+  for (const id of duplicateIds(parsed.recipes, (recipe) => recipe.recipeId)) {
+    issues.push(issue("DUPLICATE_RECIPE_ID", "error", "Recipe IDs must be unique.", { recipeId: id }, { recipeId: id }));
+  }
+  for (const id of duplicateIds(parsed.customIngredients, (definition) => definition.ingredientId)) {
+    issues.push(issue("DUPLICATE_INGREDIENT_ID", "error", "Custom ingredient IDs must be unique.", { ingredientId: id }));
+  }
+  for (const id of duplicateIds(parsed.densityRegistry, (entry) => entry.ingredientId)) {
+    issues.push(issue("DUPLICATE_DENSITY_ENTRY", "error", "Density entries must be unique.", { ingredientId: id }));
+  }
+
+  for (const definition of parsed.customIngredients) {
+    if (builtIns.has(definition.ingredientId)) {
+      issues.push(
+        issue(
+          "BUILTIN_INGREDIENT_OVERRIDE",
+          "error",
+          "Custom ingredients may not replace built-in SmartCart ingredient identities.",
+          { ingredientId: definition.ingredientId },
+        ),
+      );
+    }
+    if (!definition.ingredientId.startsWith("custom:")) {
+      issues.push(
+        issue(
+          "CUSTOM_INGREDIENT_PREFIX_REQUIRED",
+          "error",
+          "Custom ingredient IDs must begin with custom:.",
+          { ingredientId: definition.ingredientId },
+        ),
+      );
+    }
+  }
+
+  const audienceIds = new Set(parsed.audienceSegments.map((segment) => segment.segmentId));
+  const groupIds = new Set(parsed.serviceGroups.map((group) => group.groupId));
+  const recipeIds = new Set(parsed.recipes.map((recipe) => recipe.recipeId));
+  const allocatedGroups = new Set<string>();
+  for (const group of parsed.serviceGroups) {
+    if (group.audienceSegmentIds.length === 0) {
+      issues.push(issue("EMPTY_SERVICE_GROUP", "error", "Service groups must reference at least one audience segment.", { groupId: group.groupId }));
+    }
+    for (const segmentId of group.audienceSegmentIds) {
+      if (!audienceIds.has(segmentId)) {
+        issues.push(
+          issue(
+            "UNKNOWN_AUDIENCE_SEGMENT_REFERENCE",
+            "error",
+            "Service group references an unknown audience segment.",
+            { groupId: group.groupId, segmentId },
+          ),
+        );
+      }
+    }
+  }
+  for (const dish of parsed.dishes) {
+    if (!recipeIds.has(dish.recipeId)) {
+      issues.push(issue("MISSING_RECIPE", "error", "Dish references a recipe that is not present.", {}, { dishId: dish.dishId }));
+    }
+    if (dish.demand.mode === "shared_service_group") {
+      allocatedGroups.add(dish.demand.groupId);
+      if (!groupIds.has(dish.demand.groupId)) {
+        issues.push(
+          issue(
+            "UNKNOWN_SERVICE_GROUP_REFERENCE",
+            "error",
+            "Dish references an unknown service group.",
+            { groupId: dish.demand.groupId },
+            { dishId: dish.dishId },
+          ),
+        );
+      }
+    }
+    if (dish.demand.mode === "independent") {
+      for (const segmentId of dish.demand.audienceSegmentIds) {
+        if (!audienceIds.has(segmentId)) {
+          issues.push(
+            issue(
+              "UNKNOWN_AUDIENCE_SEGMENT_REFERENCE",
+              "error",
+              "Independent dish demand references an unknown audience segment.",
+              { segmentId },
+              { dishId: dish.dishId },
+            ),
+          );
+        }
+      }
+    }
+  }
+  for (const group of parsed.serviceGroups) {
+    if (!allocatedGroups.has(group.groupId)) {
+      issues.push(
+        issue(
+          "EMPTY_SERVICE_GROUP",
+          "error",
+          "Service group has no allocated dishes.",
+          { groupId: group.groupId },
+        ),
+      );
+    }
+  }
+  for (const recipe of parsed.recipes) {
+    const componentIds = recipe.components.map((component) => component.recipeId);
+    for (const componentRecipeId of duplicateIds(recipe.components, (component) => component.recipeId)) {
+      issues.push(
+        issue(
+          "UNKNOWN_COMPONENT_RECIPE",
+          "error",
+          "Recipe references the same component more than once.",
+          { componentRecipeId, duplicate: true },
+          { recipeId: recipe.recipeId },
+        ),
+      );
+    }
+    for (const componentRecipeId of componentIds) {
+      if (!recipeIds.has(componentRecipeId)) {
+        issues.push(
+          issue(
+            "UNKNOWN_COMPONENT_RECIPE",
+            "error",
+            "Recipe references an unknown component recipe.",
+            { componentRecipeId },
+            { recipeId: recipe.recipeId },
+          ),
+        );
+      }
+    }
+  }
+  return issues;
+}
+
 export function calculateDishDemand(input: RecipeManifestInput): {
   guestEquivalents: number;
   dishTargets: DishTarget[];
   issues: RecipeAuditIssue[];
 } {
-  const parsed = RecipeManifestInputSchema.parse(input);
-  const issues: RecipeAuditIssue[] = [];
+  const parsed = normalizeRecipeManifestInput(input);
+  const issues: RecipeAuditIssue[] = [...auditStructuralIntegrity(parsed)];
   if (parsed.audienceSegments.length === 0 || audienceGuestEquivalents(parsed.audienceSegments).lte(0)) {
     issues.push(issue("EMPTY_AUDIENCE", "error", "Audience must include at least one serving equivalent."));
   }
@@ -868,10 +1396,31 @@ export function calculateDishDemand(input: RecipeManifestInput): {
       continue;
     }
     const target = calculateSingleDishTarget(dish, parsed.audienceSegments, serviceGroups, issues);
-    const scaleFactor =
-      recipe.baseYield.value > 0
-        ? decimal(target.targetOutput.value).div(recipe.baseYield.value)
-        : new Decimal(0);
+    let scaleFactor = new Decimal(0);
+    if (target.targetOutput.value <= 0) {
+      issues.push(
+        issue(
+          "ZERO_EFFECTIVE_DISH_DEMAND",
+          "error",
+          "Dish demand resolves to zero servings or pieces.",
+          { targetOutput: target.targetOutput },
+          { dishId: dish.dishId, recipeId: dish.recipeId },
+        ),
+      );
+    }
+    const convertedTarget = convertYieldQuantity(target.targetOutput, recipe.baseYield.unit);
+    if (!convertedTarget.ok) {
+      issues.push({
+        ...convertedTarget.issue,
+        recipeId: recipe.recipeId,
+        dishId: dish.dishId,
+      });
+    } else {
+      scaleFactor =
+        recipe.baseYield.value > 0
+          ? decimal(convertedTarget.quantity.value).div(recipe.baseYield.value)
+          : new Decimal(0);
+    }
     dishTargets.push(
       DishTargetSchema.parse({
         ...target,
@@ -972,9 +1521,13 @@ export function scaleRecipe(recipe: RecipeDefinition, targetOutput: YieldQuantit
       }),
     );
   }
+  const convertedTarget = convertYieldQuantity(targetOutput, parsed.baseYield.unit);
+  if (!convertedTarget.ok) {
+    issues.push({ ...convertedTarget.issue, recipeId: parsed.recipeId });
+  }
   const scaleFactor =
-    parsed.baseYield.value > 0
-      ? decimal(targetOutput.value).div(parsed.baseYield.value)
+    parsed.baseYield.value > 0 && convertedTarget.ok
+      ? decimal(convertedTarget.quantity.value).div(parsed.baseYield.value)
       : new Decimal(0);
   return {
     recipeId: parsed.recipeId,
@@ -993,18 +1546,19 @@ export function expandSubrecipes(input: RecipeManifestInput, dishTargets?: DishT
   }>;
   issues: RecipeAuditIssue[];
 } {
-  const parsed = RecipeManifestInputSchema.parse(input);
+  const parsed = normalizeRecipeManifestInput(input);
   const demand = dishTargets ?? calculateDishDemand(parsed).dishTargets;
   const recipeMap = new Map(parsed.recipes.map((recipe) => [recipe.recipeId, recipe]));
   const catalog = catalogFor(parsed);
-  const densityRegistry = [...DEFAULT_DENSITY_REGISTRY, ...parsed.densityRegistry];
+  const densityContext = authoritativeDensityRegistry(parsed);
+  const densityRegistry = densityContext.registry;
   const contributions: Array<{
     ingredientId: string;
     definition: IngredientDefinition;
     required: boolean;
     contribution: RequirementContribution;
   }> = [];
-  const issues: RecipeAuditIssue[] = [];
+  const issues: RecipeAuditIssue[] = [...densityContext.issues];
 
   for (const target of demand) {
     const recipe = recipeMap.get(target.recipeId);
@@ -1014,6 +1568,9 @@ export function expandSubrecipes(input: RecipeManifestInput, dishTargets?: DishT
           dishId: target.dishId,
         }),
       );
+      continue;
+    }
+    if (target.scaleFactor <= 0) {
       continue;
     }
     expandRecipe({
@@ -1103,14 +1660,19 @@ function expandRecipe(options: {
     }
     const scaledQuantity = makeQuantity(decimal(line.quantity.value).mul(scaleFactor), line.quantity.unit);
     const fallbackDimension = unitDimension(line.quantity.unit);
-    const { definition, unknown } = findIngredientDefinition(line.ingredientId, catalog, fallbackDimension);
-    if (unknown) {
+    const canonicalIngredient = canonicalIngredientId(line.ingredientId);
+    const { definition, unknown, customUnknown } = findIngredientDefinition(canonicalIngredient, catalog, fallbackDimension);
+    if (unknown || customUnknown) {
+      const largeGenerated =
+        recipe.provenance.type === "generated" && dishTarget.targetOutput.value > 50 && unknown;
       issues.push(
         issue(
-          "UNKNOWN_INGREDIENT",
-          "warning",
-          "Unknown ingredient identity was kept separate for review.",
-          { ingredientId: line.ingredientId },
+          largeGenerated ? "UNKNOWN_GENERATED_INGREDIENT" : "UNKNOWN_INGREDIENT",
+          largeGenerated ? "error" : "warning",
+          largeGenerated
+            ? "Generated large-scale recipe uses an unknown non-custom ingredient identity."
+            : "Unknown ingredient identity was kept separate for review.",
+          { ingredientId: canonicalIngredient },
           { recipeId: recipe.recipeId },
         ),
       );
@@ -1203,9 +1765,11 @@ export function consolidateIngredientRequirements(
   requirements: ConsolidatedIngredientRequirement[];
   issues: RecipeAuditIssue[];
 } {
-  const parsed = RecipeManifestInputSchema.parse(input);
+  const parsed = normalizeRecipeManifestInput(input);
   const expansion = expanded ?? expandSubrecipes(parsed);
   const issues = [...expansion.issues];
+  const densityContext = authoritativeDensityRegistry(parsed);
+  issues.push(...densityContext.issues);
   const byIngredient = new Map<
     string,
     {
@@ -1244,7 +1808,7 @@ export function consolidateIngredientRequirements(
       const displayUnit = entry.definition.shoppingUnit ?? canonicalUnitForDimension(entry.definition.dimension);
       const displayRequired = convertQuantity(entry.canonicalQuantity, displayUnit, {
         ingredientId,
-        densityRegistry: [...DEFAULT_DENSITY_REGISTRY, ...parsed.densityRegistry],
+        densityRegistry: densityContext.registry,
       });
       const requiredQuantityForDisplay = displayRequired.ok
         ? displayRequired.quantity
@@ -1371,8 +1935,12 @@ export function auditRecipePlan(input: RecipeManifestInput): {
   status: AuditStatus;
   issues: RecipeAuditIssue[];
 } {
-  const parsed = RecipeManifestInputSchema.parse(input);
-  const issues: RecipeAuditIssue[] = [];
+  const parsed = normalizeRecipeManifestInput(input);
+  const densityContext = authoritativeDensityRegistry(parsed);
+  const issues: RecipeAuditIssue[] = [
+    ...auditStructuralIntegrity(parsed),
+    ...densityContext.issues,
+  ];
   const demand = calculateDishDemand(parsed);
   issues.push(...demand.issues);
   const recipes = new Map(parsed.recipes.map((recipe) => [recipe.recipeId, recipe]));
@@ -1417,6 +1985,8 @@ export function auditRecipePlan(input: RecipeManifestInput): {
   const expansion = expandSubrecipes(parsed, demand.dishTargets);
   issues.push(...expansion.issues);
   issues.push(...runRatioValidators(parsed, demand.dishTargets, expansion.contributions));
+  const plausibility = calculatePerServingPlausibility(parsed, demand.dishTargets, expansion.contributions);
+  issues.push(...plausibility.issues);
   for (const target of demand.dishTargets) {
     const recipe = recipes.get(target.recipeId);
     if (
@@ -1444,20 +2014,24 @@ export function auditRecipePlan(input: RecipeManifestInput): {
 }
 
 export function calculateRecipeManifest(input: RecipeManifestInput): RecipeManifestOutput {
-  const parsed = RecipeManifestInputSchema.parse(input);
+  const parsed = normalizeRecipeManifestInput(input);
   const normalizedInputHash = hashRecipeManifestInput(parsed);
+  const densityContext = authoritativeDensityRegistry(parsed);
   const demand = calculateDishDemand(parsed);
   const expansion = expandSubrecipes(parsed, demand.dishTargets);
   const consolidated = consolidateIngredientRequirements(parsed, expansion);
   const pantry = subtractPantryInventory(consolidated.requirements, parsed.pantryInventory, {
-    densityRegistry: [...DEFAULT_DENSITY_REGISTRY, ...parsed.densityRegistry],
+    densityRegistry: densityContext.registry,
   });
   const audit = auditRecipePlan(parsed);
+  const plausibility = calculatePerServingPlausibility(parsed, demand.dishTargets, expansion.contributions);
   const issues = dedupeIssues([
+    ...densityContext.issues,
     ...demand.issues,
     ...consolidated.issues,
     ...pantry.issues,
     ...audit.issues,
+    ...plausibility.issues,
   ]);
   const status = statusFromIssues(issues);
   const requirements = pantry.requirements.map((requirement) => ({
@@ -1467,9 +2041,24 @@ export function calculateRecipeManifest(input: RecipeManifestInput): RecipeManif
   const requiredRequirementIds = requirements
     .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
     .map((requirement) => requirement.requirementId);
-  const recipeScaleFactors = Object.fromEntries(
-    demand.dishTargets.map((target) => [target.recipeId, target.scaleFactor]),
+  const dishScaleFactors = Object.fromEntries(
+    demand.dishTargets.map((target) => [target.dishId, target.scaleFactor]),
   );
+  const recipesById = new Map(parsed.recipes.map((recipe) => [recipe.recipeId, recipe]));
+  const recipeUsages = demand.dishTargets.map((target) => {
+    const recipe = recipesById.get(target.recipeId);
+    return RecipeUsageSchema.parse({
+      dishId: target.dishId,
+      recipeId: target.recipeId,
+      targetOutput: target.targetOutput,
+      baseYield: recipe?.baseYield ?? { value: 0, unit: target.targetOutput.unit },
+      scaleFactor: target.scaleFactor,
+    });
+  });
+  const recipeScaleFactors: Record<string, number> = {};
+  for (const target of demand.dishTargets) {
+    recipeScaleFactors[target.recipeId] ??= target.scaleFactor;
+  }
   return RecipeManifestOutputSchema.parse({
     manifestId: `manifest-${normalizedInputHash.slice(0, 16)}`,
     sourceHash: normalizedInputHash,
@@ -1477,7 +2066,11 @@ export function calculateRecipeManifest(input: RecipeManifestInput): RecipeManif
     auditStatus: status,
     guestEquivalents: demand.guestEquivalents,
     dishTargets: demand.dishTargets,
+    dishScaleFactors,
+    recipeUsages,
     recipeScaleFactors,
+    perServingPlausibility: plausibility.metrics,
+    densityRegistry: densityContext.registry,
     ingredientRequirements: requirements,
     auditIssues: issues,
     internalSearchBatchPlan: partitionManifestRequirements(requiredRequirementIds),
@@ -1591,7 +2184,7 @@ function runRatioValidators(
         );
       }
     }
-    if (category === "hummus" || category === "dips") {
+    if (category === "hummus" || category === "cold_dip" || category === "hot_dip") {
       const salt = massLb(["kosher-salt"]);
       const base = massLb(["chickpeas-canned", "sour-cream", "cream-cheese"]);
       const threshold = category === "hummus" ? new Decimal("0.04") : new Decimal("0.06");
@@ -1675,6 +2268,160 @@ function sumIngredient(
   }, new Decimal(0));
 }
 
+function calculatePerServingPlausibility(
+  input: RecipeManifestInput,
+  dishTargets: DishTarget[],
+  contributions: Array<{
+    ingredientId: string;
+    definition: IngredientDefinition;
+    required: boolean;
+    contribution: RequirementContribution;
+  }>,
+): { metrics: PerServingPlausibilityMetric[]; issues: RecipeAuditIssue[] } {
+  const issues: RecipeAuditIssue[] = [];
+  const targetsByRecipe = new Map(dishTargets.map((target) => [target.recipeId, target]));
+  const byRecipe = new Map<string, typeof contributions>();
+  for (const contribution of contributions) {
+    const bucket = byRecipe.get(contribution.contribution.recipeId) ?? [];
+    bucket.push(contribution);
+    byRecipe.set(contribution.contribution.recipeId, bucket);
+  }
+  const metrics: PerServingPlausibilityMetric[] = [];
+  for (const recipe of input.recipes) {
+    const entries = byRecipe.get(recipe.recipeId) ?? [];
+    const target = targetsByRecipe.get(recipe.recipeId);
+    const output = decimal(target?.targetOutput.value ?? recipe.baseYield.value);
+    const outputUnit = target?.targetOutput.unit ?? recipe.baseYield.unit;
+    const massLb = (ingredientIds: string[]) =>
+      sumIngredient(entries, ingredientIds, "pound", input.densityRegistry);
+    const countEach = (ingredientIds: string[]) =>
+      sumIngredient(entries, ingredientIds, "each", input.densityRegistry);
+    const volumeMl = (ingredientIds: string[]) =>
+      sumIngredient(entries, ingredientIds, "milliliter", input.densityRegistry);
+    const primaryMass = primaryMassForCategory(recipe.category, massLb);
+    const butter = massLb(["butter-unsalted", "butter-salted"]);
+    const flour = massLb(["flour-all-purpose", "flour-bread"]);
+    const sugar = massLb(["sugar-granulated", "sugar-brown", "sugar-powdered"]);
+    const eggs = countEach(["eggs-whole"]);
+    const salt = massLb(["kosher-salt"]);
+    const herbs = massLb(["herbs-dried", "rosemary-dried", "thyme-dried"]);
+    const liquidMl = volumeMl(["milk-whole", "cream-heavy", "buttermilk"]);
+    const safeOutput = output.gt(0) ? output : new Decimal(1);
+    const recipeMetrics: Record<string, number | null> = {
+      primaryIngredientPoundsPerServing: primaryMass.gt(0) ? toStableNumber(primaryMass.div(safeOutput), 6) : null,
+      eggsPerServingOrPiece: eggs.gt(0) ? toStableNumber(eggs.div(safeOutput), 6) : null,
+      butterPoundsPerServingOrPiece: butter.gt(0) ? toStableNumber(butter.div(safeOutput), 6) : null,
+      flourPoundsPerServingOrPiece: flour.gt(0) ? toStableNumber(flour.div(safeOutput), 6) : null,
+      sugarPoundsPerServingOrPiece: sugar.gt(0) ? toStableNumber(sugar.div(safeOutput), 6) : null,
+      saltPercentOfPrimaryMass: primaryMass.gt(0) && salt.gt(0)
+        ? toStableNumber(salt.div(primaryMass).mul(100), 6)
+        : null,
+      driedHerbPercentOfMeatMass: primaryMass.gt(0) && herbs.gt(0)
+        ? toStableNumber(herbs.div(primaryMass).mul(100), 6)
+        : null,
+      liquidMillilitersPerDryGram: sugar.gt(0) || flour.gt(0)
+        ? toStableNumber(liquidMl.div(sugar.plus(flour).mul(MASS_FACTORS_TO_GRAM.pound)), 6)
+        : null,
+    };
+    const metricIssueCodes: RecipeAuditIssueCode[] = [];
+    const addRangeIssue = (
+      metric: string,
+      value: number | null,
+      max: number,
+      message: string,
+    ) => {
+      if (value !== null && value > max) {
+        metricIssueCodes.push("IMPLAUSIBLE_RECIPE_RATIO");
+        issues.push(
+          issue(
+            "IMPLAUSIBLE_RECIPE_RATIO",
+            "error",
+            message,
+            { metric, value, max, category: recipe.category },
+            target ? { recipeId: recipe.recipeId, dishId: target.dishId } : { recipeId: recipe.recipeId },
+          ),
+        );
+      }
+    };
+    if (recipe.category === "meatballs") {
+      addRangeIssue("eggsPerServingOrPiece", recipeMetrics["eggsPerServingOrPiece"] ?? null, 0.75, "Meatballs have too many eggs per serving.");
+    }
+    if (recipe.category === "brownies") {
+      addRangeIssue("eggsPerServingOrPiece", recipeMetrics["eggsPerServingOrPiece"] ?? null, 0.18, "Brownies have too many eggs per piece.");
+      addRangeIssue("flourPoundsPerServingOrPiece", recipeMetrics["flourPoundsPerServingOrPiece"] ?? null, 0.15, "Brownies have too much flour per piece.");
+      addRangeIssue("butterPoundsPerServingOrPiece", recipeMetrics["butterPoundsPerServingOrPiece"] ?? null, 0.09, "Brownies have too much butter per piece.");
+      addRangeIssue("sugarPoundsPerServingOrPiece", recipeMetrics["sugarPoundsPerServingOrPiece"] ?? null, 0.13, "Brownies have too much sugar per piece.");
+    }
+    if (recipe.category === "cookies") {
+      addRangeIssue("eggsPerServingOrPiece", recipeMetrics["eggsPerServingOrPiece"] ?? null, 0.15, "Cookies have too many eggs per piece.");
+      addRangeIssue("flourPoundsPerServingOrPiece", recipeMetrics["flourPoundsPerServingOrPiece"] ?? null, 0.13, "Cookies have too much flour per piece.");
+      addRangeIssue("butterPoundsPerServingOrPiece", recipeMetrics["butterPoundsPerServingOrPiece"] ?? null, 0.07, "Cookies have too much butter per piece.");
+      addRangeIssue("sugarPoundsPerServingOrPiece", recipeMetrics["sugarPoundsPerServingOrPiece"] ?? null, 0.14, "Cookies have too much sugar per piece.");
+    }
+    if (recipe.category === "cupcakes") {
+      addRangeIssue("eggsPerServingOrPiece", recipeMetrics["eggsPerServingOrPiece"] ?? null, 0.3, "Cupcakes have too many eggs per piece.");
+      addRangeIssue("flourPoundsPerServingOrPiece", recipeMetrics["flourPoundsPerServingOrPiece"] ?? null, 0.13, "Cupcakes have too much flour per piece.");
+      addRangeIssue("sugarPoundsPerServingOrPiece", recipeMetrics["sugarPoundsPerServingOrPiece"] ?? null, 0.12, "Cupcakes have too much sugar per piece.");
+    }
+    if (recipe.category === "yeast_bread") {
+      addRangeIssue("flourPoundsPerServingOrPiece", recipeMetrics["flourPoundsPerServingOrPiece"] ?? null, 0.35, "Yeast bread has too much flour per piece.");
+    }
+    if (recipe.category === "buttercream") {
+      addRangeIssue("liquidMillilitersPerDryGram", recipeMetrics["liquidMillilitersPerDryGram"] ?? null, 0.45, "Buttercream has too much liquid for the dry sugar.");
+    }
+    if (recipe.category === "hummus" || recipe.category === "cold_dip" || recipe.category === "hot_dip" || recipe.category === "roasted_meat") {
+      addRangeIssue("saltPercentOfPrimaryMass", recipeMetrics["saltPercentOfPrimaryMass"] ?? null, recipe.category === "roasted_meat" ? 4 : 6, "Savory recipe has too much salt for its primary ingredient.");
+    }
+    if (recipe.category === "roasted_meat") {
+      addRangeIssue("driedHerbPercentOfMeatMass", recipeMetrics["driedHerbPercentOfMeatMass"] ?? null, 2.5, "Roasted meat has too many dried herbs for its meat weight.");
+    }
+    if (recipe.category === "custom" && recipe.provenance.type === "generated" && output.gt(50)) {
+      metricIssueCodes.push("IMPLAUSIBLE_RECIPE_RATIO");
+      issues.push(
+        issue(
+          "IMPLAUSIBLE_RECIPE_RATIO",
+          "error",
+          "Large generated recipes must use a canonical category so plausibility validation can run.",
+          { category: recipe.category, output: toStableNumber(output) },
+          target ? { recipeId: recipe.recipeId, dishId: target.dishId } : { recipeId: recipe.recipeId },
+        ),
+      );
+    }
+    metrics.push(
+      PerServingPlausibilityMetricSchema.parse({
+        recipeId: recipe.recipeId,
+        recipeName: recipe.name,
+        category: recipe.category,
+        dishId: target?.dishId ?? null,
+        outputValue: toStableNumber(output),
+        outputUnit,
+        metrics: recipeMetrics,
+        issueCodes: uniqueSorted(metricIssueCodes),
+      }),
+    );
+  }
+  return { metrics, issues };
+}
+
+function primaryMassForCategory(
+  category: RecipeCategory,
+  massLb: (ingredientIds: string[]) => Decimal,
+): Decimal {
+  const primary: Partial<Record<RecipeCategory, string[]>> = {
+    hummus: ["chickpeas-canned"],
+    cold_dip: ["sour-cream", "cream-cheese", "spinach-frozen", "artichoke-hearts"],
+    hot_dip: ["sour-cream", "cream-cheese", "spinach-frozen", "artichoke-hearts"],
+    meatballs: ["ground-beef", "ground-pork"],
+    roasted_meat: ["chicken-thigh-bone-in"],
+    fried_meat: ["chicken-tenders"],
+    potato_side: ["potatoes-russet"],
+    vegetable_side: ["green-beans", "vegetables-assorted"],
+    salad: ["lettuce-mixed", "vegetables-assorted"],
+    fruit_service: ["fruit-assorted"],
+  };
+  return massLb(primary[category] ?? []);
+}
+
 export function partitionManifestRequirements(
   requirementIds: string[],
   batchSize = 25,
@@ -1703,7 +2450,7 @@ export function requirementIdForIngredient(ingredientId: string): string {
 }
 
 export function hashRecipeManifestInput(input: RecipeManifestInput): string {
-  return stableHash64(stableStringify(RecipeManifestInputSchema.parse(input)));
+  return stableHash64(stableStringify(normalizeRecipeManifestInput(input)));
 }
 
 export function stableStringify(value: unknown): string {
@@ -1992,6 +2739,7 @@ export function calculatePackageCoverage(
     "requirementId" | "ingredientId" | "remainingQuantity" | "displayName"
   >,
   descriptor: PackageDescriptor,
+  options: { densityRegistry?: DensityConversion[] } = {},
 ): PackageCoverage {
   const issues: RecipeAuditIssue[] = [];
   const required = requirement.remainingQuantity;
@@ -2009,7 +2757,10 @@ export function calculatePackageCoverage(
       ),
     );
   }
-  const converted = convertQuantity(contents, required.unit, { ingredientId: requirement.ingredientId });
+  const converted = convertQuantity(contents, required.unit, {
+    ingredientId: requirement.ingredientId,
+    ...(options.densityRegistry ? { densityRegistry: options.densityRegistry } : {}),
+  });
   if (!converted.ok) {
     issues.push({
       ...converted.issue,
@@ -2330,6 +3081,8 @@ export const validWeddingRecipeManifestInput: RecipeManifestInput = RecipeManife
   densityRegistry: [],
 });
 
+export const structuralWeddingRecipeManifestInput = validWeddingRecipeManifestInput;
+
 export const badWeddingRecipeManifestInput: RecipeManifestInput = RecipeManifestInputSchema.parse({
   planningMetadata: {
     planId: "bad-wedding-menu",
@@ -2541,3 +3294,279 @@ function line(
     required,
   });
 }
+
+function template(
+  templateId: string,
+  canonicalName: string,
+  category: RecipeCategory,
+  baseYield: YieldQuantity,
+  ingredients: RecipeIngredientLine[],
+  components: RecipeComponent[] = [],
+): RecipeTemplate {
+  return RecipeTemplateSchema.parse({
+    templateId,
+    canonicalName,
+    category,
+    version: "2026.08",
+    provenance: {
+      type: "curated",
+      label: "SmartCart curated baseline recipes requiring owner review for final event execution.",
+    },
+    sourceLabel:
+      "SmartCart normalized institutional-yield baseline; factual ratios only, no copied recipe prose.",
+    baseYield,
+    ingredients,
+    components,
+    supportedYieldUnits: [baseYield.unit],
+    confidence: "high",
+  });
+}
+
+export const CURATED_RECIPE_TEMPLATES: RecipeTemplate[] = [
+  template("grazing-table", "Cheese, crackers, fruit, and vegetables", "grazing", { value: 40, unit: "serving" }, [
+    line("cheese-assorted", 8, "pound"),
+    line("crackers", 6, "pound"),
+    line("fruit-assorted", 20, "pound"),
+    line("vegetables-assorted", 16, "pound"),
+  ]),
+  template("hummus", "Hummus", "hummus", { value: 20, unit: "serving" }, [
+    line("chickpeas-canned", 5, "pound"),
+    line("olive-oil", 0.25, "gallon"),
+    line("garlic", 0.15, "pound"),
+    line("kosher-salt", 0.08, "pound"),
+  ]),
+  template("spinach-artichoke-dip", "Spinach-artichoke dip", "hot_dip", { value: 16, unit: "serving" }, [
+    line("cream-cheese", 2, "pound"),
+    line("sour-cream", 2, "pound"),
+    line("mozzarella-shredded", 1, "pound"),
+    line("spinach-frozen", 2, "pound"),
+    line("artichoke-hearts", 2, "pound"),
+    line("kosher-salt", 0.08, "pound"),
+  ]),
+  template("barbecue-meatballs", "Barbecue meatballs", "meatballs", { value: 30, unit: "serving" }, [
+    line("ground-beef", 8, "pound"),
+    line("ground-pork", 4, "pound"),
+    line("eggs-whole", 3, "each"),
+    line("flour-all-purpose", 0.5, "pound"),
+    line("kosher-salt", 0.12, "pound"),
+  ], [{ recipeId: "barbecue-sauce", batchesPerBaseYield: 1 }]),
+  template("barbecue-sauce", "Barbecue sauce", "sauce", { value: 1, unit: "batch" }, [
+    line("bbq-sauce", 0.75, "quart"),
+    line("sugar-brown", 0.5, "pound"),
+    line("sugar-granulated", 0.25, "pound"),
+  ]),
+  template("caprese-skewers", "Caprese skewers", "appetizer", { value: 150, unit: "piece" }, [
+    line("mozzarella-fresh", 5, "pound"),
+    line("tomatoes-roma-fresh", 10, "pound"),
+    line("basil-fresh", 4, "ounce"),
+    line("olive-oil", 0.125, "gallon"),
+    line("kosher-salt", 0.05, "pound"),
+  ]),
+  template("mini-chicken-quesadillas", "Mini chicken quesadillas", "appetizer", { value: 24, unit: "serving" }, [
+    line("chicken-tenders", 5, "pound"),
+    line("cheddar-shredded", 3, "pound"),
+    line("flour-tortillas", 48, "each"),
+    line("sour-cream", 1, "pound"),
+  ], [{ recipeId: "salsa", batchesPerBaseYield: 1 }]),
+  template("salsa", "Salsa", "sauce", { value: 1, unit: "batch" }, [
+    line("tomatoes-fresh", 4, "pound"),
+    line("garlic", 0.1, "pound"),
+    line("kosher-salt", 0.04, "pound"),
+  ]),
+  template("herb-roasted-chicken", "Herb-roasted chicken", "roasted_meat", { value: 12, unit: "serving" }, [
+    line("chicken-thigh-bone-in", 8, "pound"),
+    line("olive-oil", 0.125, "gallon"),
+    line("garlic", 0.15, "pound"),
+    line("kosher-salt", 0.14, "pound"),
+    line("rosemary-dried", 0.2, "ounce"),
+    line("thyme-dried", 0.2, "ounce"),
+  ]),
+  template("baked-ziti", "Baked ziti", "casserole", { value: 12, unit: "serving" }, [
+    line("pasta-ziti", 3, "pound"),
+    line("tomatoes-crushed-canned", 4, "pound"),
+    line("mozzarella-shredded", 2, "pound"),
+    line("parmesan-grated", 0.5, "pound"),
+    line("eggs-whole", 2, "each"),
+    line("milk-whole", 0.25, "gallon"),
+    line("garlic", 0.15, "pound"),
+    line("kosher-salt", 0.08, "pound"),
+  ]),
+  template("mashed-potatoes", "Mashed potatoes", "potato_side", { value: 12, unit: "serving" }, [
+    line("potatoes-russet", 5, "pound"),
+    line("butter-unsalted", 0.75, "pound"),
+    line("milk-whole", 0.1875, "gallon"),
+    line("sour-cream", 0.75, "pound"),
+    line("kosher-salt", 0.08, "pound"),
+  ]),
+  template("lemon-green-beans", "Lemon green beans", "vegetable_side", { value: 12, unit: "serving" }, [
+    line("green-beans", 4.5, "pound"),
+    line("olive-oil", 0.08, "gallon"),
+    line("garlic", 0.1, "pound"),
+    line("kosher-salt", 0.05, "pound"),
+  ]),
+  template("mixed-salad", "Mixed salad", "salad", { value: 12, unit: "serving" }, [
+    line("lettuce-mixed", 3, "pound"),
+    line("vegetables-assorted", 2, "pound"),
+  ], [{ recipeId: "vinaigrette", batchesPerBaseYield: 1 }]),
+  template("vinaigrette", "Vinaigrette", "dressing", { value: 1, unit: "batch" }, [
+    line("olive-oil", 0.05, "gallon"),
+    line("vinegar", 0.05, "gallon"),
+    line("kosher-salt", 0.01, "pound"),
+  ]),
+  template("dinner-rolls", "Dinner rolls", "yeast_bread", { value: 24, unit: "piece" }, [
+    line("flour-bread", 2, "pound"),
+    line("butter-unsalted", 0.25, "pound"),
+    line("eggs-whole", 1, "each"),
+    line("sugar-granulated", 0.125, "pound"),
+    line("kosher-salt", 0.05, "pound"),
+  ]),
+  template("chicken-tenders", "Chicken tenders", "fried_meat", { value: 16, unit: "serving" }, [
+    line("chicken-tenders", 4, "pound"),
+    line("buttermilk", 0.5, "gallon"),
+    line("flour-all-purpose", 1.5, "pound"),
+    line("neutral-oil", 1, "gallon"),
+    line("eggs-whole", 4, "each"),
+    line("kosher-salt", 0.05, "pound"),
+  ]),
+  template("mac-and-cheese", "Mac and cheese", "macaroni_and_cheese", { value: 16, unit: "serving" }, [
+    line("macaroni", 3, "pound"),
+    line("cheddar-shredded", 2.5, "pound"),
+    line("cream-cheese", 0.5, "pound"),
+    line("milk-whole", 0.5, "gallon"),
+    line("eggs-whole", 2, "each"),
+    line("kosher-salt", 0.05, "pound"),
+  ]),
+  template("fruit-cups", "Fruit cups", "fruit_service", { value: 16, unit: "serving" }, [
+    line("fruit-assorted", 8, "pound"),
+  ]),
+  template("brownie-bites", "Brownie bites", "brownies", { value: 120, unit: "piece" }, [
+    line("butter-unsalted", 2, "pound"),
+    line("eggs-whole", 12, "each"),
+    line("flour-all-purpose", 3, "pound"),
+    line("sugar-granulated", 5, "pound"),
+    line("kosher-salt", 0.05, "pound"),
+  ]),
+  template("cookies", "Cookies", "cookies", { value: 180, unit: "piece" }, [
+    line("butter-unsalted", 3, "pound"),
+    line("eggs-whole", 12, "each"),
+    line("flour-all-purpose", 5, "pound"),
+    line("sugar-granulated", 4, "pound"),
+    line("sugar-brown", 3, "pound"),
+    line("kosher-salt", 0.05, "pound"),
+  ]),
+  template("mini-cupcakes", "Mini cupcakes", "cupcakes", { value: 120, unit: "piece" }, [
+    line("butter-unsalted", 1.5, "pound"),
+    line("eggs-whole", 12, "each"),
+    line("milk-whole", 0.5, "gallon"),
+    line("flour-all-purpose", 4, "pound"),
+    line("sugar-granulated", 5, "pound"),
+    line("kosher-salt", 0.04, "pound"),
+  ], [{ recipeId: "buttercream", batchesPerBaseYield: 1 }]),
+  template("buttercream", "Buttercream", "buttercream", { value: 1, unit: "batch" }, [
+    line("butter-unsalted", 2, "pound"),
+    line("sugar-powdered", 6, "pound"),
+    line("cream-heavy", 0.5, "quart"),
+  ]),
+  template("popcorn", "Popcorn", "popcorn", { value: 100, unit: "serving" }, [
+    line("popcorn-kernels", 4, "pound"),
+    line("butter-salted", 1, "pound"),
+    line("neutral-oil", 0.25, "gallon"),
+    line("kosher-salt", 0.04, "pound"),
+  ]),
+];
+
+export function getCuratedRecipeTemplate(templateId: string): RecipeTemplate | null {
+  return CURATED_RECIPE_TEMPLATES.find((candidate) => candidate.templateId === templateId) ?? null;
+}
+
+function applyCuratedRecipeTemplates(input: RecipeManifestInput): RecipeManifestInput {
+  const recipes = input.recipes.map((recipe) => {
+    if (!recipe.templateId) {
+      return recipe;
+    }
+    const selectedTemplate = getCuratedRecipeTemplate(recipe.templateId);
+    if (!selectedTemplate) {
+      return recipe;
+    }
+    return RecipeDefinitionSchema.parse({
+      ...recipe,
+      name: recipe.name || selectedTemplate.canonicalName,
+      category: selectedTemplate.category,
+      provenance: selectedTemplate.provenance,
+      confidence: selectedTemplate.confidence,
+      baseYield: selectedTemplate.baseYield,
+      ingredients: selectedTemplate.ingredients,
+      components: selectedTemplate.components,
+      notes: recipe.notes ?? selectedTemplate.sourceLabel,
+    });
+  });
+  return RecipeManifestInputSchema.parse({ ...input, recipes });
+}
+
+function templateRecipe(recipeId: string, name: string, templateId = recipeId): RecipeDefinition {
+  return RecipeDefinitionSchema.parse({
+    recipeId,
+    name,
+    templateId,
+    category: "custom",
+    provenance: { type: "generated", label: "SmartCart template reference" },
+    confidence: "medium",
+    baseYield: { value: 1, unit: "serving" },
+    ingredients: [],
+    components: [],
+    notes: "Uses a SmartCart curated baseline template.",
+  });
+}
+
+export const calibratedWeddingRecipeManifestInput: RecipeManifestInput = RecipeManifestInputSchema.parse({
+  ...validWeddingRecipeManifestInput,
+  planningMetadata: {
+    planId: "calibrated-wedding-menu",
+    title: "Calibrated Wedding Buffet",
+    eventType: "wedding",
+  },
+  recipes: [
+    templateRecipe("grazing-table", "Cheese, crackers, fruit, and vegetables"),
+    templateRecipe("hummus", "Hummus"),
+    templateRecipe("spinach-artichoke-dip", "Spinach-artichoke dip"),
+    templateRecipe("barbecue-meatballs", "Barbecue meatballs"),
+    templateRecipe("barbecue-sauce", "Barbecue sauce"),
+    templateRecipe("caprese-skewers", "Caprese skewers"),
+    templateRecipe("mini-chicken-quesadillas", "Mini chicken quesadillas"),
+    templateRecipe("salsa", "Salsa"),
+    templateRecipe("herb-roasted-chicken", "Herb-roasted chicken"),
+    templateRecipe("baked-ziti", "Baked ziti"),
+    templateRecipe("mashed-potatoes", "Mashed potatoes"),
+    templateRecipe("lemon-green-beans", "Lemon green beans"),
+    templateRecipe("mixed-salad", "Mixed salad"),
+    templateRecipe("vinaigrette", "Vinaigrette"),
+    templateRecipe("dinner-rolls", "Dinner rolls"),
+    templateRecipe("chicken-tenders", "Chicken tenders"),
+    templateRecipe("mac-and-cheese", "Mac and cheese"),
+    templateRecipe("fruit-cups", "Fruit cups"),
+    templateRecipe("brownie-bites", "Brownie bites"),
+    templateRecipe("cookies", "Cookies"),
+    templateRecipe("mini-cupcakes", "Mini cupcakes"),
+    templateRecipe("buttercream", "Buttercream"),
+    templateRecipe("popcorn", "Popcorn"),
+  ],
+});
+
+export const calibratedWeddingExpectedSharedTotals = {
+  "butter-unsalted": { value: 13.770833, unit: "pound" },
+  "butter-salted": { value: 1, unit: "pound" },
+  "eggs-whole": { value: 57.133333, unit: "each" },
+  "milk-whole": { value: 2.703125, unit: "gallon" },
+  buttermilk: { value: 0.5, unit: "gallon" },
+  "sour-cream": { value: 6.770833, unit: "pound" },
+  "cream-cheese": { value: 2.5, unit: "pound" },
+  "flour-all-purpose": { value: 14.05, unit: "pound" },
+  "flour-bread": { value: 11.666667, unit: "pound" },
+  "sugar-granulated": { value: 15.004167, unit: "pound" },
+  "sugar-brown": { value: 3.55, unit: "pound" },
+  "sugar-powdered": { value: 6, unit: "pound" },
+  "neutral-oil": { value: 1.25, unit: "gallon" },
+  "olive-oil": { value: 1.694167, unit: "gallon" },
+  garlic: { value: 2.029166, unit: "pound" },
+  "kosher-salt": { value: 2.667834, unit: "pound" },
+} as const;

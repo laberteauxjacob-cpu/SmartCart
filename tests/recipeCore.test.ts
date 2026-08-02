@@ -1,14 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   badWeddingRecipeManifestInput,
+  calibratedWeddingExpectedSharedTotals,
+  calibratedWeddingRecipeManifestInput,
   calculateDishDemand,
   calculatePackageCoverage,
   calculateRecipeManifest,
+  canonicalIngredientId,
   convertQuantity,
   hashRecipeManifestInput,
+  normalizeRecipeCategory,
   parsePackageDescriptor,
   partitionManifestRequirements,
   RecipeManifestInputSchema,
+  structuralWeddingRecipeManifestInput,
   validWeddingExpectedSharedTotals,
   validWeddingRecipeManifestInput,
   type ConsolidatedIngredientRequirement,
@@ -135,12 +140,24 @@ describe("recipe quantity core", () => {
     expect(bad.auditIssues.some((issue) => /buttercream.*liquid/i.test(issue.message))).toBe(true);
 
     const cycle = cloneInput(validWeddingRecipeManifestInput);
-    cycle.dishes = [{ ...cycle.dishes[0]!, recipeId: "cycle-a" }];
+    cycle.dishes = [
+      {
+        dishId: "cycle-a-dish",
+        name: "Cycle A",
+        recipeId: "cycle-a",
+        demand: {
+          mode: "fixed",
+          target: { value: 1, unit: "batch" },
+          roundingPolicy: "none",
+        },
+        required: true,
+      },
+    ];
     cycle.recipes = [
       {
         recipeId: "cycle-a",
         name: "Cycle A",
-        category: "sauces",
+        category: "sauce",
         provenance: { type: "curated", label: "test" },
         confidence: "high",
         baseYield: { value: 1, unit: "batch" },
@@ -150,7 +167,7 @@ describe("recipe quantity core", () => {
       {
         recipeId: "cycle-b",
         name: "Cycle B",
-        category: "sauces",
+        category: "sauce",
         provenance: { type: "curated", label: "test" },
         confidence: "high",
         baseYield: { value: 1, unit: "batch" },
@@ -229,6 +246,394 @@ describe("recipe quantity core", () => {
     expect(partitionManifestRequirements(Array.from({ length: 70 }, (_, index) => `req-${index}`)).map(
       (batch) => batch.requirementIds.length,
     )).toEqual([25, 25, 20]);
+  });
+
+  it("canonicalizes category aliases and ingredient aliases before consolidation", () => {
+    expect(normalizeRecipeCategory("brownie_bites")).toBe("brownies");
+    expect(normalizeRecipeCategory("roasted chicken")).toBe("roasted_meat");
+    expect(normalizeRecipeCategory("frosting")).toBe("buttercream");
+    expect(normalizeRecipeCategory("chef special")).toBe("custom");
+    expect(canonicalIngredientId("eggs")).toBe("eggs-whole");
+    expect(canonicalIngredientId("whole eggs")).toBe("eggs-whole");
+    expect(canonicalIngredientId("AP flour")).toBe("flour-all-purpose");
+
+    const aliasInput = cloneInput(validWeddingRecipeManifestInput);
+    aliasInput.serviceGroups = [];
+    aliasInput.dishes = [
+      {
+        dishId: "alias-brownies",
+        name: "Alias brownies",
+        recipeId: "alias-brownies",
+        demand: {
+          mode: "fixed",
+          target: { value: 12, unit: "piece" },
+          roundingPolicy: "none",
+        },
+        required: true,
+      },
+    ];
+    aliasInput.recipes = [
+      {
+        recipeId: "alias-brownies",
+        name: "Alias brownies",
+        category: "brownie" as any,
+        provenance: { type: "generated", label: "test" },
+        confidence: "medium",
+        baseYield: { value: 12, unit: "piece" },
+        ingredients: [
+          { ingredientId: "eggs", quantity: { value: 2, unit: "each" }, required: true },
+          { ingredientId: "unsalted butter", quantity: { value: 1, unit: "pound" }, required: true },
+          { ingredientId: "white sugar", quantity: { value: 1, unit: "pound" }, required: true },
+          { ingredientId: "AP flour", quantity: { value: 1, unit: "pound" }, required: true },
+        ],
+        components: [],
+      },
+    ];
+
+    const manifest = calculateRecipeManifest(aliasInput);
+    expect(manifest.auditStatus).toBe("passed");
+    expect(manifest.ingredientRequirements.map((requirement) => requirement.ingredientId).sort())
+      .toEqual(["butter-unsalted", "eggs-whole", "flour-all-purpose", "sugar-granulated"]);
+  });
+
+  it("blocks built-in custom overrides, custom prefix violations, and unknown generated large ingredients", () => {
+    const collision = cloneInput(validWeddingRecipeManifestInput);
+    collision.customIngredients = [
+      {
+        ingredientId: "butter-unsalted",
+        displayName: "Fake unsalted butter",
+        aliases: [],
+        dimension: "mass",
+        form: null,
+        preparation: null,
+        substitutionGroup: null,
+        densityReference: null,
+        preferredSearchQuery: "fake butter",
+        shoppingUnit: "pound",
+        packagePreference: "",
+        ambiguousMergeOf: [],
+      },
+      {
+        ingredientId: "guest-special",
+        displayName: "Guest special",
+        aliases: [],
+        dimension: "mass",
+        form: null,
+        preparation: null,
+        substitutionGroup: null,
+        densityReference: null,
+        preferredSearchQuery: "guest special",
+        shoppingUnit: "pound",
+        packagePreference: "",
+        ambiguousMergeOf: [],
+      },
+    ];
+    const collisionCodes = calculateRecipeManifest(collision).auditIssues.map((issue) => issue.code);
+    expect(collisionCodes).toContain("BUILTIN_INGREDIENT_OVERRIDE");
+    expect(collisionCodes).toContain("CUSTOM_INGREDIENT_PREFIX_REQUIRED");
+
+    const unknown = cloneInput(validWeddingRecipeManifestInput);
+    unknown.dishes = [
+      {
+        dishId: "large-generated",
+        name: "Large generated",
+        recipeId: "large-generated",
+        demand: {
+          mode: "fixed",
+          target: { value: 80, unit: "serving" },
+          roundingPolicy: "none",
+        },
+        required: true,
+      },
+    ];
+    unknown.recipes = [
+      {
+        recipeId: "large-generated",
+        name: "Large generated",
+        category: "custom",
+        provenance: { type: "generated", label: "test" },
+        confidence: "medium",
+        baseYield: { value: 80, unit: "serving" },
+        ingredients: [
+          { ingredientId: "mystery-eggs", quantity: { value: 10, unit: "each" }, required: true },
+        ],
+        components: [],
+      },
+    ];
+    const unknownManifest = calculateRecipeManifest(unknown);
+    expect(unknownManifest.auditStatus).toBe("blocked");
+    expect(unknownManifest.auditIssues.map((issue) => issue.code)).toContain(
+      "UNKNOWN_GENERATED_INGREDIENT",
+    );
+  });
+
+  it("blocks duplicate structural IDs, unknown references, and incompatible yield units", () => {
+    const invalid = cloneInput(validWeddingRecipeManifestInput);
+    invalid.audienceSegments = [
+      { segmentId: "adults", label: "Adults A", count: 10, servingMultiplier: 1 },
+      { segmentId: "adults", label: "Adults B", count: 10, servingMultiplier: 1 },
+    ];
+    invalid.serviceGroups = [
+      {
+        groupId: "mains",
+        label: "Mains A",
+        audienceSegmentIds: ["missing-segment"],
+        servingsPerGuestEquivalent: 1,
+        bufferPercent: 0,
+      },
+      {
+        groupId: "mains",
+        label: "Mains B",
+        audienceSegmentIds: ["adults"],
+        servingsPerGuestEquivalent: 1,
+        bufferPercent: 0,
+      },
+    ];
+    invalid.dishes = [
+      {
+        dishId: "dish-a",
+        name: "Dish A",
+        recipeId: "recipe-a",
+        demand: {
+          mode: "shared_service_group",
+          groupId: "missing-group",
+          shareWithinGroup: 1,
+          roundingPolicy: "ceil",
+        },
+        required: true,
+      },
+      {
+        dishId: "dish-a",
+        name: "Dish A duplicate",
+        recipeId: "recipe-a",
+        demand: {
+          mode: "fixed",
+          target: { value: 12, unit: "piece" },
+          roundingPolicy: "none",
+        },
+        required: true,
+      },
+    ];
+    invalid.recipes = [
+      {
+        recipeId: "recipe-a",
+        name: "Recipe A",
+        category: "appetizer",
+        provenance: { type: "generated", label: "test" },
+        confidence: "medium",
+        baseYield: { value: 12, unit: "serving" },
+        ingredients: [{ ingredientId: "eggs-whole", quantity: { value: 2, unit: "each" }, required: true }],
+        components: [{ recipeId: "missing-component", batchesPerBaseYield: 1 }],
+      },
+      {
+        recipeId: "recipe-a",
+        name: "Recipe A duplicate",
+        category: "appetizer",
+        provenance: { type: "generated", label: "test" },
+        confidence: "medium",
+        baseYield: { value: 12, unit: "serving" },
+        ingredients: [{ ingredientId: "eggs-whole", quantity: { value: 2, unit: "each" }, required: true }],
+        components: [],
+      },
+    ];
+    const codes = calculateRecipeManifest(invalid).auditIssues.map((issue) => issue.code);
+    expect(codes).toContain("DUPLICATE_AUDIENCE_SEGMENT_ID");
+    expect(codes).toContain("DUPLICATE_SERVICE_GROUP_ID");
+    expect(codes).toContain("DUPLICATE_DISH_ID");
+    expect(codes).toContain("DUPLICATE_RECIPE_ID");
+    expect(codes).toContain("UNKNOWN_AUDIENCE_SEGMENT_REFERENCE");
+    expect(codes).toContain("UNKNOWN_SERVICE_GROUP_REFERENCE");
+    expect(codes).toContain("UNKNOWN_COMPONENT_RECIPE");
+    expect(codes).toContain("YIELD_UNIT_MISMATCH");
+  });
+
+  it("keeps separate dish usage scale factors when two dishes share one recipe", () => {
+    const shared = cloneInput(validWeddingRecipeManifestInput);
+    shared.dishes = [
+      {
+        dishId: "small-cookies",
+        name: "Small cookies",
+        recipeId: "cookies",
+        demand: { mode: "fixed", target: { value: 90, unit: "piece" }, roundingPolicy: "none" },
+        required: true,
+      },
+      {
+        dishId: "large-cookies",
+        name: "Large cookies",
+        recipeId: "cookies",
+        demand: { mode: "fixed", target: { value: 180, unit: "piece" }, roundingPolicy: "none" },
+        required: true,
+      },
+    ];
+    shared.recipes = [
+      {
+        recipeId: "cookies",
+        name: "Cookies",
+        category: "cookies",
+        provenance: { type: "curated", label: "test" },
+        confidence: "high",
+        baseYield: { value: 180, unit: "piece" },
+        ingredients: [{ ingredientId: "eggs-whole", quantity: { value: 12, unit: "each" }, required: true }],
+        components: [],
+      },
+    ];
+    const manifest = calculateRecipeManifest(shared);
+    expect(manifest.recipeUsages).toEqual([
+      expect.objectContaining({ dishId: "small-cookies", recipeId: "cookies", scaleFactor: 0.5 }),
+      expect.objectContaining({ dishId: "large-cookies", recipeId: "cookies", scaleFactor: 1 }),
+    ]);
+    expect(manifest.dishScaleFactors).toMatchObject({
+      "small-cookies": 0.5,
+      "large-cookies": 1,
+    });
+    expect(manifest.recipeScaleFactors.cookies).toBe(0.5);
+  });
+
+  it("enforces density provenance consistently", () => {
+    const densityInput = cloneInput(validWeddingRecipeManifestInput);
+    densityInput.serviceGroups = [];
+    densityInput.customIngredients = [
+      {
+        ingredientId: "custom:jam",
+        displayName: "Jam",
+        aliases: [],
+        dimension: "mass",
+        form: null,
+        preparation: null,
+        substitutionGroup: null,
+        densityReference: "user supplied",
+        preferredSearchQuery: "jam",
+        shoppingUnit: "pound",
+        packagePreference: "",
+        ambiguousMergeOf: [],
+      },
+    ];
+    densityInput.dishes = [
+      {
+        dishId: "jam",
+        name: "Jam",
+        recipeId: "jam",
+        demand: { mode: "fixed", target: { value: 1, unit: "batch" }, roundingPolicy: "none" },
+        required: true,
+      },
+    ];
+    densityInput.recipes = [
+      {
+        recipeId: "jam",
+        name: "Jam",
+        category: "custom",
+        provenance: { type: "user_provided", label: "test" },
+        confidence: "medium",
+        baseYield: { value: 1, unit: "batch" },
+        ingredients: [{ ingredientId: "custom:jam", quantity: { value: 2, unit: "cup" }, required: true }],
+        components: [],
+      },
+    ];
+
+    const generated = cloneInput(densityInput);
+    generated.densityRegistry = [
+      {
+        ingredientId: "custom:jam",
+        gramsPerMilliliter: 1.35,
+        reference: "model guess",
+        source: "generated",
+      },
+    ];
+    expect(calculateRecipeManifest(generated).auditIssues.map((issue) => issue.code)).toContain(
+      "DENSITY_REQUIRED",
+    );
+
+    const userProvided = cloneInput(densityInput);
+    userProvided.densityRegistry = [
+      {
+        ingredientId: "custom:jam",
+        gramsPerMilliliter: 1.35,
+        reference: "owner-provided jar label conversion",
+        source: "user_provided",
+      },
+    ];
+    const userManifest = calculateRecipeManifest(userProvided);
+    expect(userManifest.auditStatus).toBe("review_required");
+    expect(userManifest.auditIssues.some((issue) => /User-provided density/i.test(issue.message))).toBe(true);
+    expect(userManifest.ingredientRequirements[0]?.remainingQuantity.unit).toBe("gram");
+
+    const override = cloneInput(validWeddingRecipeManifestInput);
+    override.densityRegistry = [
+      {
+        ingredientId: "butter-unsalted",
+        gramsPerMilliliter: 5,
+        reference: "should not override",
+        source: "user_provided",
+      },
+    ];
+    const overrideManifest = calculateRecipeManifest(override);
+    expect(overrideManifest.auditIssues.map((issue) => issue.code)).toContain("DUPLICATE_DENSITY_ENTRY");
+    expect(overrideManifest.densityRegistry.find((entry) => entry.ingredientId === "butter-unsalted"))
+      .toMatchObject({ gramsPerMilliliter: 0.959, source: "built_in" });
+  });
+
+  it("keeps the structural fixture deterministic and validates the calibrated wedding fixture", () => {
+    const structural = calculateRecipeManifest(structuralWeddingRecipeManifestInput);
+    const structuralRepeat = calculateRecipeManifest(structuralWeddingRecipeManifestInput);
+    const calibrated = calculateRecipeManifest(calibratedWeddingRecipeManifestInput);
+
+    expect(structural.sourceHash).toBe(structuralRepeat.sourceHash);
+    expect(calibrated.auditStatus).toBe("passed");
+    expect(calibrated.guestEquivalents).toBe(92);
+    expect(calibrated.internalSearchBatchPlan.map((batch) => batch.requirementIds.length)).toEqual([
+      25,
+      22,
+    ]);
+    expect(calibrated.ingredientRequirements.length).toBe(47);
+    expect(calibrated.perServingPlausibility.every((entry) => entry.issueCodes.length === 0)).toBe(true);
+
+    const byIngredient = new Map(
+      calibrated.ingredientRequirements.map((requirement) => [requirement.ingredientId, requirement]),
+    );
+    for (const [ingredientId, expected] of Object.entries(calibratedWeddingExpectedSharedTotals)) {
+      const requirement = byIngredient.get(ingredientId);
+      expect(requirement, ingredientId).toBeTruthy();
+      expect(amountFor(requirement!, expected.unit)).toBeCloseTo(expected.value, 5);
+    }
+    expect(amountFor(byIngredient.get("butter-unsalted")!, "pound")).toBeLessThan(
+      validWeddingExpectedSharedTotals["butter-unsalted"].value,
+    );
+    expect(amountFor(byIngredient.get("flour-all-purpose")!, "pound")).toBeLessThan(
+      validWeddingExpectedSharedTotals["flour-all-purpose"].value,
+    );
+    expect(amountFor(byIngredient.get("sugar-powdered")!, "pound")).toBeLessThan(
+      validWeddingExpectedSharedTotals["sugar-powdered"].value,
+    );
+  });
+
+  it("fails calibrated-style recipes when broad plausibility bands are inflated", () => {
+    const inflated = cloneInput(calibratedWeddingRecipeManifestInput);
+    inflated.recipes = inflated.recipes.map((recipe) =>
+      recipe.recipeId === "brownie-bites"
+        ? {
+            recipeId: "brownie-bites",
+            name: "Inflated brownie bites",
+            category: "brownie_bites" as any,
+            provenance: { type: "generated", label: "test" },
+            confidence: "medium",
+            baseYield: { value: 120, unit: "piece" },
+            ingredients: [
+              { ingredientId: "eggs", quantity: { value: 60, unit: "each" }, required: true },
+              { ingredientId: "unsalted butter", quantity: { value: 20, unit: "pound" }, required: true },
+              { ingredientId: "AP flour", quantity: { value: 30, unit: "pound" }, required: true },
+              { ingredientId: "white sugar", quantity: { value: 30, unit: "pound" }, required: true },
+            ],
+            components: [],
+          }
+        : recipe,
+    );
+    const manifest = calculateRecipeManifest(inflated);
+    const messages = manifest.auditIssues.map((issue) => issue.message).join("\n");
+    expect(manifest.auditStatus).toBe("blocked");
+    expect(messages).toMatch(/eggs per piece/i);
+    expect(messages).toMatch(/butter per piece/i);
+    expect(messages).toMatch(/flour per piece/i);
+    expect(messages).toMatch(/sugar per piece/i);
   });
 });
 
@@ -324,5 +729,27 @@ describe("package descriptors and coverage", () => {
     );
     expect(review.coverageStatus).toBe("review_required");
     expect(review.issues[0]?.code).toBe("VARIABLE_WEIGHT_REVIEW_REQUIRED");
+  });
+
+  it("uses authoritative density context for package coverage conversions", () => {
+    const descriptor = parsePackageDescriptor("2 cup").descriptor!;
+    const requirement = requirementFor("custom:jam", { value: 600, unit: "gram" });
+
+    const withoutDensity = calculatePackageCoverage(requirement, descriptor);
+    expect(withoutDensity.coverageStatus).toBe("blocked");
+    expect(withoutDensity.issues.map((issue) => issue.code)).toContain("PACKAGE_DIMENSION_MISMATCH");
+
+    const withDensity = calculatePackageCoverage(requirement, descriptor, {
+      densityRegistry: [
+        {
+          ingredientId: "custom:jam",
+          gramsPerMilliliter: 1.35,
+          reference: "owner-provided jar label conversion",
+          source: "user_provided",
+        },
+      ],
+    });
+    expect(withDensity.coverageStatus).toBe("covered");
+    expect(withDensity.packageCount).toBe(1);
   });
 });

@@ -10,15 +10,18 @@ import type { SmartCartConfig } from "../apps/server/src/config.js";
 import type { ResponsesStepResult, ValidatedToolOutputForOpenAI } from "../apps/server/src/openai/openaiResponsesClient.js";
 import {
   ConversationStore,
+  type ConversationSession,
   expandRecipeManifestBatchSearchInput,
   recordRecipeManifestBatchSearch,
   recordRecipeManifestOutput,
   registerCandidate,
 } from "../apps/server/src/sessions/conversationStore.js";
 import {
+  badWeddingRecipeManifestInput,
   calculateRecipeManifest,
   RecipeManifestOutputSchema,
   validWeddingRecipeManifestInput,
+  type RecipeManifestOutput,
 } from "@smartcart/recipe-core";
 
 const testConfig: SmartCartConfig = {
@@ -60,6 +63,90 @@ class FakeRecipeManifestClient {
       outputItems: [],
       assistantText: "Recipe quantities are calculated.",
       toolCalls: [],
+      cartProposal: null,
+    };
+  }
+}
+
+class RepeatedBlockedManifestClient {
+  public calls = 0;
+
+  public async runUserMessage(
+    turnId: string,
+    _message: string,
+    _previousResponseId: string | null,
+  ): Promise<ResponsesStepResult> {
+    return this.makeToolResult(turnId, "resp-repeat-0");
+  }
+
+  public async runToolOutputs(
+    turnId: string,
+    _previousResponseId: string,
+    _outputs: ValidatedToolOutputForOpenAI[],
+  ): Promise<ResponsesStepResult> {
+    this.calls += 1;
+    return this.makeToolResult(turnId, `resp-repeat-${this.calls}`);
+  }
+
+  private makeToolResult(turnId: string, responseId: string): ResponsesStepResult {
+    return {
+      responseId,
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [
+        {
+          callId: `call-${responseId}`,
+          toolName: "calculate_recipe_manifest",
+          arguments: badWeddingRecipeManifestInput as unknown as Record<string, unknown>,
+          turnId,
+          openAIResponseId: responseId,
+        },
+      ],
+      cartProposal: null,
+    };
+  }
+}
+
+class RevisionLimitManifestClient {
+  public calls = 0;
+
+  public async runUserMessage(
+    turnId: string,
+    _message: string,
+    _previousResponseId: string | null,
+  ): Promise<ResponsesStepResult> {
+    return this.makeToolResult(turnId, "resp-limit-0", 0);
+  }
+
+  public async runToolOutputs(
+    turnId: string,
+    _previousResponseId: string,
+    _outputs: ValidatedToolOutputForOpenAI[],
+  ): Promise<ResponsesStepResult> {
+    this.calls += 1;
+    return this.makeToolResult(turnId, `resp-limit-${this.calls}`, this.calls);
+  }
+
+  private makeToolResult(turnId: string, responseId: string, revision: number): ResponsesStepResult {
+    return {
+      responseId,
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [
+        {
+          callId: `call-${responseId}`,
+          toolName: "calculate_recipe_manifest",
+          arguments: {
+            ...badWeddingRecipeManifestInput,
+            planningMetadata: {
+              ...badWeddingRecipeManifestInput.planningMetadata,
+              planId: `bad-wedding-${revision}`,
+            },
+          } as unknown as Record<string, unknown>,
+          turnId,
+          openAIResponseId: responseId,
+        },
+      ],
       cartProposal: null,
     };
   }
@@ -122,6 +209,30 @@ function completeBatchOutput(requirementIds: string[]) {
   };
 }
 
+function registerRecipeCandidate(
+  session: ConversationSession,
+  manifest: RecipeManifestOutput,
+  requirementId: string,
+  product: ProductCandidate,
+): void {
+  const existing = session.recipeManifest?.candidateCoverageState[requirementId];
+  session.recipeManifest!.candidateCoverageState[requirementId] = {
+    manifestId: manifest.manifestId,
+    requirementId,
+    batchId: "batch-test",
+    requestId: requirementId,
+    candidateIds: [...new Set([...(existing?.candidateIds ?? []), product.candidateId])],
+    observedAt: new Date().toISOString(),
+    resultStatus: "complete",
+    selectedCandidateId: existing?.selectedCandidateId ?? null,
+  };
+  registerCandidate(session, product, product.title, new Date(), {
+    manifestId: manifest.manifestId,
+    requirementId,
+    originatingRequestId: requirementId,
+  });
+}
+
 describe("recipe manifest tool and registry", () => {
   it("executes calculate_recipe_manifest internally with no Walmart operation", async () => {
     const fakeClient = new FakeRecipeManifestClient();
@@ -140,6 +251,36 @@ describe("recipe manifest tool and registry", () => {
     expect(output.zeroWriteActions).toBe(true);
     expect(output.checkoutInvoked).toBe(false);
     expect(output.auditStatus).toBe("passed");
+  });
+
+  it("stops repeated blocked recipe manifests without looping indefinitely", async () => {
+    const fakeClient = new RepeatedBlockedManifestClient();
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => fakeClient,
+    });
+
+    const response = await agent.chat({
+      message: "Plan a broken wedding buffet.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("error");
+    expect(response.errorCode).toBe("RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT");
+  });
+
+  it("stops internal recipe manifest revisions at the configured limit", async () => {
+    const fakeClient = new RevisionLimitManifestClient();
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => fakeClient,
+    });
+
+    const response = await agent.chat({
+      message: "Keep revising this broken wedding buffet.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("error");
+    expect(response.errorCode).toBe("RECIPE_MANIFEST_REVISION_LIMIT");
   });
 
   it("expands recipe-manifest batch search from authoritative requirements and rejects stale or blocked manifests", () => {
@@ -263,6 +404,62 @@ describe("recipe manifest tool and registry", () => {
     expect(session.recipeManifest?.searchedRequirementIds).toHaveLength(47);
     expect(session.recipeManifest?.unresolvedRequirementIds).toEqual([]);
   });
+
+  it("populates requirement candidate allowlists from manifest-backed batch results", () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = calculateRecipeManifest(validWeddingRecipeManifestInput);
+    recordRecipeManifestOutput(session, manifest, "turn-a");
+    const requirementId = manifest.internalSearchBatchPlan[0]!.requirementIds[0]!;
+    const product = candidate("cand-allowed", "Allowed product, 16 oz", "16 oz");
+
+    recordRecipeManifestBatchSearch(
+      session,
+      BatchSearchWalmartProductsInputSchema.parse({
+        mode: "recipe_manifest",
+        jobId: "recipe-job",
+        manifestId: manifest.manifestId,
+        requirementIds: [requirementId],
+        requests: [
+          {
+            requestId: requirementId,
+            query: "allowed product",
+            quantityNeededText: "1 pound",
+            preferredPackageText: "16 oz",
+            maximumCandidates: 5,
+            required: true,
+            mealUses: [],
+            manifestId: manifest.manifestId,
+            requirementId,
+          },
+        ],
+        refresh: false,
+      }),
+      {
+        ...completeBatchOutput([requirementId]),
+        results: [
+          {
+            ...completeBatchOutput([requirementId]).results[0]!,
+            candidates: [
+              {
+                ...product,
+                localScore: 10,
+                localScoreExplanation: "test candidate",
+              },
+            ],
+          },
+        ],
+        candidateCount: 1,
+      },
+    );
+
+    expect(session.recipeManifest?.candidateCoverageState[requirementId]).toMatchObject({
+      manifestId: manifest.manifestId,
+      requirementId,
+      candidateIds: ["cand-allowed"],
+      resultStatus: "complete",
+    });
+  });
 });
 
 describe("recipe-backed proposal quantities", () => {
@@ -271,13 +468,16 @@ describe("recipe-backed proposal quantities", () => {
     const session = store.create();
     const manifest = calculateRecipeManifest(validWeddingRecipeManifestInput);
     recordRecipeManifestOutput(session, manifest, "turn-a");
-    registerCandidate(
+    registerRecipeCandidate(
       session,
+      manifest,
+      "req-butter-unsalted",
       candidate("cand-butter16", "Great Value Unsalted Butter, 16 oz Box, 4 Sticks", "16 oz Box, 4 Sticks"),
-      "unsalted butter",
     );
 
     const modelProposal = ModelCartProposalSchema.parse({
+      proposalMode: "recipe_manifest",
+      manifestId: manifest.manifestId,
       summary: "Recipe-backed butter proposal.",
       budget: null,
       items: [
@@ -310,25 +510,138 @@ describe("recipe-backed proposal quantities", () => {
     expect(proposal.quantityAwareWriteRequired).toBe(true);
   });
 
+  it("rejects recipe-backed candidates that are not bound to the exact requirement", () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = calculateRecipeManifest(validWeddingRecipeManifestInput);
+    recordRecipeManifestOutput(session, manifest, "turn-a");
+    registerRecipeCandidate(
+      session,
+      manifest,
+      "req-butter-unsalted",
+      candidate("cand-butter16", "Great Value Unsalted Butter, 16 oz Box, 4 Sticks", "16 oz Box, 4 Sticks"),
+    );
+    registerRecipeCandidate(
+      session,
+      manifest,
+      "req-sugar-granulated",
+      candidate("cand-sugar4lb", "Great Value Granulated Sugar, 4 lb", "4 lb"),
+    );
+    registerCandidate(
+      session,
+      candidate("cand-direct", "Direct candidate, 16 oz", "16 oz"),
+      "direct search",
+    );
+    registerCandidate(
+      session,
+      candidate("cand-othermanifest", "Other manifest candidate, 16 oz", "16 oz"),
+      "other search",
+      new Date(),
+      {
+        manifestId: "manifest-other",
+        requirementId: "req-butter-unsalted",
+        originatingRequestId: "req-butter-unsalted",
+      },
+    );
+
+    const base = {
+      proposalMode: "recipe_manifest" as const,
+      manifestId: manifest.manifestId,
+      summary: "Recipe-backed butter proposal.",
+      budget: null,
+      items: [
+        {
+          requestId: "req-butter-unsalted",
+          requestedItem: "Unsalted butter",
+          manifestId: manifest.manifestId,
+          requirementId: "req-butter-unsalted",
+          candidateId: "cand-butter16",
+          quantity: null,
+          reason: "Matches unsalted butter.",
+          confidence: "high" as const,
+          alternativeCandidateIds: [],
+        },
+      ],
+      estimatedSavingsNotes: [],
+      warnings: [],
+    };
+
+    expect(() =>
+      resolveModelCartProposal(
+        session,
+        ModelCartProposalSchema.parse({
+          ...base,
+          items: [{ ...base.items[0]!, candidateId: "cand-sugar4lb" }],
+        }),
+      ),
+    ).toThrow(/RECIPE_CANDIDATE_NOT_ALLOWED/);
+    expect(() =>
+      resolveModelCartProposal(
+        session,
+        ModelCartProposalSchema.parse({
+          ...base,
+          items: [{ ...base.items[0]!, candidateId: "cand-direct" }],
+        }),
+      ),
+    ).toThrow(/RECIPE_CANDIDATE_NOT_ALLOWED/);
+    expect(() =>
+      resolveModelCartProposal(
+        session,
+        ModelCartProposalSchema.parse({
+          ...base,
+          items: [{ ...base.items[0]!, candidateId: "cand-othermanifest" }],
+        }),
+      ),
+    ).toThrow(/RECIPE_CANDIDATE_MANIFEST_MISMATCH/);
+    expect(() =>
+      resolveModelCartProposal(
+        session,
+        ModelCartProposalSchema.parse({
+          ...base,
+          items: [{ ...base.items[0]!, alternativeCandidateIds: ["cand-sugar4lb"] }],
+        }),
+      ),
+    ).toThrow(/RECIPE_ALTERNATIVE_NOT_ALLOWED/);
+    expect(() =>
+      resolveModelCartProposal(
+        session,
+        ModelCartProposalSchema.parse({
+          ...base,
+          items: [
+            {
+              ...base.items[0]!,
+              manifestId: null,
+              requirementId: null,
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/RECIPE_MANIFEST_REQUIREMENT_MISMATCH|RECIPE_CANDIDATE_MANIFEST_MISMATCH/);
+  });
+
   it("recalculates coverage when a recipe-backed selected candidate changes", () => {
     const store = new ConversationStore();
     const session = store.create();
     const manifest = calculateRecipeManifest(validWeddingRecipeManifestInput);
     recordRecipeManifestOutput(session, manifest, "turn-a");
-    registerCandidate(
+    registerRecipeCandidate(
       session,
+      manifest,
+      "req-butter-unsalted",
       candidate("cand-butter16", "Great Value Unsalted Butter, 16 oz Box, 4 Sticks", "16 oz Box, 4 Sticks"),
-      "unsalted butter",
     );
-    registerCandidate(
+    registerRecipeCandidate(
       session,
+      manifest,
+      "req-butter-unsalted",
       candidate("cand-butter4lb", "Great Value Unsalted Butter, 4 lb", "4 lb"),
-      "unsalted butter",
     );
 
     const proposal = resolveModelCartProposal(
       session,
       ModelCartProposalSchema.parse({
+        proposalMode: "recipe_manifest",
+        manifestId: manifest.manifestId,
         summary: "Recipe-backed butter proposal.",
         budget: null,
         items: [
@@ -362,6 +675,76 @@ describe("recipe-backed proposal quantities", () => {
     expect(edited.items[0]?.quantity).toBe(14);
     expect(edited.items[0]?.calculatedPackageCount).toBe(14);
     expect(edited.items[0]?.totalPurchasedQuantityDisplay).toBe("56 pound");
+  });
+
+  it("re-audits edited recipe proposals and ignores client-supplied eligibility fields", () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = calculateRecipeManifest(validWeddingRecipeManifestInput);
+    recordRecipeManifestOutput(session, manifest, "turn-a");
+    registerRecipeCandidate(
+      session,
+      manifest,
+      "req-butter-unsalted",
+      candidate("cand-butter16", "Great Value Unsalted Butter, 16 oz Box, 4 Sticks", "16 oz Box, 4 Sticks"),
+    );
+
+    const proposal = resolveModelCartProposal(
+      session,
+      ModelCartProposalSchema.parse({
+        proposalMode: "recipe_manifest",
+        manifestId: manifest.manifestId,
+        summary: "Recipe-backed butter proposal.",
+        budget: null,
+        items: [
+          {
+            requestId: "req-butter-unsalted",
+            requestedItem: "Unsalted butter",
+            manifestId: manifest.manifestId,
+            requirementId: "req-butter-unsalted",
+            candidateId: "cand-butter16",
+            quantity: null,
+            reason: "Matches unsalted butter.",
+            confidence: "high",
+            alternativeCandidateIds: [],
+          },
+        ],
+        estimatedSavingsNotes: [],
+        warnings: [],
+      }),
+    );
+    const tampered = resolveEditableCartProposal(session, {
+      ...proposal,
+      approvalEligible: true,
+      quantityAwareWriteRequired: false,
+      approvalBlockingIssues: [],
+      items: [
+        {
+          ...proposal.items[0]!,
+          quantity: 1,
+          calculatedPackageCount: 1,
+          minimumPackageCount: 1,
+          mathematicallyCovered: true,
+          approvalEligible: true,
+          currentWriterSupported: true,
+          quantityAwareWriteRequired: false,
+          approvalBlockingIssues: [],
+        },
+      ],
+    });
+
+    expect(tampered.items[0]?.quantity).toBe(54);
+    expect(tampered.items[0]?.calculatedPackageCount).toBe(54);
+    expect(tampered.approvalEligible).toBe(false);
+    expect(tampered.quantityAwareWriteRequired).toBe(true);
+    expect(tampered.approvalBlockingIssues?.join("\n")).toMatch(/not been searched|missing|Quantity-aware/);
+
+    const duplicated = resolveEditableCartProposal(session, {
+      ...proposal,
+      items: [proposal.items[0]!, proposal.items[0]!],
+    });
+    expect(duplicated.approvalEligible).toBe(false);
+    expect(duplicated.approvalBlockingIssues?.join("\n")).toMatch(/covered more than once/);
   });
 
   it("keeps direct quantity-one proposals on the existing path", () => {

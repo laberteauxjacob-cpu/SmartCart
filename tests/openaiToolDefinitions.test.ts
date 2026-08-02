@@ -52,7 +52,7 @@ function getPresentCartProposalItemProperties(): Record<string, unknown> {
 
 describe("OpenAI tool definition compatibility", () => {
   it("declares the schema revision that live health checks use to detect stale servers", () => {
-    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("recipe-quantity-core-v1");
+    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("recipe-integrity-hardening-v1");
   });
 
   it("exposes the deterministic recipe manifest tool", () => {
@@ -142,8 +142,13 @@ describe("OpenAI tool definition compatibility", () => {
   });
 
   it("keeps model-facing proposal items limited to candidate references", () => {
+    const tool = smartCartToolDefinitions.find(
+      (definition) => definition.name === "present_cart_proposal",
+    );
     const properties = getPresentCartProposalItemProperties();
 
+    expect(tool?.parameters.properties).toHaveProperty("proposalMode");
+    expect(tool?.parameters.properties).toHaveProperty("manifestId");
     expect(Object.keys(properties).sort()).toEqual([
       "alternativeCandidateIds",
       "candidateId",

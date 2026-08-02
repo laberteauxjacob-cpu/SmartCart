@@ -1,4 +1,33 @@
-export const SMARTCART_TOOL_SCHEMA_REVISION = "recipe-quantity-core-v1";
+export const SMARTCART_TOOL_SCHEMA_REVISION = "recipe-integrity-hardening-v1";
+
+const recipeCategoryEnum = [
+  "grazing",
+  "hummus",
+  "cold_dip",
+  "hot_dip",
+  "meatballs",
+  "sauce",
+  "dressing",
+  "appetizer",
+  "roasted_meat",
+  "fried_meat",
+  "casserole",
+  "pasta",
+  "potato_side",
+  "vegetable_side",
+  "salad",
+  "yeast_bread",
+  "quick_bread",
+  "macaroni_and_cheese",
+  "fruit_service",
+  "brownies",
+  "cookies",
+  "cupcakes",
+  "buttercream",
+  "popcorn",
+  "snack",
+  "custom",
+] as const;
 
 const ingredientUnitEnum = [
   "milligram",
@@ -192,7 +221,10 @@ export const smartCartToolDefinitions = [
             properties: {
               recipeId: { type: "string", minLength: 1, maxLength: 120 },
               name: { type: "string", minLength: 1, maxLength: 180 },
-              category: { type: "string", minLength: 1, maxLength: 80 },
+              category: { type: "string", enum: recipeCategoryEnum },
+              templateId: {
+                anyOf: [{ type: "string", minLength: 1, maxLength: 120 }, { type: "null" }],
+              },
               provenance: {
                 type: "object",
                 properties: {
@@ -247,6 +279,7 @@ export const smartCartToolDefinitions = [
               "recipeId",
               "name",
               "category",
+              "templateId",
               "provenance",
               "confidence",
               "baseYield",
@@ -341,8 +374,9 @@ export const smartCartToolDefinitions = [
               ingredientId: { type: "string", minLength: 1, maxLength: 120 },
               gramsPerMilliliter: { type: "number", exclusiveMinimum: 0 },
               reference: { type: "string", minLength: 1, maxLength: 160 },
+              source: { type: "string", enum: ["built_in", "user_provided", "generated"] },
             },
-            required: ["ingredientId", "gramsPerMilliliter", "reference"],
+            required: ["ingredientId", "gramsPerMilliliter", "reference", "source"],
             additionalProperties: false,
           },
         },
@@ -531,6 +565,10 @@ export const smartCartToolDefinitions = [
     parameters: {
       type: "object",
       properties: {
+        proposalMode: { type: "string", enum: ["direct", "recipe_manifest"] },
+        manifestId: {
+          anyOf: [{ type: "string", minLength: 1, maxLength: 120 }, { type: "null" }],
+        },
         summary: { type: "string", minLength: 1, maxLength: 240 },
         budget: { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] },
         items: {
@@ -585,7 +623,15 @@ export const smartCartToolDefinitions = [
           items: { type: "string", maxLength: 240 },
         },
       },
-      required: ["summary", "budget", "items", "estimatedSavingsNotes", "warnings"],
+      required: [
+        "proposalMode",
+        "manifestId",
+        "summary",
+        "budget",
+        "items",
+        "estimatedSavingsNotes",
+        "warnings",
+      ],
       additionalProperties: false,
     },
   },
