@@ -188,12 +188,23 @@ export async function executeWalmartBatchSearch(
 
 export function parseBatchSearchInput(input: unknown): BatchSearchWalmartProductsInput {
   const value = asRecord(input, "Batch search input must be an object.");
+  const mode = value.mode === "recipe_manifest" ? "recipe_manifest" : "direct";
+  const manifestId =
+    typeof value.manifestId === "string" && value.manifestId.trim()
+      ? boundedString(value.manifestId, "manifestId", 1, 120)
+      : null;
+  const requirementIds = Array.isArray(value.requirementIds)
+    ? value.requirementIds.map((entry) => boundedString(entry, "requirementIds", 1, 120)).slice(0, 25)
+    : [];
   const requests = value.requests;
   if (!Array.isArray(requests) || requests.length < 1 || requests.length > 25) {
     throw new Error("Batch search requires 1 to 25 shopping requests.");
   }
   return {
+    mode,
     jobId: boundedString(value.jobId, "jobId", 1, 80),
+    manifestId,
+    requirementIds,
     requests: requests.map(parseBatchSearchRequest),
     refresh: value.refresh === true,
   };
@@ -224,6 +235,14 @@ function parseBatchSearchRequest(input: unknown): BatchSearchWalmartRequest {
     ),
     required: value.required !== false,
     mealUses,
+    manifestId:
+      typeof value.manifestId === "string" && value.manifestId.trim()
+        ? boundedString(value.manifestId, "manifestId", 1, 120)
+        : null,
+    requirementId:
+      typeof value.requirementId === "string" && value.requirementId.trim()
+        ? boundedString(value.requirementId, "requirementId", 1, 120)
+        : null,
   };
 }
 

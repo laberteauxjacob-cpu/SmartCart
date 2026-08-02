@@ -39,7 +39,11 @@ export function normalizeProposalItems(proposal: CartProposal): ApprovedCartPlan
     canonicalProductUrl: item.productUrl,
     quantity: item.quantity,
     unitPrice: roundNullableMoney(item.unitPrice),
-    estimatedLineTotal: roundNullableMoney(item.estimatedLineTotal)
+    estimatedLineTotal: roundNullableMoney(item.estimatedLineTotal),
+    manifestId: item.manifestId,
+    requirementId: item.requirementId,
+    calculatedPackageCount: item.calculatedPackageCount,
+    quantityAwareWriteRequired: item.quantityAwareWriteRequired
   }));
 }
 

@@ -9,5 +9,9 @@
     "tsBuildInfoFile": "dist/tsconfig.tsbuildinfo"
   },
   "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"],
-  "references": [{ "path": "../../packages/contracts" }, { "path": "../../packages/retailer-core" }]
+  "references": [
+    { "path": "../../packages/recipe-core" },
+    { "path": "../../packages/contracts" },
+    { "path": "../../packages/retailer-core" }
+  ]
 }

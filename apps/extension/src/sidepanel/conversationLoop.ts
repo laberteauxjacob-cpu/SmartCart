@@ -50,6 +50,9 @@ export function toolProgressText(toolCall: ToolCall): string {
     const query = String(toolCall.arguments.query ?? "products");
     return `Searching Walmart for ${query}...`;
   }
+  if (toolCall.toolName === "calculate_recipe_manifest") {
+    return "Calculating recipe quantities and consolidating ingredients...";
+  }
   if (toolCall.toolName === "get_visible_product_candidates") {
     const requestedItem = String(toolCall.arguments.requestedItem ?? "products");
     return `Comparing available ${requestedItem}...`;

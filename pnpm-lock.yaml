@@ -78,6 +78,9 @@ importers:
       '@smartcart/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@smartcart/recipe-core':
+        specifier: workspace:*
+        version: link:../../packages/recipe-core
       dotenv:
         specifier: ^17.2.1
         version: 17.4.2
@@ -97,6 +100,18 @@ importers:
 
   packages/contracts:
     dependencies:
+      '@smartcart/recipe-core':
+        specifier: workspace:*
+        version: link:../recipe-core
+      zod:
+        specifier: ^4.0.17
+        version: 4.4.3
+
+  packages/recipe-core:
+    dependencies:
+      decimal.js:
+        specifier: ^10.6.0
+        version: 10.6.0
       zod:
         specifier: ^4.0.17
         version: 4.4.3
