@@ -212,6 +212,16 @@ export function App() {
     return Math.round((proposal.budget - proposal.estimatedSubtotal) * 100) / 100;
   }, [proposal]);
 
+  const proposalBlockedForCurrentWriter = useMemo(
+    () =>
+      proposal
+        ? proposal.approvalEligible === false ||
+          proposal.quantityAwareWriteRequired === true ||
+          proposal.items.some((item) => item.currentWriterSupported === false)
+        : false,
+    [proposal],
+  );
+
   const connectorBuildMismatch = useMemo(() => {
     const diagnostics =
       walmartStatus.connectorDiagnostics ?? connectorTestResult?.connectorDiagnostics;
@@ -556,6 +566,9 @@ export function App() {
           return item;
         }
         const nextItem = { ...item, ...update };
+        if (item.manifestId && update.quantity !== undefined) {
+          nextItem.quantity = Math.max(item.quantity, Number(update.quantity) || item.quantity);
+        }
         const lineTotal =
           nextItem.unitPrice === null
             ? null
@@ -1045,6 +1058,19 @@ export function App() {
               </div>
             </div>
 
+            {proposal.recipePlanSummary ? (
+              <div className="recipe-plan-summary">
+                <span>{proposal.recipePlanSummary.guestEquivalents} guest equivalents</span>
+                <span>{proposal.recipePlanSummary.dishCount} dishes</span>
+                <span>{proposal.recipePlanSummary.recipeCount} recipes</span>
+                <span>{proposal.recipePlanSummary.uniqueIngredientCount} ingredients</span>
+                <span>{proposal.recipePlanSummary.auditStatus}</span>
+                <span>
+                  batches {proposal.recipePlanSummary.requiredSearchBatchSizes.join(", ")}
+                </span>
+              </div>
+            ) : null}
+
             <div className="proposal-items">
               {proposal.items.map((item) => (
                 <article key={item.requestId} className="proposal-item">
@@ -1057,6 +1083,19 @@ export function App() {
                       <span>{item.availability ?? "Availability unknown"}</span>
                       <span>{item.confidence} confidence</span>
                     </div>
+                    {item.manifestId ? (
+                      <div className="coverage-summary">
+                        <span>Required: {item.requiredQuantityDisplay ?? "unknown"}</span>
+                        <span>Quantity: {item.calculatedPackageCount ?? item.quantity}</span>
+                        <span>
+                          Purchased: {item.totalPurchasedQuantityDisplay ?? "unresolved"}
+                        </span>
+                        <span>Coverage: {item.coverageStatus ?? "unknown"}</span>
+                        {item.contributionSummary ? (
+                          <span>Used in: {item.contributionSummary}</span>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
                   <div className="item-controls">
                     <label>
@@ -1066,6 +1105,7 @@ export function App() {
                         min="1"
                         max="99"
                         value={item.quantity}
+                        disabled={Boolean(item.manifestId)}
                         onChange={(event) =>
                           updateProposalItem(item.requestId, {
                             quantity: Math.max(1, Number(event.currentTarget.value) || 1),
@@ -1130,6 +1170,13 @@ export function App() {
               </div>
             ) : null}
 
+            {proposalBlockedForCurrentWriter ? (
+              <div className="proposal-blocker">
+                Quantity-aware recipe proposals can be reviewed here, but Build Walmart Cart is
+                disabled until the quantity-aware writer milestone is complete.
+              </div>
+            ) : null}
+
             <div className="approval-row">
               <button type="button" className="secondary-button" onClick={() => setProposal(null)}>
                 Cancel proposal
@@ -1137,7 +1184,7 @@ export function App() {
               <button
                 type="button"
                 className="primary-button"
-                disabled={busy}
+                disabled={busy || proposalBlockedForCurrentWriter}
                 onClick={buildWalmartCart}
               >
                 {backendHealth.liveWritesEnabled ? "Build Walmart Cart" : "Verify Approved Items"}

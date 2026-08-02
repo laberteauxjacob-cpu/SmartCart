@@ -52,7 +52,18 @@ function getPresentCartProposalItemProperties(): Record<string, unknown> {
 
 describe("OpenAI tool definition compatibility", () => {
   it("declares the schema revision that live health checks use to detect stale servers", () => {
-    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("batch-shopping-v1");
+    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("recipe-quantity-core-v1");
+  });
+
+  it("exposes the deterministic recipe manifest tool", () => {
+    const tool = smartCartToolDefinitions.find(
+      (definition) => definition.name === "calculate_recipe_manifest",
+    );
+
+    expect(tool).toBeTruthy();
+    expect(tool?.description).toContain("Performs no Walmart actions");
+    expect(tool?.parameters.properties).toHaveProperty("audienceSegments");
+    expect(tool?.parameters.properties).toHaveProperty("recipes");
   });
 
   it("exposes the controlled batch Walmart search tool for multi-item shopping", () => {
@@ -64,10 +75,17 @@ describe("OpenAI tool definition compatibility", () => {
     expect(tool).toBeTruthy();
     expect(properties.requests).toMatchObject({
       type: "array",
-      minItems: 1,
+      minItems: 0,
       maxItems: 25,
     });
-    expect(tool?.parameters.required).toEqual(["jobId", "requests", "refresh"]);
+    expect(tool?.parameters.required).toEqual([
+      "mode",
+      "jobId",
+      "manifestId",
+      "requirementIds",
+      "requests",
+      "refresh",
+    ]);
   });
 
   it("contains no unsupported format keywords in any SmartCart tool schema", () => {
@@ -130,11 +148,13 @@ describe("OpenAI tool definition compatibility", () => {
       "alternativeCandidateIds",
       "candidateId",
       "confidence",
+      "manifestId",
       "quantity",
       "reason",
       "requestId",
       "requestedItem",
-    ]);
+      "requirementId",
+    ].sort());
     expect(properties).not.toHaveProperty("productUrl");
     expect(properties).not.toHaveProperty("itemId");
     expect(properties).not.toHaveProperty("title");

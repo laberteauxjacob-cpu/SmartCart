@@ -74,8 +74,13 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     if (!parsed.success) {
       return reply.code(400).send({ error: parsed.error.message });
     }
-    const approvedPlan = agent.approveProposal(parsed.data.conversationId, parsed.data.proposal);
-    return { approvedPlan };
+    try {
+      const approvedPlan = agent.approveProposal(parsed.data.conversationId, parsed.data.proposal);
+      return { approvedPlan };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Proposal is not approval eligible.";
+      return reply.code(400).send({ error: message.slice(0, 240) });
+    }
   });
 
   fastify.post("/api/plans/validate", async (request, reply) => {

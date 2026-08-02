@@ -9,6 +9,11 @@ import type {
   ToolCall,
   WalmartStoreSnapshot,
 } from "@smartcart/contracts";
+import type {
+  BatchSearchWalmartProductsInput,
+  BatchSearchWalmartRequest,
+} from "@smartcart/contracts";
+import type { RecipeManifestOutput } from "@smartcart/recipe-core";
 
 export interface RegisteredCandidate {
   candidateId: string;
@@ -76,6 +81,19 @@ export interface ShoppingJobState {
   updatedAt: string;
 }
 
+export interface ConversationRecipeManifestState {
+  manifestId: string;
+  sourceHash: string;
+  normalizedInputHash: string;
+  output: RecipeManifestOutput;
+  auditStatus: RecipeManifestOutput["auditStatus"];
+  createdAt: string;
+  originatingTurnId: string;
+  searchedRequirementIds: string[];
+  unresolvedRequirementIds: string[];
+  candidateCoverageState: Record<string, unknown>;
+}
+
 export interface ConversationSession {
   id: string;
   activeTurnId: string | null;
@@ -86,6 +104,7 @@ export interface ConversationSession {
   processedToolOutputs: Map<string, ProcessedToolOutput>;
   processedToolOutputBatches: Map<string, ChatResponse>;
   candidates: Map<string, RegisteredCandidate>;
+  recipeManifest?: ConversationRecipeManifestState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
   createdAt: Date;
@@ -118,6 +137,7 @@ export class ConversationStore {
       processedToolOutputs: new Map(),
       processedToolOutputBatches: new Map(),
       candidates: new Map(),
+      recipeManifest: null,
       latestConfirmedStore: null,
       shoppingJob: null,
       createdAt: new Date(),
@@ -258,6 +278,111 @@ export function recordBatchSearchJobOutput(
   };
   session.shoppingJob = state;
   return state;
+}
+
+export function recordRecipeManifestOutput(
+  session: ConversationSession,
+  output: RecipeManifestOutput,
+  originatingTurnId: string,
+  observedAt = new Date(),
+): ConversationRecipeManifestState {
+  const requiredRequirementIds = output.ingredientRequirements
+    .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+    .map((requirement) => requirement.requirementId);
+  const existing =
+    session.recipeManifest?.manifestId === output.manifestId ? session.recipeManifest : null;
+  const searchedRequirementIds = existing?.searchedRequirementIds ?? [];
+  const unresolvedRequirementIds = requiredRequirementIds.filter(
+    (requirementId) => !searchedRequirementIds.includes(requirementId),
+  );
+  const state: ConversationRecipeManifestState = {
+    manifestId: output.manifestId,
+    sourceHash: output.sourceHash,
+    normalizedInputHash: output.normalizedInputHash,
+    output,
+    auditStatus: output.auditStatus,
+    createdAt: existing?.createdAt ?? observedAt.toISOString(),
+    originatingTurnId,
+    searchedRequirementIds,
+    unresolvedRequirementIds,
+    candidateCoverageState: existing?.candidateCoverageState ?? {},
+  };
+  session.recipeManifest = state;
+  return state;
+}
+
+export function getConversationRecipeManifest(
+  session: ConversationSession,
+  manifestId: string | null | undefined,
+): ConversationRecipeManifestState {
+  if (!manifestId) {
+    throw new Error("RECIPE_MANIFEST_REQUIRED");
+  }
+  const manifest = session.recipeManifest;
+  if (!manifest || manifest.manifestId !== manifestId) {
+    throw new Error("RECIPE_MANIFEST_NOT_FOUND");
+  }
+  if (manifest.auditStatus === "blocked") {
+    throw new Error("RECIPE_MANIFEST_BLOCKED");
+  }
+  return manifest;
+}
+
+export function expandRecipeManifestBatchSearchInput(
+  session: ConversationSession,
+  input: BatchSearchWalmartProductsInput,
+): BatchSearchWalmartProductsInput {
+  if ((input.mode ?? "direct") !== "recipe_manifest") {
+    return input;
+  }
+  const manifest = getConversationRecipeManifest(session, input.manifestId);
+  const byRequirementId = new Map(
+    manifest.output.ingredientRequirements.map((requirement) => [requirement.requirementId, requirement]),
+  );
+  const requests: BatchSearchWalmartRequest[] = (input.requirementIds ?? []).map((requirementId) => {
+    const requirement = byRequirementId.get(requirementId);
+    if (!requirement) {
+      throw new Error("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
+    }
+    return {
+      requestId: requirement.requirementId.slice(0, 80),
+      query: requirement.preferredSearchQuery,
+      ingredient: requirement.displayName,
+      quantityNeededText: requirement.remainingQuantityDisplay,
+      preferredPackageText: requirement.preferredPackageText,
+      maximumCandidates: 5,
+      required: requirement.required,
+      mealUses: requirement.usedBy.slice(0, 12),
+      manifestId: manifest.manifestId,
+      requirementId: requirement.requirementId,
+    };
+  });
+  return {
+    ...input,
+    requests,
+  };
+}
+
+export function recordRecipeManifestBatchSearch(
+  session: ConversationSession,
+  input: BatchSearchWalmartProductsInput,
+  output: BatchSearchWalmartProductsOutput,
+): void {
+  if ((input.mode ?? "direct") !== "recipe_manifest" || !input.manifestId) {
+    return;
+  }
+  const manifest = getConversationRecipeManifest(session, input.manifestId);
+  const successful = output.results
+    .filter((result) => result.status === "complete" || result.status === "already_satisfied")
+    .map((result) => result.requestId);
+  const searched = new Set([...manifest.searchedRequirementIds, ...successful]);
+  const required = manifest.output.ingredientRequirements
+    .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+    .map((requirement) => requirement.requirementId);
+  manifest.searchedRequirementIds = [...searched].sort((left, right) => left.localeCompare(right));
+  manifest.unresolvedRequirementIds = required.filter(
+    (requirementId) => !searched.has(requirementId),
+  );
 }
 
 export function recordShoppingJobPhase(

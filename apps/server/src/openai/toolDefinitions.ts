@@ -1,4 +1,94 @@
-export const SMARTCART_TOOL_SCHEMA_REVISION = "batch-shopping-v1";
+export const SMARTCART_TOOL_SCHEMA_REVISION = "recipe-quantity-core-v1";
+
+const ingredientUnitEnum = [
+  "milligram",
+  "gram",
+  "kilogram",
+  "ounce",
+  "pound",
+  "milliliter",
+  "liter",
+  "teaspoon",
+  "tablespoon",
+  "fluid_ounce",
+  "cup",
+  "pint",
+  "quart",
+  "gallon",
+  "each",
+  "dozen",
+] as const;
+
+const quantitySchema = {
+  type: "object",
+  properties: {
+    value: { type: "number" },
+    unit: { type: "string", enum: ingredientUnitEnum },
+  },
+  required: ["value", "unit"],
+  additionalProperties: false,
+} as const;
+
+const yieldQuantitySchema = {
+  type: "object",
+  properties: {
+    value: { type: "number" },
+    unit: { type: "string", enum: ["serving", "piece", "batch", "each", "dozen"] },
+  },
+  required: ["value", "unit"],
+  additionalProperties: false,
+} as const;
+
+const recipeDemandSchema = {
+  anyOf: [
+    {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["shared_service_group"] },
+        groupId: { type: "string", minLength: 1, maxLength: 80 },
+        shareWithinGroup: { type: "number", minimum: 0, maximum: 1 },
+        roundingPolicy: { type: "string", enum: ["none", "ceil", "nearest"] },
+      },
+      required: ["mode", "groupId", "shareWithinGroup", "roundingPolicy"],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["independent"] },
+        audienceSegmentIds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          items: { type: "string", minLength: 1, maxLength: 80 },
+        },
+        participationRate: { type: "number", minimum: 0, maximum: 1 },
+        servingsPerParticipatingGuest: { type: "number", minimum: 0 },
+        bufferPercent: { type: "number", minimum: 0, maximum: 200 },
+        roundingPolicy: { type: "string", enum: ["none", "ceil", "nearest"] },
+      },
+      required: [
+        "mode",
+        "audienceSegmentIds",
+        "participationRate",
+        "servingsPerParticipatingGuest",
+        "bufferPercent",
+        "roundingPolicy",
+      ],
+      additionalProperties: false,
+    },
+    {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["fixed"] },
+        target: yieldQuantitySchema,
+        roundingPolicy: { type: "string", enum: ["none", "ceil", "nearest"] },
+      },
+      required: ["mode", "target", "roundingPolicy"],
+      additionalProperties: false,
+    },
+  ],
+} as const;
 
 export const smartCartToolDefinitions = [
   {
@@ -11,6 +101,262 @@ export const smartCartToolDefinitions = [
       type: "object",
       properties: {},
       required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: "function",
+    name: "calculate_recipe_manifest",
+    description:
+      "Calculate deterministic recipe quantities, serving targets, ingredient consolidation, pantry deductions, audit issues, and internal search batches. Performs no Walmart actions.",
+    strict: true,
+    parameters: {
+      type: "object",
+      properties: {
+        planningMetadata: {
+          type: "object",
+          properties: {
+            planId: { type: "string", maxLength: 120 },
+            title: { type: "string", maxLength: 180 },
+            eventType: { type: "string", maxLength: 120 },
+          },
+          required: ["planId", "title", "eventType"],
+          additionalProperties: false,
+        },
+        audienceSegments: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: "object",
+            properties: {
+              segmentId: { type: "string", minLength: 1, maxLength: 80 },
+              label: { type: "string", minLength: 1, maxLength: 120 },
+              count: { type: "integer", minimum: 0 },
+              servingMultiplier: { type: "number", minimum: 0, maximum: 5 },
+            },
+            required: ["segmentId", "label", "count", "servingMultiplier"],
+            additionalProperties: false,
+          },
+        },
+        serviceGroups: {
+          type: "array",
+          maxItems: 40,
+          items: {
+            type: "object",
+            properties: {
+              groupId: { type: "string", minLength: 1, maxLength: 80 },
+              label: { type: "string", minLength: 1, maxLength: 120 },
+              audienceSegmentIds: {
+                type: "array",
+                minItems: 1,
+                maxItems: 20,
+                items: { type: "string", minLength: 1, maxLength: 80 },
+              },
+              servingsPerGuestEquivalent: { type: "number", minimum: 0 },
+              bufferPercent: { type: "number", minimum: 0, maximum: 200 },
+            },
+            required: [
+              "groupId",
+              "label",
+              "audienceSegmentIds",
+              "servingsPerGuestEquivalent",
+              "bufferPercent",
+            ],
+            additionalProperties: false,
+          },
+        },
+        dishes: {
+          type: "array",
+          minItems: 1,
+          maxItems: 120,
+          items: {
+            type: "object",
+            properties: {
+              dishId: { type: "string", minLength: 1, maxLength: 100 },
+              name: { type: "string", minLength: 1, maxLength: 160 },
+              recipeId: { type: "string", minLength: 1, maxLength: 120 },
+              demand: recipeDemandSchema,
+              required: { type: "boolean" },
+            },
+            required: ["dishId", "name", "recipeId", "demand", "required"],
+            additionalProperties: false,
+          },
+        },
+        recipes: {
+          type: "array",
+          minItems: 1,
+          maxItems: 160,
+          items: {
+            type: "object",
+            properties: {
+              recipeId: { type: "string", minLength: 1, maxLength: 120 },
+              name: { type: "string", minLength: 1, maxLength: 180 },
+              category: { type: "string", minLength: 1, maxLength: 80 },
+              provenance: {
+                type: "object",
+                properties: {
+                  type: { type: "string", enum: ["curated", "user_provided", "generated"] },
+                  label: { type: "string", minLength: 1, maxLength: 160 },
+                },
+                required: ["type", "label"],
+                additionalProperties: false,
+              },
+              confidence: { type: "string", enum: ["high", "medium", "low"] },
+              baseYield: yieldQuantitySchema,
+              ingredients: {
+                type: "array",
+                maxItems: 80,
+                items: {
+                  type: "object",
+                  properties: {
+                    ingredientId: { type: "string", minLength: 1, maxLength: 120 },
+                    quantity: quantitySchema,
+                    required: { type: "boolean" },
+                    displayName: { type: "string", maxLength: 160 },
+                    form: { anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }] },
+                    preparation: { anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }] },
+                  },
+                  required: [
+                    "ingredientId",
+                    "quantity",
+                    "required",
+                    "displayName",
+                    "form",
+                    "preparation",
+                  ],
+                  additionalProperties: false,
+                },
+              },
+              components: {
+                type: "array",
+                maxItems: 40,
+                items: {
+                  type: "object",
+                  properties: {
+                    recipeId: { type: "string", minLength: 1, maxLength: 120 },
+                    batchesPerBaseYield: { type: "number", exclusiveMinimum: 0 },
+                  },
+                  required: ["recipeId", "batchesPerBaseYield"],
+                  additionalProperties: false,
+                },
+              },
+              notes: { type: "string", maxLength: 600 },
+            },
+            required: [
+              "recipeId",
+              "name",
+              "category",
+              "provenance",
+              "confidence",
+              "baseYield",
+              "ingredients",
+              "components",
+              "notes",
+            ],
+            additionalProperties: false,
+          },
+        },
+        pantryInventory: {
+          type: "array",
+          maxItems: 120,
+          items: {
+            anyOf: [
+              {
+                type: "object",
+                properties: {
+                  ingredientId: { type: "string", minLength: 1, maxLength: 120 },
+                  status: { type: "string", enum: ["known_quantity"] },
+                  quantity: quantitySchema,
+                },
+                required: ["ingredientId", "status", "quantity"],
+                additionalProperties: false,
+              },
+              {
+                type: "object",
+                properties: {
+                  ingredientId: { type: "string", minLength: 1, maxLength: 120 },
+                  status: { type: "string", enum: ["available_unspecified"] },
+                },
+                required: ["ingredientId", "status"],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        customIngredients: {
+          type: "array",
+          maxItems: 120,
+          items: {
+            type: "object",
+            properties: {
+              ingredientId: { type: "string", minLength: 1, maxLength: 120 },
+              displayName: { type: "string", minLength: 1, maxLength: 160 },
+              aliases: {
+                type: "array",
+                maxItems: 20,
+                items: { type: "string", minLength: 1, maxLength: 120 },
+              },
+              dimension: { type: "string", enum: ["mass", "volume", "count"] },
+              form: { anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }] },
+              preparation: { anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }] },
+              substitutionGroup: {
+                anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }],
+              },
+              densityReference: {
+                anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }],
+              },
+              preferredSearchQuery: { type: "string", minLength: 1, maxLength: 160 },
+              shoppingUnit: { type: "string", enum: ingredientUnitEnum },
+              packagePreference: { type: "string", maxLength: 160 },
+              ambiguousMergeOf: {
+                type: "array",
+                maxItems: 20,
+                items: { type: "string", maxLength: 120 },
+              },
+            },
+            required: [
+              "ingredientId",
+              "displayName",
+              "aliases",
+              "dimension",
+              "form",
+              "preparation",
+              "substitutionGroup",
+              "densityReference",
+              "preferredSearchQuery",
+              "shoppingUnit",
+              "packagePreference",
+              "ambiguousMergeOf",
+            ],
+            additionalProperties: false,
+          },
+        },
+        densityRegistry: {
+          type: "array",
+          maxItems: 120,
+          items: {
+            type: "object",
+            properties: {
+              ingredientId: { type: "string", minLength: 1, maxLength: 120 },
+              gramsPerMilliliter: { type: "number", exclusiveMinimum: 0 },
+              reference: { type: "string", minLength: 1, maxLength: 160 },
+            },
+            required: ["ingredientId", "gramsPerMilliliter", "reference"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: [
+        "planningMetadata",
+        "audienceSegments",
+        "serviceGroups",
+        "dishes",
+        "recipes",
+        "pantryInventory",
+        "customIngredients",
+        "densityRegistry",
+      ],
       additionalProperties: false,
     },
   },
@@ -66,14 +412,30 @@ export const smartCartToolDefinitions = [
     parameters: {
       type: "object",
       properties: {
+        mode: {
+          type: "string",
+          enum: ["direct", "recipe_manifest"],
+        },
         jobId: {
           type: "string",
           minLength: 1,
           maxLength: 80,
         },
+        manifestId: {
+          anyOf: [{ type: "string", minLength: 1, maxLength: 120 }, { type: "null" }],
+        },
+        requirementIds: {
+          type: "array",
+          maxItems: 25,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 120,
+          },
+        },
         requests: {
           type: "array",
-          minItems: 1,
+          minItems: 0,
           maxItems: 25,
           items: {
             type: "object",
@@ -117,6 +479,12 @@ export const smartCartToolDefinitions = [
                   maxLength: 120,
                 },
               },
+              manifestId: {
+                anyOf: [{ type: "string", minLength: 1, maxLength: 120 }, { type: "null" }],
+              },
+              requirementId: {
+                anyOf: [{ type: "string", minLength: 1, maxLength: 120 }, { type: "null" }],
+              },
             },
             required: [
               "requestId",
@@ -127,6 +495,8 @@ export const smartCartToolDefinitions = [
               "maximumCandidates",
               "required",
               "mealUses",
+              "manifestId",
+              "requirementId",
             ],
             additionalProperties: false,
           },
@@ -135,7 +505,7 @@ export const smartCartToolDefinitions = [
           type: "boolean",
         },
       },
-      required: ["jobId", "requests", "refresh"],
+      required: ["mode", "jobId", "manifestId", "requirementIds", "requests", "refresh"],
       additionalProperties: false,
     },
   },
@@ -172,8 +542,16 @@ export const smartCartToolDefinitions = [
             properties: {
               requestId: { type: "string", minLength: 1, maxLength: 80 },
               requestedItem: { type: "string", minLength: 1, maxLength: 120 },
+              manifestId: {
+                anyOf: [{ type: "string", minLength: 1, maxLength: 120 }, { type: "null" }],
+              },
+              requirementId: {
+                anyOf: [{ type: "string", minLength: 1, maxLength: 120 }, { type: "null" }],
+              },
               candidateId: { type: "string", minLength: 6, maxLength: 80 },
-              quantity: { type: "integer", minimum: 1, maximum: 99 },
+              quantity: {
+                anyOf: [{ type: "integer", minimum: 1, maximum: 99 }, { type: "null" }],
+              },
               reason: { type: "string", minLength: 1, maxLength: 400 },
               confidence: { type: "string", enum: ["high", "medium", "low"] },
               alternativeCandidateIds: {
@@ -185,6 +563,8 @@ export const smartCartToolDefinitions = [
             required: [
               "requestId",
               "requestedItem",
+              "manifestId",
+              "requirementId",
               "candidateId",
               "quantity",
               "reason",

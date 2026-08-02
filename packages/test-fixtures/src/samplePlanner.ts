@@ -1,4 +1,5 @@
 import type { CartProposal, ProductCandidate } from "@smartcart/contracts";
+import { CartProposalSchema } from "@smartcart/contracts";
 import { roundMoney } from "@smartcart/retailer-core";
 
 function findCandidate(candidates: ProductCandidate[], candidateId: string): ProductCandidate {
@@ -55,12 +56,12 @@ export function buildSampleAcceptanceProposal(candidates: ProductCandidate[]): C
     items.reduce((sum, item) => sum + (item.estimatedLineTotal ?? 0), 0)
   );
 
-  return {
+  return CartProposalSchema.parse({
     summary: "Four days of groceries for two adults with burgers, quesadillas, chicken meals, breakfasts, and snacks.",
     budget: 100,
     estimatedSubtotal,
     items,
     estimatedSavingsNotes: ["Skipped ketchup and rice because the user said they already have them."],
     warnings: ["Prices and availability must be verified in the user's selected Walmart store."]
-  };
+  });
 }

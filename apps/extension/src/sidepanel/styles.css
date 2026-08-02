@@ -476,6 +476,24 @@ button:disabled {
   font-size: 18px;
 }
 
+.recipe-plan-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid #e5dfd6;
+  background: #f7fbf8;
+  color: #315340;
+  font-size: 12px;
+}
+
+.recipe-plan-summary span {
+  padding: 3px 6px;
+  border: 1px solid #cfe1d3;
+  border-radius: 6px;
+  background: #ffffff;
+}
+
 .proposal-items {
   display: grid;
 }
@@ -519,6 +537,14 @@ button:disabled {
   flex-wrap: wrap;
   gap: 6px;
   color: #5c6863;
+  font-size: 12px;
+}
+
+.coverage-summary {
+  display: grid;
+  gap: 3px;
+  margin-top: 8px;
+  color: #4c5d55;
   font-size: 12px;
 }
 
@@ -578,6 +604,15 @@ button:disabled {
 
 .warning-text {
   color: #9a4f10;
+}
+
+.proposal-blocker {
+  padding: 10px 14px;
+  border-top: 1px solid #f1d3ae;
+  background: #fff7e8;
+  color: #81450d;
+  font-size: 13px;
+  line-height: 1.35;
 }
 
 .approval-row {

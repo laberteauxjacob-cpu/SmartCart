@@ -1,4 +1,24 @@
 import { z } from "zod";
+import {
+  PackageCoverageSchema,
+  PackageDescriptorSchema,
+  RecipeManifestInputSchema,
+  RecipeManifestOutputSchema,
+} from "@smartcart/recipe-core";
+
+export {
+  PackageCoverageSchema,
+  PackageDescriptorSchema,
+  RecipeManifestInputSchema,
+  RecipeManifestOutputSchema,
+} from "@smartcart/recipe-core";
+export type {
+  ConsolidatedIngredientRequirement,
+  PackageCoverage,
+  PackageDescriptor,
+  RecipeManifestInput,
+  RecipeManifestOutput,
+} from "@smartcart/recipe-core";
 
 export const WalmartPageTypeSchema = z.enum([
   "home",
@@ -187,17 +207,47 @@ export const BatchSearchWalmartRequestSchema = z
     maximumCandidates: z.number().int().min(1).max(5).default(5),
     required: z.boolean().default(true),
     mealUses: z.array(z.string().max(120)).max(12).default([]),
+    manifestId: z.string().min(1).max(120).nullable().optional(),
+    requirementId: z.string().min(1).max(120).nullable().optional(),
   })
   .strict();
 export type BatchSearchWalmartRequest = z.infer<typeof BatchSearchWalmartRequestSchema>;
 
 export const BatchSearchWalmartProductsInputSchema = z
   .object({
+    mode: z.enum(["direct", "recipe_manifest"]).optional(),
     jobId: z.string().trim().min(1).max(80),
-    requests: z.array(BatchSearchWalmartRequestSchema).min(1).max(25),
+    manifestId: z.string().min(1).max(120).nullable().optional(),
+    requirementIds: z.array(z.string().min(1).max(120)).max(25).optional(),
+    requests: z.array(BatchSearchWalmartRequestSchema).max(25),
     refresh: z.boolean().default(false),
   })
-  .strict();
+  .strict()
+  .superRefine((value, context) => {
+    const mode = value.mode ?? "direct";
+    const requirementIds = value.requirementIds ?? [];
+    if (mode === "direct") {
+      if (value.manifestId || requirementIds.length > 0) {
+        context.addIssue({
+          code: "custom",
+          message: "Direct batch search cannot include recipe manifest linkage.",
+        });
+      }
+      if (value.requests.length < 1) {
+        context.addIssue({
+          code: "custom",
+          message: "Direct batch search requires 1 to 25 shopping requests.",
+        });
+      }
+      return;
+    }
+    if (!value.manifestId || requirementIds.length < 1) {
+      context.addIssue({
+        code: "custom",
+        message: "Recipe-manifest batch search requires manifestId and requirementIds.",
+      });
+    }
+  });
 export type BatchSearchWalmartProductsInput = z.infer<typeof BatchSearchWalmartProductsInputSchema>;
 
 export const RankedProductCandidateSchema = ProductCandidateSchema.extend({
@@ -289,8 +339,10 @@ export const ModelCartProposalItemSchema = z
   .object({
     requestId: z.string().min(1).max(80),
     requestedItem: z.string().min(1).max(120),
+    manifestId: z.string().min(1).max(120).nullable().optional(),
+    requirementId: z.string().min(1).max(120).nullable().optional(),
     candidateId: z.string().min(6).max(80),
-    quantity: z.number().int().min(1).max(99),
+    quantity: z.number().int().min(1).max(99).nullable().default(null),
     reason: z.string().min(1).max(400),
     confidence: ConfidenceSchema,
     alternativeCandidateIds: z.array(z.string().min(6).max(80)).max(8).default([]),
@@ -325,6 +377,25 @@ export const CartProposalItemSchema = z.object({
   confidence: ConfidenceSchema,
   availability: z.string().max(120).nullable().optional(),
   alternatives: z.array(CartProposalAlternativeSchema).max(8).default([]),
+  manifestId: z.string().min(1).max(120).nullable().optional(),
+  requirementId: z.string().min(1).max(120).nullable().optional(),
+  requiredQuantityDisplay: z.string().max(120).nullable().optional(),
+  packageContents: PackageDescriptorSchema.nullable().optional(),
+  packageCoverage: PackageCoverageSchema.nullable().optional(),
+  calculatedPackageCount: z.number().int().min(0).max(999).nullable().optional(),
+  minimumPackageCount: z.number().int().min(0).max(999).nullable().optional(),
+  totalPurchasedQuantityDisplay: z.string().max(120).nullable().optional(),
+  coverageStatus: z.enum(["covered", "undercovered", "blocked", "review_required"]).nullable().optional(),
+  contributionSummary: z.string().max(240).nullable().optional(),
+  contributingRecipes: z.array(z.string().max(180)).max(80).optional(),
+  packageParseConfidence: ConfidenceSchema.nullable().optional(),
+  variableWeight: z.boolean().optional(),
+  purchaseLimit: z.number().int().min(1).max(999).nullable().optional(),
+  approvalBlockingIssues: z.array(z.string().max(240)).max(20).optional(),
+  mathematicallyCovered: z.boolean().optional(),
+  approvalEligible: z.boolean().optional(),
+  currentWriterSupported: z.boolean().optional(),
+  quantityAwareWriteRequired: z.boolean().optional(),
 });
 export type CartProposalItem = z.infer<typeof CartProposalItemSchema>;
 
@@ -336,6 +407,23 @@ export const CartProposalSchema = z.object({
   expectedStore: WalmartStoreSnapshotSchema.nullable().optional(),
   estimatedSavingsNotes: z.array(z.string().max(240)).max(20).default([]),
   warnings: z.array(z.string().max(240)).max(20).default([]),
+  manifestId: z.string().min(1).max(120).nullable().optional(),
+  recipePlanSummary: z
+    .object({
+      guestEquivalents: z.number(),
+      dishCount: z.number().int().min(0),
+      recipeCount: z.number().int().min(0),
+      uniqueIngredientCount: z.number().int().min(0),
+      auditStatus: z.enum(["passed", "review_required", "blocked"]),
+      requiredSearchBatchSizes: z.array(z.number().int().min(0).max(25)).max(40),
+      blockingWarningCount: z.number().int().min(0),
+    })
+    .strict()
+    .nullable()
+    .optional(),
+  approvalEligible: z.boolean().optional(),
+  quantityAwareWriteRequired: z.boolean().optional(),
+  approvalBlockingIssues: z.array(z.string().max(240)).max(30).optional(),
 });
 export type CartProposal = z.infer<typeof CartProposalSchema>;
 
@@ -351,6 +439,10 @@ export const ApprovedCartPlanItemSchema = z.object({
   quantity: z.number().int().min(1).max(99),
   unitPrice: z.number().nonnegative().nullable(),
   estimatedLineTotal: z.number().nonnegative().nullable(),
+  manifestId: z.string().min(1).max(120).nullable().optional(),
+  requirementId: z.string().min(1).max(120).nullable().optional(),
+  calculatedPackageCount: z.number().int().min(0).max(999).nullable().optional(),
+  quantityAwareWriteRequired: z.boolean().optional(),
 });
 export type ApprovedCartPlanItem = z.infer<typeof ApprovedCartPlanItemSchema>;
 
@@ -391,6 +483,7 @@ export type CartExecutionReport = z.infer<typeof CartExecutionReportSchema>;
 
 export const SmartCartToolNameSchema = z.enum([
   "get_walmart_context",
+  "calculate_recipe_manifest",
   "search_walmart_products",
   "get_visible_product_candidates",
   "batch_search_walmart_products",
@@ -426,6 +519,12 @@ export const SmartCartErrorCodeSchema = z.enum([
   "UNEXPECTED_TOOL_OUTPUT",
   "OPENAI_API_KEY_MISSING",
   "OPENAI_REQUEST_FAILED",
+  "RECIPE_MANIFEST_REQUIRED",
+  "RECIPE_MANIFEST_NOT_FOUND",
+  "RECIPE_MANIFEST_STALE",
+  "RECIPE_MANIFEST_BLOCKED",
+  "RECIPE_MANIFEST_REQUIREMENT_MISMATCH",
+  "RECIPE_MANIFEST_INCOMPLETE",
 ]);
 export type SmartCartErrorCode = z.infer<typeof SmartCartErrorCodeSchema>;
 
@@ -515,6 +614,8 @@ export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
       return z.object({}).strict();
     case "search_walmart_products":
       return SearchWalmartProductsInputSchema.strict();
+    case "calculate_recipe_manifest":
+      return RecipeManifestInputSchema;
     case "get_visible_product_candidates":
       return CandidateRequestSchema.strict();
     case "batch_search_walmart_products":
@@ -530,6 +631,8 @@ export function getToolOutputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
       return RetailerContextSchema;
     case "search_walmart_products":
       return SearchStatusSchema;
+    case "calculate_recipe_manifest":
+      return RecipeManifestOutputSchema;
     case "get_visible_product_candidates":
       return GetVisibleProductCandidatesOutputSchema;
     case "batch_search_walmart_products":

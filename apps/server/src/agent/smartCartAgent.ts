@@ -2,24 +2,32 @@ import type {
   ChatRequest,
   ChatResponse,
   SmartCartErrorCode,
+  ToolCall,
   ToolOutput,
 } from "@smartcart/contracts";
 import {
+  BatchSearchWalmartProductsInputSchema,
   BatchSearchWalmartProductsOutputSchema,
   CartProposalSchema,
   GetVisibleProductCandidatesOutputSchema,
+  RecipeManifestInputSchema,
+  RecipeManifestOutputSchema,
   RetailerContextSchema,
   SearchStatusSchema,
   getToolOutputSchema,
 } from "@smartcart/contracts";
+import { calculateRecipeManifest } from "@smartcart/recipe-core";
 import type { SmartCartConfig } from "../config.js";
 import { createApprovedCartPlan } from "../security/approval.js";
 import {
   cloneChatResponse,
   ConversationStore,
+  expandRecipeManifestBatchSearchInput,
   hashStructuredValue,
   makeToolOutputBatchKey,
   recordBatchSearchJobOutput,
+  recordRecipeManifestBatchSearch,
+  recordRecipeManifestOutput,
   recordResponseHistory,
   recordShoppingJobPhase,
   registerCandidate,
@@ -159,7 +167,7 @@ export class SmartCartAgent {
           message,
           session.lastOpenAIResponseId,
         );
-        return this.applyOpenAiResult(session, turnId, result);
+        return await this.applyOpenAiResult(session, turnId, result);
       } catch (error) {
         return this.openAiFailureResponse(session, error, turnId);
       }
@@ -227,7 +235,7 @@ export class SmartCartAgent {
           validation.previousResponseId,
           validation.openAiOutputs,
         );
-        const response = this.applyOpenAiResult(session, session.activeTurnId!, result);
+        const response = await this.applyOpenAiResult(session, session.activeTurnId!, result);
         session.processedToolOutputBatches.set(batchKey, cloneChatResponse(response));
         this.conversations.update(session);
         return response;
@@ -427,6 +435,11 @@ export class SmartCartAgent {
       if (accepted.pending.toolName === "batch_search_walmart_products") {
         const batchOutput = BatchSearchWalmartProductsOutputSchema.parse(accepted.validatedOutput);
         recordBatchSearchJobOutput(session, batchOutput);
+        recordRecipeManifestBatchSearch(
+          session,
+          BatchSearchWalmartProductsInputSchema.parse(accepted.pending.arguments),
+          batchOutput,
+        );
         for (const result of batchOutput.results) {
           for (const candidate of result.candidates) {
             registerCandidate(session, candidate, result.query);
@@ -455,14 +468,50 @@ export class SmartCartAgent {
     }
   }
 
-  private applyOpenAiResult(
+  private async applyOpenAiResult(
     session: ConversationSession,
     turnId: string,
     result: ResponsesStepResult,
-  ): ChatResponse {
+  ): Promise<ChatResponse> {
     session.lastOpenAIResponseId = result.responseId;
     recordResponseHistory(session, turnId, result.responseId, result.outputItems);
-    session.pendingToolCalls = result.toolCalls.map((toolCall) => toPendingToolCall(toolCall));
+
+    const internalToolCalls = result.toolCalls.filter(
+      (toolCall) => toolCall.toolName === "calculate_recipe_manifest",
+    );
+    if (internalToolCalls.length > 0) {
+      if (internalToolCalls.length !== result.toolCalls.length) {
+        session.status = "error";
+        this.conversations.update(session);
+        return makeErrorChatResponse(
+          session.id,
+          "SmartCart received an invalid mixed internal/tool step. No cart changes were made.",
+          "INVALID_REQUEST",
+          this.makeDiagnostics(session, "INVALID_REQUEST"),
+          turnId,
+        );
+      }
+      const outputs = internalToolCalls.map((toolCall) => {
+        const manifestInput = RecipeManifestInputSchema.parse(toolCall.arguments);
+        const output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
+        recordRecipeManifestOutput(session, output, turnId);
+        return {
+          callId: toolCall.callId,
+          output,
+        };
+      });
+      this.conversations.update(session);
+      const next = await this.responsesClientFactory().runToolOutputs(
+        turnId,
+        result.responseId,
+        outputs,
+      );
+      return this.applyOpenAiResult(session, turnId, next);
+    }
+
+    session.pendingToolCalls = result.toolCalls.map((toolCall) =>
+      toPendingToolCall(this.prepareExternalToolCall(session, toolCall)),
+    );
 
     if (result.cartProposal) {
       session.pendingToolCalls = [];
@@ -558,11 +607,26 @@ export class SmartCartAgent {
       ...resolveEditableCartProposal(session, CartProposalSchema.parse(proposal)),
       expectedStore: session.latestConfirmedStore,
     });
+    if (resolved.approvalEligible === false || resolved.quantityAwareWriteRequired === true) {
+      throw new Error("Recipe-backed proposal is not eligible for the current cart writer.");
+    }
     return createApprovedCartPlan(
       resolved,
       this.config.approvalSecret,
       session.latestConfirmedStore,
     );
+  }
+
+  private prepareExternalToolCall(session: ConversationSession, toolCall: ToolCall): ToolCall {
+    if (toolCall.toolName !== "batch_search_walmart_products") {
+      return toolCall;
+    }
+    const input = BatchSearchWalmartProductsInputSchema.parse(toolCall.arguments);
+    const expanded = expandRecipeManifestBatchSearchInput(session, input);
+    return {
+      ...toolCall,
+      arguments: expanded as unknown as Record<string, unknown>,
+    };
   }
 }
 
