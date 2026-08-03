@@ -7,12 +7,17 @@ import type {
   ProductCandidate,
   RetailerContext,
 } from "@smartcart/contracts";
+import { BatchSearchWalmartRequestSchema } from "@smartcart/contracts";
 import {
   BatchSearchCache,
   clampBatchSearchConcurrency,
   existingCartSatisfiesRequest,
   rankProductCandidatesForRequest,
 } from "@smartcart/retailer-core/walmart-batch-shopping";
+import {
+  evaluateManifestCartCoverage,
+  requestWithManifestCartCoverage,
+} from "./manifestCartCoverage.js";
 
 export type BatchSearchTabResultStatus = "complete" | "no_results" | "failed" | "challenge";
 
@@ -58,37 +63,59 @@ export async function executeWalmartBatchSearch(
   const cart = await deps.readCurrentCart();
   const resultsByRequestId = new Map<string, BatchSearchResult>();
   const pendingRequests: BatchSearchWalmartRequest[] = [];
+  const coverageByRequestId = new Map<string, NonNullable<BatchSearchResult["manifestCartCoverage"]>>();
   let internalSearchCount = 0;
   let cacheHitCount = 0;
   let retryCount = 0;
   let challengeDetected = false;
 
   for (const request of parsed.requests) {
-    const alreadySatisfiedBy = cart.items.find((line) =>
-      existingCartSatisfiesRequest(line, {
-        ingredient: request.ingredient ?? request.query,
-        query: request.query,
-      }),
-    );
-    if (alreadySatisfiedBy) {
-      resultsByRequestId.set(request.requestId, {
-        requestId: request.requestId,
-        query: request.query,
-        status: "already_satisfied",
-        candidates: [],
-        diagnosticCode: null,
-        alreadySatisfiedBy,
-        cacheHit: false,
-        retryCount: 0,
-      });
-      continue;
+    const manifestCoverage =
+      parsed.mode === "recipe_manifest" ? evaluateManifestCartCoverage(cart.items, request) : null;
+    if (manifestCoverage) {
+      coverageByRequestId.set(request.requestId, manifestCoverage);
+      if (manifestCoverage.status === "fully_covered") {
+        resultsByRequestId.set(request.requestId, {
+          requestId: request.requestId,
+          query: request.query,
+          status: "already_satisfied",
+          candidates: [],
+          diagnosticCode: "RECIPE_REQUIREMENT_ALREADY_FULLY_COVERED",
+          alreadySatisfiedBy: manifestCoverage.matchedCartLines[0] ?? null,
+          manifestCartCoverage: manifestCoverage,
+          cacheHit: false,
+          retryCount: 0,
+        });
+        continue;
+      }
+    } else {
+      const alreadySatisfiedBy = cart.items.find((line) =>
+        existingCartSatisfiesRequest(line, {
+          ingredient: request.ingredient ?? request.query,
+          query: request.query,
+        }),
+      );
+      if (alreadySatisfiedBy) {
+        resultsByRequestId.set(request.requestId, {
+          requestId: request.requestId,
+          query: request.query,
+          status: "already_satisfied",
+          candidates: [],
+          diagnosticCode: null,
+          alreadySatisfiedBy,
+          cacheHit: false,
+          retryCount: 0,
+        });
+        continue;
+      }
     }
+    const effectiveRequest = requestWithManifestCartCoverage(request, manifestCoverage);
 
     const cacheKey = {
-      query: request.query,
+      query: effectiveRequest.query,
       store,
       fulfillmentMode,
-      preferredPackageText: request.preferredPackageText,
+      preferredPackageText: effectiveRequest.preferredPackageText,
       schemaVersion: deps.schemaVersion,
     };
     const cached = parsed.refresh ? null : (deps.cache?.get(cacheKey) ?? null);
@@ -97,13 +124,14 @@ export async function executeWalmartBatchSearch(
         ...cached,
         requestId: request.requestId,
         query: request.query,
+        manifestCartCoverage: manifestCoverage ?? cached.manifestCartCoverage ?? null,
         cacheHit: true,
       });
       cacheHitCount += 1;
       continue;
     }
 
-    pendingRequests.push(request);
+    pendingRequests.push(effectiveRequest);
   }
 
   let nextIndex = 0;
@@ -150,9 +178,13 @@ export async function executeWalmartBatchSearch(
   }
 
   const results = parsed.requests.map(
-    (request) =>
-      resultsByRequestId.get(request.requestId) ??
-      makeFailedResult(request, "BATCH_REQUEST_NOT_COMPLETED", 0),
+    (request) => {
+      const result =
+        resultsByRequestId.get(request.requestId) ??
+        makeFailedResult(request, "BATCH_REQUEST_NOT_COMPLETED", 0);
+      const coverage = coverageByRequestId.get(request.requestId) ?? result.manifestCartCoverage ?? null;
+      return coverage ? { ...result, manifestCartCoverage: coverage } : result;
+    },
   );
   const completedCount = results.filter(
     (result) => result.status === "complete" || result.status === "already_satisfied",
@@ -180,6 +212,9 @@ export async function executeWalmartBatchSearch(
     candidateCount,
     cacheHitCount,
     retryCount,
+    storeKey: store?.normalizedStoreKey ?? null,
+    fulfillmentMode,
+    extensionSchemaVersion: deps.schemaVersion,
     existingCartItems: cart.items,
     zeroWriteActions: true,
     checkoutInvoked: false,
@@ -215,7 +250,7 @@ function parseBatchSearchRequest(input: unknown): BatchSearchWalmartRequest {
   const mealUses = Array.isArray(value.mealUses)
     ? value.mealUses.map((entry) => boundedString(entry, "mealUses", 0, 120)).slice(0, 12)
     : [];
-  return {
+  return BatchSearchWalmartRequestSchema.parse({
     requestId: boundedString(value.requestId, "requestId", 1, 80),
     query: boundedString(value.query, "query", 1, 120),
     ingredient:
@@ -243,7 +278,8 @@ function parseBatchSearchRequest(input: unknown): BatchSearchWalmartRequest {
       typeof value.requirementId === "string" && value.requirementId.trim()
         ? boundedString(value.requirementId, "requirementId", 1, 120)
         : null,
-  };
+    recipeRequirement: value.recipeRequirement ?? null,
+  });
 }
 
 function asRecord(value: unknown, message: string): Record<string, unknown> {

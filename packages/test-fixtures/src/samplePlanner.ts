@@ -17,7 +17,7 @@ export function buildSampleAcceptanceProposal(candidates: ProductCandidate[]): C
     { candidateId: "cand-cheese", requestedItem: "cheese slices", quantity: 1 },
     { candidateId: "cand-tortillas", requestedItem: "flour tortillas", quantity: 1 },
     { candidateId: "cand-chicken", requestedItem: "boneless chicken breast", quantity: 1 },
-    { candidateId: "cand-broccoli", requestedItem: "frozen broccoli", quantity: 3 },
+    { candidateId: "cand-broccoli", requestedItem: "frozen broccoli", quantity: 1 },
     { candidateId: "cand-eggs", requestedItem: "breakfast eggs", quantity: 1 },
     { candidateId: "cand-oatmeal", requestedItem: "breakfast oats", quantity: 1 },
     { candidateId: "cand-apples", requestedItem: "fruit snacks", quantity: 1 },

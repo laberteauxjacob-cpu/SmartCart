@@ -31,13 +31,11 @@ export interface RegisteredCandidate {
   addButtonVisible: boolean;
   sourceQuery: string;
   observedAt: string;
-  manifestId?: string | null;
-  requirementId?: string | null;
-  originatingRequestId?: string | null;
 }
 
 export interface RecipeCandidateCoverageRecord {
   manifestId: string;
+  manifestGeneration: number;
   requirementId: string;
   batchId: string;
   requestId: string;
@@ -45,6 +43,21 @@ export interface RecipeCandidateCoverageRecord {
   observedAt: string;
   resultStatus: BatchSearchWalmartProductsOutput["results"][number]["status"];
   selectedCandidateId: string | null;
+  manifestCartCoverage: BatchSearchWalmartProductsOutput["results"][number]["manifestCartCoverage"] | null;
+}
+
+export interface RecipeCandidateObservation {
+  manifestId: string;
+  manifestGeneration: number;
+  requirementId: string;
+  candidateId: string;
+  requestId: string;
+  batchId: string;
+  storeKey: string;
+  fulfillmentMode: string;
+  extensionBuild: string;
+  observedAt: string;
+  resultStatus: BatchSearchWalmartProductsOutput["results"][number]["status"];
 }
 
 export interface ManifestRevisionState {
@@ -105,6 +118,7 @@ export interface ShoppingJobState {
 
 export interface ConversationRecipeManifestState {
   manifestId: string;
+  manifestGeneration: number;
   sourceHash: string;
   normalizedInputHash: string;
   output: RecipeManifestOutput;
@@ -126,6 +140,7 @@ export interface ConversationSession {
   processedToolOutputs: Map<string, ProcessedToolOutput>;
   processedToolOutputBatches: Map<string, ChatResponse>;
   candidates: Map<string, RegisteredCandidate>;
+  recipeCandidateObservations?: Map<string, RecipeCandidateObservation>;
   recipeManifest?: ConversationRecipeManifestState | null;
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
@@ -160,6 +175,7 @@ export class ConversationStore {
       processedToolOutputs: new Map(),
       processedToolOutputBatches: new Map(),
       candidates: new Map(),
+      recipeCandidateObservations: new Map(),
       recipeManifest: null,
       manifestRevisionState: null,
       latestConfirmedStore: null,
@@ -240,12 +256,100 @@ export function registerCandidate(
     addButtonVisible: candidate.addButtonVisible,
     sourceQuery,
     observedAt: observedAt.toISOString(),
-    manifestId: linkage.manifestId ?? null,
-    requirementId: linkage.requirementId ?? null,
-    originatingRequestId: linkage.originatingRequestId ?? null,
   };
   session.candidates.set(record.candidateId, record);
+  if (linkage.manifestId && linkage.requirementId) {
+    recordRecipeCandidateObservation(session, {
+      manifestId: linkage.manifestId,
+      manifestGeneration: session.recipeManifest?.manifestId === linkage.manifestId
+        ? session.recipeManifest.manifestGeneration
+        : 0,
+      requirementId: linkage.requirementId,
+      candidateId: record.candidateId,
+      requestId: linkage.originatingRequestId ?? linkage.requirementId,
+      batchId: "manual",
+      storeKey: "unknown-store",
+      fulfillmentMode: "unknown",
+      extensionBuild: "unknown",
+      observedAt: record.observedAt,
+      resultStatus: "complete",
+    });
+  }
   return record;
+}
+
+export function recipeCandidateObservationKey(
+  manifestId: string,
+  manifestGeneration: number,
+  requirementId: string,
+  candidateId: string,
+): string {
+  return [manifestId, manifestGeneration, requirementId, candidateId].join("::");
+}
+
+export function recordRecipeCandidateObservation(
+  session: ConversationSession,
+  observation: RecipeCandidateObservation,
+): void {
+  session.recipeCandidateObservations ??= new Map();
+  session.recipeCandidateObservations.set(
+    recipeCandidateObservationKey(
+      observation.manifestId,
+      observation.manifestGeneration,
+      observation.requirementId,
+      observation.candidateId,
+    ),
+    observation,
+  );
+}
+
+export function getFreshRecipeCandidateObservation(
+  session: ConversationSession,
+  options: {
+    manifestId: string;
+    manifestGeneration: number;
+    requirementId: string;
+    candidateId: string;
+    maxAgeMs?: number;
+    storeKey?: string | null;
+    fulfillmentMode?: string | null;
+    extensionBuild?: string | null;
+  },
+): RecipeCandidateObservation {
+  const observation = session.recipeCandidateObservations?.get(
+    recipeCandidateObservationKey(
+      options.manifestId,
+      options.manifestGeneration,
+      options.requirementId,
+      options.candidateId,
+    ),
+  );
+  if (!observation) {
+    throw new Error("RECIPE_CANDIDATE_NOT_ALLOWED");
+  }
+  const observedAt = Date.parse(observation.observedAt);
+  const maxAgeMs = options.maxAgeMs ?? 2 * 60 * 60 * 1000;
+  if (!Number.isFinite(observedAt) || Date.now() - observedAt > maxAgeMs) {
+    throw new Error("RECIPE_CANDIDATE_STALE");
+  }
+  if (options.storeKey && observation.storeKey !== "unknown-store" && observation.storeKey !== options.storeKey) {
+    throw new Error("RECIPE_CANDIDATE_STALE");
+  }
+  if (
+    options.fulfillmentMode &&
+    observation.fulfillmentMode !== "unknown" &&
+    observation.fulfillmentMode !== options.fulfillmentMode
+  ) {
+    throw new Error("RECIPE_CANDIDATE_STALE");
+  }
+  if (
+    options.extensionBuild &&
+    observation.extensionBuild !== "unknown" &&
+    observation.extensionBuild !== options.extensionBuild
+  ) {
+    throw new Error("RECIPE_CANDIDATE_STALE");
+  }
+  return observation;
 }
 
 export function recordConfirmedStoreContext(
@@ -323,21 +427,26 @@ export function recordRecipeManifestOutput(
     .map((requirement) => requirement.requirementId);
   const existing =
     session.recipeManifest?.manifestId === output.manifestId ? session.recipeManifest : null;
-  const searchedRequirementIds = existing?.searchedRequirementIds ?? [];
+  const sameGeneration =
+    existing &&
+    existing.originatingTurnId === originatingTurnId &&
+    existing.normalizedInputHash === output.normalizedInputHash;
+  const searchedRequirementIds = sameGeneration ? existing.searchedRequirementIds : [];
   const unresolvedRequirementIds = requiredRequirementIds.filter(
     (requirementId) => !searchedRequirementIds.includes(requirementId),
   );
   const state: ConversationRecipeManifestState = {
     manifestId: output.manifestId,
+    manifestGeneration: sameGeneration ? existing.manifestGeneration : (existing?.manifestGeneration ?? 0) + 1,
     sourceHash: output.sourceHash,
     normalizedInputHash: output.normalizedInputHash,
     output,
     auditStatus: output.auditStatus,
-    createdAt: existing?.createdAt ?? observedAt.toISOString(),
+    createdAt: sameGeneration ? existing.createdAt : observedAt.toISOString(),
     originatingTurnId,
     searchedRequirementIds,
     unresolvedRequirementIds,
-    candidateCoverageState: existing?.candidateCoverageState ?? {},
+    candidateCoverageState: sameGeneration ? existing.candidateCoverageState : {},
   };
   session.recipeManifest = state;
   return state;
@@ -387,6 +496,17 @@ export function expandRecipeManifestBatchSearchInput(
       mealUses: requirement.usedBy.slice(0, 12),
       manifestId: manifest.manifestId,
       requirementId: requirement.requirementId,
+      recipeRequirement: {
+        manifestId: manifest.manifestId,
+        requirementId: requirement.requirementId,
+        ingredientId: requirement.ingredientId,
+        displayName: requirement.displayName,
+        requiredQuantity: requirement.requiredQuantity,
+        remainingQuantity: requirement.remainingQuantity,
+        requiredQuantityDisplay: requirement.requiredQuantityDisplay,
+        remainingQuantityDisplay: requirement.remainingQuantityDisplay,
+        densityRegistry: manifest.output.densityRegistry,
+      },
     };
   });
   return {
@@ -425,6 +545,7 @@ export function recordRecipeManifestBatchSearch(
     }
     manifest.candidateCoverageState[requirementId] = {
       manifestId: manifest.manifestId,
+      manifestGeneration: manifest.manifestGeneration,
       requirementId,
       batchId: output.batchId,
       requestId: result.requestId,
@@ -432,7 +553,23 @@ export function recordRecipeManifestBatchSearch(
       observedAt,
       resultStatus: result.status,
       selectedCandidateId: manifest.candidateCoverageState[requirementId]?.selectedCandidateId ?? null,
+      manifestCartCoverage: result.manifestCartCoverage ?? null,
     };
+    for (const candidate of result.candidates) {
+      recordRecipeCandidateObservation(session, {
+        manifestId: manifest.manifestId,
+        manifestGeneration: manifest.manifestGeneration,
+        requirementId,
+        candidateId: candidate.candidateId,
+        requestId: result.requestId,
+        batchId: output.batchId,
+        storeKey: output.storeKey ?? "unknown-store",
+        fulfillmentMode: output.fulfillmentMode ?? "unknown",
+        extensionBuild: output.extensionSchemaVersion ?? "unknown",
+        observedAt,
+        resultStatus: result.status,
+      });
+    }
   }
 }
 

@@ -9,6 +9,8 @@ import {
   BatchSearchWalmartProductsInputSchema,
   BatchSearchWalmartProductsOutputSchema,
   CartProposalSchema,
+  assertCurrentWriterEligibleProposal,
+  evaluateCurrentWriterEligibility,
   GetVisibleProductCandidatesOutputSchema,
   RecipeManifestInputSchema,
   RecipeManifestOutputSchema,
@@ -441,15 +443,9 @@ export class SmartCartAgent {
           batchInput,
           batchOutput,
         );
-        const requestById = new Map(batchInput.requests.map((request) => [request.requestId, request]));
         for (const result of batchOutput.results) {
-          const request = requestById.get(result.requestId);
           for (const candidate of result.candidates) {
-            registerCandidate(session, candidate, result.query, new Date(), {
-              manifestId: request?.manifestId ?? null,
-              requirementId: request?.requirementId ?? null,
-              originatingRequestId: request?.requestId ?? null,
-            });
+            registerCandidate(session, candidate, result.query, new Date());
           }
         }
       }
@@ -520,7 +516,9 @@ export class SmartCartAgent {
             turnId,
           );
         }
-        const manifestInput = RecipeManifestInputSchema.parse(toolCall.arguments);
+        const manifestInput = RecipeManifestInputSchema.parse(
+          normalizeModelRecipeManifestArguments(toolCall.arguments),
+        );
         const inputHash = hashStructuredValue(manifestInput);
         const output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
         const outputHash = hashStructuredValue(output);
@@ -572,6 +570,7 @@ export class SmartCartAgent {
         ...resolveModelCartProposal(session, result.cartProposal),
         expectedStore: session.latestConfirmedStore,
       });
+      const writerEligibility = evaluateCurrentWriterEligibility(cartProposal);
       return {
         conversationId: session.id,
         turnId,
@@ -580,11 +579,13 @@ export class SmartCartAgent {
           "I found a Walmart cart for review. Please check the items before approving.",
         toolCalls: [],
         cartProposal,
-        approvedPlan: createApprovedCartPlan(
-          cartProposal,
-          this.config.approvalSecret,
-          session.latestConfirmedStore,
-        ),
+        approvedPlan: writerEligibility.eligible
+          ? createApprovedCartPlan(
+              cartProposal,
+              this.config.approvalSecret,
+              session.latestConfirmedStore,
+            )
+          : null,
         status: "proposal_ready",
       };
     }
@@ -653,13 +654,12 @@ export class SmartCartAgent {
 
   public approveProposal(conversationId: string | undefined, proposal: unknown) {
     const session = this.conversations.getOrCreate(conversationId);
+    const parsed = CartProposalSchema.parse(proposal);
+    assertCurrentWriterEligibleProposal(parsed);
     const resolved = CartProposalSchema.parse({
-      ...resolveEditableCartProposal(session, CartProposalSchema.parse(proposal)),
+      ...resolveEditableCartProposal(session, parsed),
       expectedStore: session.latestConfirmedStore,
     });
-    if (resolved.approvalEligible === false || resolved.quantityAwareWriteRequired === true) {
-      throw new Error("Recipe-backed proposal is not eligible for the current cart writer.");
-    }
     return createApprovedCartPlan(
       resolved,
       this.config.approvalSecret,
@@ -686,4 +686,42 @@ function idSuffix(value: string | null | undefined): string | null {
 
 function sanitizeDiagnosticMessage(message: string): string {
   return message.replace(/sk-[A-Za-z0-9_-]+/g, "sk-redacted").slice(0, 300);
+}
+
+function normalizeModelRecipeManifestArguments(argumentsValue: Record<string, unknown>): Record<string, unknown> {
+  const input = JSON.parse(JSON.stringify(argumentsValue)) as Record<string, unknown>;
+  const recipes = Array.isArray(input.recipes) ? input.recipes : [];
+  input.densityRegistry = [];
+  input.recipes = recipes.map((entry) => {
+    const recipe = entry && typeof entry === "object" ? { ...(entry as Record<string, unknown>) } : {};
+    const mode = typeof recipe.mode === "string" ? recipe.mode : null;
+    const recipeId = typeof recipe.recipeId === "string" && recipe.recipeId.trim()
+      ? recipe.recipeId
+      : typeof recipe.templateId === "string" && recipe.templateId.trim()
+        ? recipe.templateId
+        : "generated-recipe";
+    const name = typeof recipe.name === "string" && recipe.name.trim() ? recipe.name : recipeId;
+    if (mode === "template" || (typeof recipe.templateId === "string" && recipe.templateId.trim())) {
+      return {
+        recipeId,
+        name,
+        templateId: recipe.templateId,
+        category: "custom",
+        provenance: { type: "generated", label: "SmartCart model template reference" },
+        confidence: "medium",
+        baseYield: { value: 1, unit: "serving" },
+        ingredients: [],
+        components: [],
+        notes: "Template reference resolved server-side.",
+      };
+    }
+    delete recipe.mode;
+    return {
+      ...recipe,
+      templateId: null,
+      provenance: { type: "generated", label: "SmartCart generated recipe input" },
+      confidence: recipe.confidence === "low" ? "low" : "medium",
+    };
+  });
+  return input;
 }

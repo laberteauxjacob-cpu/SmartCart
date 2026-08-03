@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   badWeddingRecipeManifestInput,
+  auditCuratedTemplates,
   calibratedWeddingExpectedSharedTotals,
   calibratedWeddingRecipeManifestInput,
   calculateDishDemand,
@@ -8,6 +9,7 @@ import {
   calculateRecipeManifest,
   canonicalIngredientId,
   convertQuantity,
+  CURATED_RECIPE_TEMPLATES,
   hashRecipeManifestInput,
   normalizeRecipeCategory,
   parsePackageDescriptor,
@@ -36,6 +38,45 @@ function amountFor(
   });
   expect(converted.ok).toBe(true);
   return converted.ok ? converted.quantity.value : Number.NaN;
+}
+
+function templateIngredients(templateId: string): string[] {
+  const template = CURATED_RECIPE_TEMPLATES.find((entry) => entry.templateId === templateId);
+  expect(template, templateId).toBeTruthy();
+  return template?.ingredients.map((line) => line.ingredientId) ?? [];
+}
+
+function templateOnlyInput(templateId: string): RecipeManifestInput {
+  return RecipeManifestInputSchema.parse({
+    planningMetadata: { planId: `template-${templateId}` },
+    audienceSegments: [{ segmentId: "guests", label: "Guests", count: 30, servingMultiplier: 1 }],
+    serviceGroups: [],
+    dishes: [
+      {
+        dishId: "dish-template",
+        name: "Template dish",
+        recipeId: "recipe-template",
+        demand: { mode: "fixed", target: { value: 30, unit: "serving" }, roundingPolicy: "none" },
+        required: true,
+      },
+    ],
+    recipes: [
+      {
+        recipeId: "recipe-template",
+        name: "Template recipe",
+        templateId,
+        category: "custom",
+        provenance: { type: "generated", label: "model reference" },
+        confidence: "medium",
+        baseYield: { value: 1, unit: "serving" },
+        ingredients: [],
+        components: [],
+      },
+    ],
+    pantryInventory: [],
+    customIngredients: [],
+    densityRegistry: [],
+  });
 }
 
 function requirementFor(
@@ -572,6 +613,50 @@ describe("recipe quantity core", () => {
       .toMatchObject({ gramsPerMilliliter: 0.959, source: "built_in" });
   });
 
+  it("keeps curated templates complete, source-labeled, and able to materialize components", () => {
+    const templateIssues = auditCuratedTemplates();
+    expect(templateIssues.map((issue) => issue.code)).not.toContain("TEMPLATE_INCOMPLETE");
+    expect(templateIssues.map((issue) => issue.code)).not.toContain("TEMPLATE_COMPONENT_MISSING");
+    expect(templateIssues.map((issue) => issue.code)).not.toContain("TEMPLATE_SOURCE_UNVERIFIED");
+
+    for (const template of CURATED_RECIPE_TEMPLATES) {
+      expect(template.sourceMetadata.sourceType).toBe("internally_authored");
+      expect(template.sourceMetadata.sourceTitle.length).toBeGreaterThan(0);
+      expect(template.sourceMetadata.sourceOrganization).toMatch(/SmartCart/i);
+      expect(template.sourceMetadata.formulaVersion).toBeTruthy();
+    }
+
+    expect(templateIngredients("hummus")).toEqual(
+      expect.arrayContaining(["chickpeas-canned", "tahini", "lemon-juice"]),
+    );
+    expect(templateIngredients("dinner-rolls")).toEqual(
+      expect.arrayContaining(["flour-bread", "yeast-active-dry", "milk-whole"]),
+    );
+    expect(templateIngredients("brownie-bites")).toEqual(
+      expect.arrayContaining(["cocoa-powder", "chocolate-chips"]),
+    );
+    expect(templateIngredients("cookies")).toEqual(expect.arrayContaining(["chocolate-chips", "baking-soda"]));
+    expect(templateIngredients("mini-cupcakes")).toContain("baking-powder");
+    expect(templateIngredients("barbecue-sauce")).toEqual(
+      expect.arrayContaining(["ketchup", "vinegar-apple-cider", "mustard", "worcestershire-sauce"]),
+    );
+    expect(templateIngredients("barbecue-sauce")).not.toContain("bbq-sauce");
+
+    const componentManifest = calculateRecipeManifest(templateOnlyInput("barbecue-meatballs"));
+    expect(componentManifest.auditStatus).toBe("passed");
+    expect(componentManifest.normalizedRecipePlan[0]?.scaledComponents.map((entry) => entry.recipeId))
+      .toContain("barbecue-sauce");
+    expect(componentManifest.ingredientRequirements.map((requirement) => requirement.ingredientId))
+      .toEqual(expect.arrayContaining(["ketchup", "vinegar-apple-cider", "worcestershire-sauce"]));
+    expect(componentManifest.auditIssues.map((issue) => issue.code)).not.toContain(
+      "TEMPLATE_COMPONENT_MISSING",
+    );
+
+    const unknownTemplate = calculateRecipeManifest(templateOnlyInput("missing-template"));
+    expect(unknownTemplate.auditStatus).toBe("blocked");
+    expect(unknownTemplate.auditIssues.map((issue) => issue.code)).toContain("UNKNOWN_RECIPE_TEMPLATE");
+  });
+
   it("keeps the structural fixture deterministic and validates the calibrated wedding fixture", () => {
     const structural = calculateRecipeManifest(structuralWeddingRecipeManifestInput);
     const structuralRepeat = calculateRecipeManifest(structuralWeddingRecipeManifestInput);
@@ -582,9 +667,10 @@ describe("recipe quantity core", () => {
     expect(calibrated.guestEquivalents).toBe(92);
     expect(calibrated.internalSearchBatchPlan.map((batch) => batch.requirementIds.length)).toEqual([
       25,
-      22,
+      25,
+      13,
     ]);
-    expect(calibrated.ingredientRequirements.length).toBe(47);
+    expect(calibrated.ingredientRequirements.length).toBe(63);
     expect(calibrated.perServingPlausibility.every((entry) => entry.issueCodes.length === 0)).toBe(true);
 
     const byIngredient = new Map(

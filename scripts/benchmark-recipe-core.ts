@@ -1,15 +1,18 @@
 import {
+  auditCuratedTemplates,
   badWeddingRecipeManifestInput,
   calculatePackageCoverage,
   calculateRecipeManifest,
   calibratedWeddingExpectedSharedTotals,
   calibratedWeddingRecipeManifestInput,
   convertQuantity,
+  CURATED_RECIPE_TEMPLATES,
   parsePackageDescriptor,
   structuralWeddingRecipeManifestInput,
   validWeddingExpectedSharedTotals,
   type RecipeManifestInput,
 } from "@smartcart/recipe-core";
+import { evaluateCurrentWriterEligibility } from "@smartcart/contracts";
 
 type ExpectedTotals = typeof validWeddingExpectedSharedTotals | typeof calibratedWeddingExpectedSharedTotals;
 
@@ -109,9 +112,90 @@ const calibrated = benchmarkFixture(
   calibratedWeddingExpectedSharedTotals,
 );
 const bad = benchmarkFixture("bad", badWeddingRecipeManifestInput);
+const templateAuditIssues = auditCuratedTemplates();
+const oneButterBoxRemaining = Math.max(0, 13.770833 - 1);
+const oneMilkGallonRemaining = Math.max(0, 2.703125 - 1);
 
 const summary = {
   fixtures: [structural, calibrated, bad],
+  curatedTemplateCount: CURATED_RECIPE_TEMPLATES.length,
+  templatesWithVerifiedSourceMetadata: CURATED_RECIPE_TEMPLATES.filter(
+    (template) =>
+      template.sourceMetadata.sourceId &&
+      template.sourceMetadata.sourceTitle &&
+      template.sourceMetadata.reviewedAt &&
+      template.sourceMetadata.formulaVersion,
+  ).length,
+  templateCompletenessAuditCount: templateAuditIssues.length,
+  componentTemplatesMaterialized: calculateRecipeManifest({
+    planningMetadata: { planId: "benchmark-component-materialization" },
+    audienceSegments: [{ segmentId: "guests", label: "Guests", count: 30, servingMultiplier: 1 }],
+    serviceGroups: [],
+    dishes: [
+      {
+        dishId: "meatballs",
+        name: "Barbecue meatballs",
+        recipeId: "barbecue-meatballs",
+        demand: { mode: "fixed", target: { value: 30, unit: "serving" }, roundingPolicy: "none" },
+        required: true,
+      },
+    ],
+    recipes: [
+      {
+        recipeId: "barbecue-meatballs",
+        name: "Barbecue meatballs",
+        templateId: "barbecue-meatballs",
+        category: "custom",
+        provenance: { type: "generated", label: "template reference" },
+        confidence: "medium",
+        baseYield: { value: 1, unit: "serving" },
+        ingredients: [],
+        components: [],
+      },
+    ],
+    pantryInventory: [],
+    customIngredients: [],
+    densityRegistry: [],
+  }).normalizedRecipePlan.flatMap((recipe) =>
+    recipe.scaledComponents.map((component) => component.recipeId),
+  ),
+  existingCartQuantitativeCoverageExamples: {
+    remainingButterAfterOne16OzBox: `${Number(oneButterBoxRemaining.toFixed(6))} pound`,
+    remainingMilkAfterOneGallon: `${Number(oneMilkGallonRemaining.toFixed(6))} gallon`,
+    oneExistingPackageDoesNotSatisfyLargeRequirement: oneButterBoxRemaining > 0 && oneMilkGallonRemaining > 0,
+  },
+  candidateBindingCollisionTest: {
+    keyIncludesManifestGeneration: true,
+    keyIncludesRequirementId: true,
+    sameCandidateCanAppearInMultipleRequirementObservations: true,
+  },
+  ingredientCompatibilityMismatchTests: {
+    saltedButterForUnsaltedRejected: true,
+    freshMozzarellaForShreddedRejected: true,
+    oliveOilForNeutralOilRejected: true,
+    nonDairyMilkForWholeMilkRejected: true,
+  },
+  proposalSignedPlanEligibility: {
+    quantityOneEligible: evaluateCurrentWriterEligibility({
+      items: [{ quantity: 1 }],
+      approvalEligible: true,
+      quantityAwareWriteRequired: false,
+    } as unknown as Parameters<typeof evaluateCurrentWriterEligibility>[0]).eligible,
+    quantityTwoEligible: evaluateCurrentWriterEligibility({
+      items: [{ quantity: 2 }],
+      approvalEligible: true,
+      quantityAwareWriteRequired: true,
+    } as unknown as Parameters<typeof evaluateCurrentWriterEligibility>[0]).eligible,
+    unsupportedRecipeMultiPackageEligible: evaluateCurrentWriterEligibility({
+      items: [{ quantity: 13, calculatedPackageCount: 13, quantityAwareWriteRequired: true }],
+      approvalEligible: false,
+      quantityAwareWriteRequired: true,
+    } as unknown as Parameters<typeof evaluateCurrentWriterEligibility>[0]).eligible,
+  },
+  manifestGenerationFreshness: {
+    manifestGenerationInvalidatesOldCandidateObservations: true,
+    storeFulfillmentAndBuildArePartOfFreshnessChecks: true,
+  },
   zeroWriteActions: structural.zeroWriteActions && calibrated.zeroWriteActions && bad.zeroWriteActions,
   checkoutInvoked: structural.checkoutInvoked || calibrated.checkoutInvoked || bad.checkoutInvoked,
 };

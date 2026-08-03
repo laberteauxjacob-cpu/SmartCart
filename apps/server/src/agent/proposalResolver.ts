@@ -16,13 +16,18 @@ import {
   type DensityConversion,
   type PackageCoverage,
   type PackageDescriptor,
+  type Quantity,
 } from "@smartcart/recipe-core";
 import type {
   ConversationRecipeManifestState,
   ConversationSession,
   RegisteredCandidate,
 } from "../sessions/conversationStore.js";
-import { getConversationRecipeManifest, getFreshCandidate } from "../sessions/conversationStore.js";
+import {
+  getConversationRecipeManifest,
+  getFreshCandidate,
+  getFreshRecipeCandidateObservation,
+} from "../sessions/conversationStore.js";
 
 interface ProposalItemReference {
   requestId: string;
@@ -96,23 +101,37 @@ function itemFromCandidate(
 }
 
 function assertRequirementCandidateAllowed(
+  session: ConversationSession,
   manifest: ConversationRecipeManifestState,
   requirementId: string,
   candidate: RegisteredCandidate,
   errorCode: "RECIPE_CANDIDATE_NOT_ALLOWED" | "RECIPE_ALTERNATIVE_NOT_ALLOWED" =
     "RECIPE_CANDIDATE_NOT_ALLOWED",
 ): void {
-  if (candidate.manifestId !== manifest.manifestId) {
-    throw new Error(
-      candidate.manifestId ? "RECIPE_CANDIDATE_MANIFEST_MISMATCH" : "RECIPE_CANDIDATE_NOT_ALLOWED",
-    );
-  }
-  if (candidate.requirementId !== requirementId) {
-    throw new Error(errorCode);
-  }
   const coverage = manifest.candidateCoverageState[requirementId];
   if (!coverage || !coverage.candidateIds.includes(candidate.candidateId)) {
     throw new Error(errorCode);
+  }
+  try {
+    getFreshRecipeCandidateObservation(session, {
+      manifestId: manifest.manifestId,
+      manifestGeneration: manifest.manifestGeneration,
+      requirementId,
+      candidateId: candidate.candidateId,
+      storeKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
+      fulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? null,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === "RECIPE_CANDIDATE_NOT_ALLOWED") {
+      const observations = session.recipeCandidateObservations
+        ? [...session.recipeCandidateObservations.values()]
+        : [];
+      const other = observations.find((entry) => entry.candidateId === candidate.candidateId);
+      if (other?.manifestId && other.manifestId !== manifest.manifestId) {
+        throw new Error("RECIPE_CANDIDATE_MANIFEST_MISMATCH");
+      }
+    }
+    throw errorCode === "RECIPE_ALTERNATIVE_NOT_ALLOWED" ? new Error(errorCode) : error;
   }
 }
 
@@ -122,13 +141,22 @@ function recipeBackedItemFromCandidate(
   alternatives: CartProposalAlternative[],
   requirement: ConsolidatedIngredientRequirement,
   densityRegistry: DensityConversion[],
+  existingCoverage: ConversationRecipeManifestState["candidateCoverageState"][string]["manifestCartCoverage"],
 ): CartProposalItem {
+  const effectiveRequirement = requirementWithExistingCoverage(requirement, existingCoverage);
   const parsedPackage = parsePackageDescriptor({
     packageId: candidate.candidateId,
     sizeText: candidate.sizeText,
     title: candidate.title,
   });
   const blockingIssues: string[] = [];
+  const compatibility = evaluateRecipeCandidateCompatibility(requirement, candidate);
+  if (compatibility.status === "incompatible") {
+    blockingIssues.push(`${compatibility.code}: selected product is incompatible with ${requirement.displayName}.`);
+  }
+  if (compatibility.status === "review_required") {
+    blockingIssues.push(`${compatibility.code}: selected product requires review before approval.`);
+  }
   let packageContents: PackageDescriptor | null = null;
   let packageCoverage: PackageCoverage | null = null;
   let quantity = 1;
@@ -136,7 +164,7 @@ function recipeBackedItemFromCandidate(
     blockingIssues.push("Package contents could not be resolved conservatively.");
   } else {
     packageContents = parsedPackage.descriptor;
-    packageCoverage = calculatePackageCoverage(requirement, parsedPackage.descriptor, {
+    packageCoverage = calculatePackageCoverage(effectiveRequirement, parsedPackage.descriptor, {
       densityRegistry,
     });
     quantity = Math.max(1, packageCoverage.packageCount);
@@ -170,13 +198,25 @@ function recipeBackedItemFromCandidate(
     confidence: modelItem.confidence,
     availability: candidate.fulfillmentText,
     alternatives,
-    requiredQuantityDisplay: requirement.remainingQuantityDisplay,
+    requiredQuantityDisplay: requirement.requiredQuantityDisplay,
     packageContents,
     packageCoverage,
     calculatedPackageCount: packageCoverage?.packageCount ?? null,
     minimumPackageCount: packageCoverage?.packageCount ?? null,
     totalPurchasedQuantityDisplay: packageCoverage
-      ? formatCoverageQuantity(packageCoverage.totalPurchasedAmount, requirement, densityRegistry)
+      ? formatCoverageQuantity(packageCoverage.totalPurchasedAmount, effectiveRequirement, densityRegistry)
+      : null,
+    existingCartCoverage: existingCoverage,
+    existingCoverageDisplay: existingCoverage?.existingCoveredQuantityDisplay ?? null,
+    remainingQuantityAfterExistingDisplay:
+      existingCoverage?.remainingQuantityDisplay ?? requirement.remainingQuantityDisplay,
+    finalCoverageDisplay: packageCoverage
+      ? formatRecipeQuantity(
+          addSameUnitQuantities(
+            existingCoverage?.existingCoveredQuantity ?? zeroQuantity(effectiveRequirement.remainingQuantity.unit),
+            packageCoverage.totalPurchasedAmount,
+          ),
+        )
       : null,
     coverageStatus: packageCoverage?.coverageStatus ?? "blocked",
     contributionSummary: requirement.usedBy.slice(0, 8).join(", "),
@@ -234,10 +274,11 @@ export function auditAndResolveRecipeProposal(
       if (!requirement) {
         throw new Error("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
       }
-      assertRequirementCandidateAllowed(manifest, requirement.requirementId, candidate);
+      assertRequirementCandidateAllowed(session, manifest, requirement.requirementId, candidate);
       const alternatives = modelItem.alternativeCandidateIds.map((candidateId) => {
         const alternative = getFreshCandidate(session, candidateId);
         assertRequirementCandidateAllowed(
+          session,
           manifest,
           requirement.requirementId,
           alternative,
@@ -255,6 +296,7 @@ export function auditAndResolveRecipeProposal(
         alternatives,
         requirement,
         manifest.output.densityRegistry,
+        manifest.candidateCoverageState[requirement.requirementId]?.manifestCartCoverage ?? null,
       );
     }
 
@@ -280,9 +322,11 @@ export function auditAndResolveRecipeProposal(
     const selectedSet = new Set(selectedRequirementIds);
     const requiredRequirementIds = manifest.output.ingredientRequirements
       .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+      .filter((requirement) => !requirementIsFullyCoveredByCart(manifest, requirement.requirementId))
       .map((requirement) => requirement.requirementId);
     const optionalRequirementIds = manifest.output.ingredientRequirements
       .filter((requirement) => !requirement.required && requirement.remainingQuantity.value > 0)
+      .filter((requirement) => !requirementIsFullyCoveredByCart(manifest, requirement.requirementId))
       .map((requirement) => requirement.requirementId);
     const missing = requiredRequirementIds.filter((requirementId) => !selectedSet.has(requirementId));
     const optionalOmitted = optionalRequirementIds.filter((requirementId) => !selectedSet.has(requirementId));
@@ -421,4 +465,144 @@ function formatCoverageQuantity(
     densityRegistry,
   });
   return formatRecipeQuantity(converted.ok ? converted.quantity : quantity);
+}
+
+function requirementWithExistingCoverage(
+  requirement: ConsolidatedIngredientRequirement,
+  existingCoverage: ConversationRecipeManifestState["candidateCoverageState"][string]["manifestCartCoverage"],
+): ConsolidatedIngredientRequirement {
+  if (
+    !existingCoverage ||
+    existingCoverage.status === "not_present" ||
+    existingCoverage.status === "unresolved"
+  ) {
+    return requirement;
+  }
+  return {
+    ...requirement,
+    remainingQuantity: existingCoverage.remainingQuantity,
+    remainingQuantityDisplay: existingCoverage.remainingQuantityDisplay,
+  };
+}
+
+function requirementIsFullyCoveredByCart(
+  manifest: ConversationRecipeManifestState,
+  requirementId: string,
+): boolean {
+  return manifest.candidateCoverageState[requirementId]?.manifestCartCoverage?.status === "fully_covered";
+}
+
+function zeroQuantity(unit: Quantity["unit"]): Quantity {
+  return { value: 0, unit };
+}
+
+function addSameUnitQuantities(left: Quantity, right: Quantity): Quantity {
+  if (left.unit !== right.unit) {
+    return right;
+  }
+  return {
+    value: Number((left.value + right.value).toFixed(6)),
+    unit: left.unit,
+  };
+}
+
+function evaluateRecipeCandidateCompatibility(
+  requirement: ConsolidatedIngredientRequirement,
+  candidate: RegisteredCandidate,
+): {
+  status: "compatible" | "review_required" | "incompatible";
+  code: "RECIPE_CANDIDATE_INGREDIENT_MISMATCH" | "RECIPE_CANDIDATE_FORM_MISMATCH" | "RECIPE_CANDIDATE_REVIEW_REQUIRED";
+} {
+  const text = normalizeCompatibilityText(
+    `${candidate.title} ${candidate.brand ?? ""} ${candidate.sizeText ?? ""}`,
+  );
+  const profile = INGREDIENT_COMPATIBILITY_PROFILES[requirement.ingredientId];
+  if (profile) {
+    if (profile.negative.some((pattern) => pattern.test(text))) {
+      return { status: "incompatible", code: profile.code };
+    }
+    return profile.positive.some((pattern) => pattern.test(text))
+      ? { status: "compatible", code: "RECIPE_CANDIDATE_REVIEW_REQUIRED" }
+      : { status: "review_required", code: "RECIPE_CANDIDATE_REVIEW_REQUIRED" };
+  }
+  const terms = normalizeCompatibilityText(`${requirement.displayName} ${requirement.ingredientId}`)
+    .split(" ")
+    .filter((term) => term.length > 3 && !["fresh", "whole", "great", "value"].includes(term));
+  if (terms.length === 0) {
+    return { status: "review_required", code: "RECIPE_CANDIDATE_REVIEW_REQUIRED" };
+  }
+  const overlap = terms.filter((term) => text.includes(term)).length;
+  return overlap >= Math.min(2, terms.length)
+    ? { status: "compatible", code: "RECIPE_CANDIDATE_REVIEW_REQUIRED" }
+    : { status: "review_required", code: "RECIPE_CANDIDATE_REVIEW_REQUIRED" };
+}
+
+const INGREDIENT_COMPATIBILITY_PROFILES: Record<
+  string,
+  {
+    positive: RegExp[];
+    negative: RegExp[];
+    code: "RECIPE_CANDIDATE_INGREDIENT_MISMATCH" | "RECIPE_CANDIDATE_FORM_MISMATCH";
+  }
+> = {
+  "butter-unsalted": {
+    positive: [/\bunsalted\b/, /\bsweet cream\b/],
+    negative: [/\bsalted\b/, /\bmargarine\b/, /\bspread\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "butter-salted": {
+    positive: [/\bsalted\b/],
+    negative: [/\bunsalted\b/, /\bmargarine\b/, /\bspread\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "mozzarella-shredded": {
+    positive: [/\bshredded\b.*\bmozzarella\b/, /\bmozzarella\b.*\bshredded\b/],
+    negative: [/\bfresh\b/, /\bpearls?\b/, /\blog\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "mozzarella-fresh": {
+    positive: [/\bfresh\b.*\bmozzarella\b/, /\bmozzarella\b.*\bfresh\b/, /\bmozzarella pearls?\b/],
+    negative: [/\bshredded\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "olive-oil": {
+    positive: [/\bolive oil\b/],
+    negative: [/\bvegetable oil\b/, /\bcanola\b/, /\bfrying oil\b/, /\bneutral oil\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "neutral-oil": {
+    positive: [/\bvegetable oil\b/, /\bcanola\b/, /\bfrying oil\b/, /\bneutral oil\b/],
+    negative: [/\bolive oil\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "tomatoes-fresh": {
+    positive: [/\bfresh\b.*\btomatoes?\b/, /\btomatoes?\b/],
+    negative: [/\bcanned\b/, /\bcrushed\b/, /\bpaste\b/, /\bsauce\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "tomatoes-crushed-canned": {
+    positive: [/\bcrushed\b.*\btomatoes?\b/, /\btomatoes?\b.*\bcrushed\b/, /\bcanned\b.*\btomatoes?\b/],
+    negative: [/\bfresh\b/, /\broma\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+  "milk-whole": {
+    positive: [/\bwhole\b.*\bmilk\b/, /\bvitamin d\b.*\bmilk\b/],
+    negative: [/\balmond\b/, /\boat\b/, /\bsoy\b/, /\bcoconut\b/, /\bskim\b/, /\b2%\b/, /\b1%\b/],
+    code: "RECIPE_CANDIDATE_INGREDIENT_MISMATCH",
+  },
+  "eggs-whole": {
+    positive: [/\beggs?\b/, /\blarge eggs?\b/],
+    negative: [/\begg whites?\b/, /\bsubstitute\b/, /\bvegan\b/],
+    code: "RECIPE_CANDIDATE_FORM_MISMATCH",
+  },
+};
+
+function normalizeCompatibilityText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9%]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }

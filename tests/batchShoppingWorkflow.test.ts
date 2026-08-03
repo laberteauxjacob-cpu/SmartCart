@@ -1,6 +1,7 @@
 import type {
   BatchSearchResult,
   BatchSearchWalmartRequest,
+  CartLine,
   CartSnapshot,
   ProductCandidate,
   RetailerContext,
@@ -21,6 +22,10 @@ import {
   executeWalmartBatchSearch,
   type WalmartBatchSearchDeps,
 } from "../apps/extension/src/background/walmartBatchSearch.js";
+import {
+  evaluateManifestCartCoverage,
+  requestWithManifestCartCoverage,
+} from "../apps/extension/src/background/manifestCartCoverage.js";
 import { runSmartCartConversationLoop } from "../apps/extension/src/sidepanel/conversationLoop.js";
 
 describe("batch shopping workflow helpers", () => {
@@ -245,6 +250,131 @@ describe("extension batch search runner", () => {
     expect(output.results[0]).toMatchObject({ status: "already_satisfied" });
     expect(output.results[1]).toMatchObject({ requestId: "eggs", cacheHit: true });
     expect(output.existingCartItems).toHaveLength(1);
+  });
+
+  it("calculates recipe-manifest existing-cart coverage quantitatively before search", async () => {
+    const butterRequest = recipeRequirementRequest({
+      requirementId: "req-butter-unsalted",
+      ingredientId: "butter-unsalted",
+      displayName: "Unsalted butter",
+      remainingValue: 13.770833,
+      unit: "pound",
+    });
+    const milkRequest = recipeRequirementRequest({
+      requirementId: "req-milk-whole",
+      ingredientId: "milk-whole",
+      displayName: "Whole milk",
+      remainingValue: 2.703125,
+      unit: "gallon",
+    });
+
+    const butterCoverage = evaluateManifestCartCoverage(
+      [cartLine("Great Value Unsalted Butter, 16 oz Box, 4 Sticks", 1)],
+      butterRequest,
+    );
+    const milkCoverage = evaluateManifestCartCoverage(
+      [cartLine("Great Value Whole Vitamin D Milk, 1 Gallon", 1)],
+      milkRequest,
+    );
+    const fullCoverage = evaluateManifestCartCoverage(
+      [cartLine("Great Value Unsalted Butter, 16 oz Box, 4 Sticks", 2)],
+      recipeRequirementRequest({
+        requirementId: "req-small-butter",
+        ingredientId: "butter-unsalted",
+        displayName: "Unsalted butter",
+        remainingValue: 1.5,
+        unit: "pound",
+      }),
+    );
+    const unresolved = evaluateManifestCartCoverage(
+      [cartLine("Great Value Unsalted Butter Family Pack", 1)],
+      butterRequest,
+    );
+    const saltedMismatch = evaluateManifestCartCoverage(
+      [cartLine("Great Value Salted Butter, 16 oz Box", 1)],
+      butterRequest,
+    );
+
+    expect(butterCoverage).toMatchObject({
+      status: "partially_covered",
+      existingCoveredQuantity: { value: 1, unit: "pound" },
+      remainingQuantity: { value: 12.770833, unit: "pound" },
+    });
+    expect(milkCoverage).toMatchObject({
+      status: "partially_covered",
+      existingCoveredQuantity: { value: 1, unit: "gallon" },
+      remainingQuantity: { value: 1.703125, unit: "gallon" },
+    });
+    expect(requestWithManifestCartCoverage(butterRequest, butterCoverage)?.quantityNeededText).toBe(
+      "12.7708 pound",
+    );
+    expect(fullCoverage).toMatchObject({
+      status: "fully_covered",
+      existingCoveredQuantity: { value: 1.5, unit: "pound" },
+      remainingQuantity: { value: 0, unit: "pound" },
+    });
+    expect(unresolved).toMatchObject({
+      status: "unresolved",
+      existingCoveredQuantity: { value: 0, unit: "pound" },
+    });
+    expect(unresolved?.diagnosticCodes).toContain("PACKAGE_CONTENT_UNRESOLVED");
+    expect(saltedMismatch).toMatchObject({
+      status: "not_present",
+      existingCoveredQuantity: { value: 0, unit: "pound" },
+      remainingQuantity: { value: 13.770833, unit: "pound" },
+    });
+  });
+
+  it("does not skip recipe-manifest search when existing cart coverage is only partial", async () => {
+    const stats = makeRunnerStats();
+    let searchedQuantityText: string | null = null;
+    const deps = makeDeps(stats, {
+      cart: {
+        items: [cartLine("Great Value Unsalted Butter, 16 oz Box, 4 Sticks", 1)],
+        subtotal: 4,
+        itemCount: 1,
+        challengeDetected: false,
+      },
+      searchRequestInTab: async (_tabId, request) => {
+        searchedQuantityText = request.quantityNeededText;
+        return {
+          status: "complete",
+          candidates: [candidate("cand-butter", "Great Value Unsalted Butter, 16 oz Box")],
+          diagnosticCode: null,
+        };
+      },
+    });
+
+    const output = await executeWalmartBatchSearch(
+      {
+        mode: "recipe_manifest",
+        jobId: "recipe-butter",
+        manifestId: "manifest-a",
+        requirementIds: ["req-butter-unsalted"],
+        requests: [
+          recipeRequirementRequest({
+            requirementId: "req-butter-unsalted",
+            ingredientId: "butter-unsalted",
+            displayName: "Unsalted butter",
+            remainingValue: 13.770833,
+            unit: "pound",
+          }),
+        ],
+        refresh: false,
+      },
+      deps,
+    );
+
+    expect(stats.openedTabs).toHaveLength(1);
+    expect(searchedQuantityText).toBe("12.7708 pound");
+    expect(output.results[0]).toMatchObject({
+      status: "complete",
+      manifestCartCoverage: {
+        status: "partially_covered",
+        existingCoveredQuantity: { value: 1, unit: "pound" },
+        remainingQuantity: { value: 12.770833, unit: "pound" },
+      },
+    });
   });
 
   it("stops scheduling new requests after a Walmart challenge and closes opened tabs", async () => {
@@ -565,6 +695,49 @@ function makeBatchRequests(names: string[]): BatchSearchWalmartRequest[] {
     required: true,
     mealUses: ["weekly plan"],
   }));
+}
+
+function recipeRequirementRequest(options: {
+  requirementId: string;
+  ingredientId: string;
+  displayName: string;
+  remainingValue: number;
+  unit: NonNullable<BatchSearchWalmartRequest["recipeRequirement"]>["remainingQuantity"]["unit"];
+}): BatchSearchWalmartRequest {
+  return {
+    requestId: options.requirementId,
+    query: options.displayName,
+    ingredient: options.displayName,
+    quantityNeededText: `${options.remainingValue} ${options.unit}`,
+    preferredPackageText: "standard package",
+    maximumCandidates: 3,
+    required: true,
+    mealUses: ["wedding fixture"],
+    manifestId: "manifest-a",
+    requirementId: options.requirementId,
+    recipeRequirement: {
+      manifestId: "manifest-a",
+      requirementId: options.requirementId,
+      ingredientId: options.ingredientId,
+      displayName: options.displayName,
+      requiredQuantity: { value: options.remainingValue, unit: options.unit },
+      remainingQuantity: { value: options.remainingValue, unit: options.unit },
+      requiredQuantityDisplay: `${options.remainingValue} ${options.unit}`,
+      remainingQuantityDisplay: `${options.remainingValue} ${options.unit}`,
+      densityRegistry: [],
+    },
+  };
+}
+
+function cartLine(title: string, quantity: number): CartLine {
+  return {
+    itemId: title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60),
+    title,
+    quantity,
+    unitPrice: null,
+    lineTotal: null,
+    productUrl: "https://www.walmart.com/ip/sanitized/123456",
+  };
 }
 
 function makeRunnerStats() {

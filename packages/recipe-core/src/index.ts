@@ -101,6 +101,10 @@ export const RecipeAuditIssueCodeSchema = z.enum([
   "YIELD_UNIT_MISMATCH",
   "ZERO_EFFECTIVE_DISH_DEMAND",
   "EMPTY_SERVICE_GROUP",
+  "UNKNOWN_RECIPE_TEMPLATE",
+  "TEMPLATE_INCOMPLETE",
+  "TEMPLATE_COMPONENT_MISSING",
+  "TEMPLATE_SOURCE_UNVERIFIED",
 ]);
 export type RecipeAuditIssueCode = z.infer<typeof RecipeAuditIssueCodeSchema>;
 
@@ -280,9 +284,22 @@ export const RecipeTemplateSchema = z
       })
       .strict(),
     sourceLabel: z.string().min(1).max(240),
+    sourceMetadata: z
+      .object({
+        sourceId: z.string().min(1).max(120),
+        sourceType: z.enum(["public_domain", "institutional", "internally_authored"]),
+        sourceTitle: z.string().min(1).max(180),
+        sourceOrganization: z.string().min(1).max(180),
+        sourceUrl: z.string().url().nullable(),
+        reviewedAt: z.string().min(1).max(40),
+        formulaVersion: z.string().min(1).max(40),
+        notes: z.string().max(300),
+      })
+      .strict(),
     baseYield: YieldQuantitySchema,
     ingredients: z.array(RecipeIngredientLineSchema).default([]),
     components: z.array(RecipeComponentSchema).default([]),
+    essentialIngredientGroups: z.array(z.array(z.string().min(1).max(120)).min(1)).default([]),
     supportedYieldUnits: z.array(YieldUnitSchema).min(1),
     confidence: z.literal("high"),
   })
@@ -417,6 +434,37 @@ export const PerServingPlausibilityMetricSchema = z
   .strict();
 export type PerServingPlausibilityMetric = z.infer<typeof PerServingPlausibilityMetricSchema>;
 
+export const NormalizedRecipeIngredientSchema = z
+  .object({
+    ingredientId: z.string().min(1).max(120),
+    displayName: z.string().min(1).max(160),
+    quantity: QuantitySchema,
+    quantityDisplay: z.string().min(1).max(120),
+    required: z.boolean(),
+  })
+  .strict();
+export type NormalizedRecipeIngredient = z.infer<typeof NormalizedRecipeIngredientSchema>;
+
+export const NormalizedRecipePlanSchema = z
+  .object({
+    recipeId: z.string().min(1).max(120),
+    dishId: z.string().min(1).max(120),
+    name: z.string().min(1).max(180),
+    templateId: z.string().min(1).max(120).nullable(),
+    category: RecipeCategorySchema,
+    provenance: z.object({ type: RecipeProvenanceTypeSchema, label: z.string().min(1).max(160) }).strict(),
+    sourceMetadata: RecipeTemplateSchema.shape.sourceMetadata.nullable(),
+    baseYield: YieldQuantitySchema,
+    targetYield: YieldQuantitySchema,
+    scaleFactor: z.number(),
+    scaledIngredients: z.array(NormalizedRecipeIngredientSchema).max(200),
+    scaledComponents: z.array(RecipeComponentSchema).max(40),
+    auditStatus: AuditStatusSchema,
+    warnings: z.array(z.string().max(240)).max(40),
+  })
+  .strict();
+export type NormalizedRecipePlan = z.infer<typeof NormalizedRecipePlanSchema>;
+
 export const RecipeManifestOutputSchema = z
   .object({
     manifestId: z.string().min(1).max(120),
@@ -428,6 +476,7 @@ export const RecipeManifestOutputSchema = z
     dishScaleFactors: z.record(z.string(), z.number()),
     recipeUsages: z.array(RecipeUsageSchema),
     recipeScaleFactors: z.record(z.string(), z.number()),
+    normalizedRecipePlan: z.array(NormalizedRecipePlanSchema),
     perServingPlausibility: z.array(PerServingPlausibilityMetricSchema),
     densityRegistry: z.array(DensityConversionSchema),
     ingredientRequirements: z.array(ConsolidatedIngredientRequirementSchema),
@@ -655,6 +704,25 @@ const MANUAL_INGREDIENT_ALIASES: Record<string, string> = {
   "fresh roma tomatoes": "tomatoes-roma-fresh",
   "crushed canned tomatoes": "tomatoes-crushed-canned",
   "canned crushed tomatoes": "tomatoes-crushed-canned",
+  onions: "onions-yellow",
+  "yellow onions": "onions-yellow",
+  "lemon juice": "lemon-juice",
+  "lime juice": "lime-juice",
+  "active dry yeast": "yeast-active-dry",
+  yeast: "yeast-active-dry",
+  vanilla: "vanilla-extract",
+  "vanilla extract": "vanilla-extract",
+  cocoa: "cocoa-powder",
+  "cocoa powder": "cocoa-powder",
+  chocolate: "chocolate-chips",
+  "chocolate chips": "chocolate-chips",
+  breadcrumbs: "breadcrumbs-panko",
+  panko: "breadcrumbs-panko",
+  "apple cider vinegar": "vinegar-apple-cider",
+  "white vinegar": "vinegar-white",
+  ketchup: "ketchup",
+  mustard: "mustard",
+  tahini: "tahini",
 };
 
 function ingredientAliasMap(): Map<string, string> {
@@ -882,6 +950,34 @@ export const BUILT_IN_INGREDIENTS: IngredientDefinition[] = [
   ingredient("egg-whites", "Egg whites", "count", "whites", "egg whites", "each"),
   ingredient("kosher-salt", "Kosher salt", "mass", "kosher", "kosher salt", "pound"),
   ingredient("garlic", "Garlic", "mass", "fresh", "garlic", "pound"),
+  ingredient("onions-yellow", "Yellow onions", "mass", "fresh", "yellow onions", "pound", [
+    "onions",
+    "yellow onions",
+  ]),
+  ingredient("jalapenos", "Jalapenos", "mass", "fresh", "jalapenos", "pound"),
+  ingredient("cilantro", "Cilantro", "mass", "fresh", "cilantro", "ounce"),
+  ingredient("lemon-juice", "Lemon juice", "volume", null, "lemon juice", "quart"),
+  ingredient("lime-juice", "Lime juice", "volume", null, "lime juice", "quart"),
+  ingredient("tahini", "Tahini", "mass", null, "tahini", "pound"),
+  ingredient("mayonnaise", "Mayonnaise", "volume", null, "mayonnaise", "quart"),
+  ingredient("mustard", "Mustard", "volume", null, "mustard", "quart"),
+  ingredient("worcestershire-sauce", "Worcestershire sauce", "volume", null, "worcestershire sauce", "fluid_ounce"),
+  ingredient("ketchup", "Ketchup", "volume", null, "ketchup", "quart"),
+  ingredient("vinegar-apple-cider", "Apple cider vinegar", "volume", null, "apple cider vinegar", "quart"),
+  ingredient("vinegar-white", "White vinegar", "volume", null, "white vinegar", "quart"),
+  ingredient("baking-powder", "Baking powder", "mass", null, "baking powder", "ounce"),
+  ingredient("baking-soda", "Baking soda", "mass", null, "baking soda", "ounce"),
+  ingredient("yeast-active-dry", "Active dry yeast", "mass", null, "active dry yeast", "ounce", [
+    "active dry yeast",
+    "yeast",
+  ]),
+  ingredient("vanilla-extract", "Vanilla extract", "volume", null, "vanilla extract", "fluid_ounce"),
+  ingredient("cocoa-powder", "Cocoa powder", "mass", null, "cocoa powder", "pound"),
+  ingredient("chocolate-chips", "Chocolate chips", "mass", null, "chocolate chips", "pound"),
+  ingredient("breadcrumbs-panko", "Panko breadcrumbs", "mass", null, "panko breadcrumbs", "pound", [
+    "breadcrumbs",
+    "panko",
+  ]),
   ingredient("ground-beef", "Ground beef", "mass", "ground", "ground beef", "pound"),
   ingredient("ground-pork", "Ground pork", "mass", "ground", "ground pork", "pound"),
   ingredient("chicken-thigh-bone-in", "Bone-in chicken thighs", "mass", "bone-in", "chicken thighs", "pound"),
@@ -1208,8 +1304,27 @@ function convertYieldQuantity(
 
 function auditStructuralIntegrity(input: RecipeManifestInput): RecipeAuditIssue[] {
   const parsed = RecipeManifestInputSchema.parse(input);
-  const issues: RecipeAuditIssue[] = [];
+  const issues: RecipeAuditIssue[] = [...auditCuratedTemplates()];
   const builtIns = builtInIngredientIds();
+  for (const recipe of parsed.recipes) {
+    if (!recipe.templateId) {
+      continue;
+    }
+    const selectedTemplate = getCuratedRecipeTemplate(recipe.templateId);
+    if (!selectedTemplate) {
+      issues.push(
+        issue(
+          "UNKNOWN_RECIPE_TEMPLATE",
+          "error",
+          "Recipe references an unknown SmartCart curated template.",
+          { templateId: recipe.templateId },
+          { recipeId: recipe.recipeId },
+        ),
+      );
+      continue;
+    }
+    issues.push(...auditTemplateCompleteness(selectedTemplate, recipe.recipeId));
+  }
   for (const id of duplicateIds(parsed.audienceSegments, (segment) => segment.segmentId)) {
     issues.push(issue("DUPLICATE_AUDIENCE_SEGMENT_ID", "error", "Audience segment IDs must be unique.", { segmentId: id }));
   }
@@ -1343,7 +1458,73 @@ function auditStructuralIntegrity(input: RecipeManifestInput): RecipeAuditIssue[
             { recipeId: recipe.recipeId },
           ),
         );
+        if (recipe.templateId) {
+          const selectedTemplate = getCuratedRecipeTemplate(recipe.templateId);
+          if (selectedTemplate?.components.some((component) => component.recipeId === componentRecipeId)) {
+            issues.push(
+              issue(
+                "TEMPLATE_COMPONENT_MISSING",
+                "error",
+                "Curated template component could not be materialized.",
+                { templateId: recipe.templateId, componentRecipeId },
+                { recipeId: recipe.recipeId },
+              ),
+            );
+          }
+        }
       }
+    }
+  }
+  return issues;
+}
+
+export function auditCuratedTemplates(
+  templates: RecipeTemplate[] = CURATED_RECIPE_TEMPLATES,
+): RecipeAuditIssue[] {
+  return templates.flatMap((template) => auditTemplateCompleteness(template, template.templateId));
+}
+
+function auditTemplateCompleteness(template: RecipeTemplate, recipeId: string): RecipeAuditIssue[] {
+  const issues: RecipeAuditIssue[] = [];
+  if (
+    template.sourceMetadata.sourceType !== "internally_authored" &&
+    !template.sourceMetadata.sourceUrl
+  ) {
+    issues.push(
+      issue(
+        "TEMPLATE_SOURCE_UNVERIFIED",
+        "warning",
+        "External template source metadata must include a source URL or reference.",
+        { templateId: template.templateId, sourceType: template.sourceMetadata.sourceType },
+        { recipeId },
+      ),
+    );
+  }
+  const ingredientIds = new Set(template.ingredients.map((entry) => canonicalIngredientId(entry.ingredientId)));
+  for (const group of template.essentialIngredientGroups) {
+    if (!group.some((ingredientId) => ingredientIds.has(canonicalIngredientId(ingredientId)))) {
+      issues.push(
+        issue(
+          "TEMPLATE_INCOMPLETE",
+          "error",
+          "Curated template is missing a declared essential ingredient group.",
+          { templateId: template.templateId, group },
+          { recipeId },
+        ),
+      );
+    }
+  }
+  for (const component of template.components) {
+    if (!getCuratedRecipeTemplate(component.recipeId)) {
+      issues.push(
+        issue(
+          "TEMPLATE_COMPONENT_MISSING",
+          "error",
+          "Curated template references a component with no curated template.",
+          { templateId: template.templateId, componentRecipeId: component.recipeId },
+          { recipeId },
+        ),
+      );
     }
   }
   return issues;
@@ -2069,6 +2250,7 @@ export function calculateRecipeManifest(input: RecipeManifestInput): RecipeManif
     dishScaleFactors,
     recipeUsages,
     recipeScaleFactors,
+    normalizedRecipePlan: buildNormalizedRecipePlan(parsed, demand.dishTargets, issues),
     perServingPlausibility: plausibility.metrics,
     densityRegistry: densityContext.registry,
     ingredientRequirements: requirements,
@@ -2085,6 +2267,72 @@ function statusForRequirement(
 ): AuditStatus {
   const relevant = issues.filter((entry) => entry.requirementId === requirement.requirementId);
   return statusFromIssues(relevant);
+}
+
+function buildNormalizedRecipePlan(
+  input: RecipeManifestInput,
+  dishTargets: DishTarget[],
+  issues: RecipeAuditIssue[],
+): NormalizedRecipePlan[] {
+  const recipes = new Map(input.recipes.map((recipe) => [recipe.recipeId, recipe]));
+  const catalog = catalogFor(input);
+  return dishTargets.flatMap((target) => {
+    const recipe = recipes.get(target.recipeId);
+    if (!recipe) {
+      return [];
+    }
+    const template = recipe.templateId ? getCuratedRecipeTemplate(recipe.templateId) : null;
+    const scale = decimal(target.scaleFactor);
+    const scaledIngredients = recipe.ingredients.flatMap((line) => {
+      if (quantityDecimal(line.quantity).lte(0)) {
+        return [];
+      }
+      const ingredientId = canonicalIngredientId(line.ingredientId);
+      const definition = catalog.get(ingredientId);
+      const quantity = makeQuantity(quantityDecimal(line.quantity).mul(scale), line.quantity.unit);
+      return [NormalizedRecipeIngredientSchema.parse({
+        ingredientId,
+        displayName: line.displayName ?? definition?.displayName ?? ingredientId.replace(/-/g, " "),
+        quantity,
+        quantityDisplay: formatRecipeQuantity(quantity),
+        required: line.required,
+      })];
+    });
+    const scaledComponents = recipe.components.flatMap((component) => {
+      const batchesPerBaseYield = decimal(component.batchesPerBaseYield).mul(scale);
+      if (batchesPerBaseYield.lte(0)) {
+        return [];
+      }
+      return [RecipeComponentSchema.parse({
+        recipeId: component.recipeId,
+        batchesPerBaseYield: toStableNumber(batchesPerBaseYield),
+      })];
+    });
+    const relevantIssues = issues.filter(
+      (entry) => entry.recipeId === recipe.recipeId || entry.dishId === target.dishId,
+    );
+    return [
+      NormalizedRecipePlanSchema.parse({
+        recipeId: recipe.recipeId,
+        dishId: target.dishId,
+        name: recipe.name,
+        templateId: recipe.templateId ?? null,
+        category: recipe.category,
+        provenance: recipe.provenance,
+        sourceMetadata: template?.sourceMetadata ?? null,
+        baseYield: recipe.baseYield,
+        targetYield: target.targetOutput,
+        scaleFactor: target.scaleFactor,
+        scaledIngredients,
+        scaledComponents,
+        auditStatus: statusFromIssues(relevantIssues),
+        warnings: relevantIssues
+          .filter((entry) => entry.severity !== "info")
+          .map((entry) => entry.message)
+          .slice(0, 40),
+      }),
+    ];
+  });
 }
 
 function statusFromIssues(issues: RecipeAuditIssue[]): AuditStatus {
@@ -3302,6 +3550,7 @@ function template(
   baseYield: YieldQuantity,
   ingredients: RecipeIngredientLine[],
   components: RecipeComponent[] = [],
+  essentialIngredientGroups: string[][] = ingredients.map((entry) => [entry.ingredientId]),
 ): RecipeTemplate {
   return RecipeTemplateSchema.parse({
     templateId,
@@ -3313,10 +3562,21 @@ function template(
       label: "SmartCart curated baseline recipes requiring owner review for final event execution.",
     },
     sourceLabel:
-      "SmartCart normalized institutional-yield baseline; factual ratios only, no copied recipe prose.",
+      "SmartCart internally authored baseline formula; factual ratios only, no copied recipe prose.",
+    sourceMetadata: {
+      sourceId: `smartcart-${templateId}-2026-08`,
+      sourceType: "internally_authored",
+      sourceTitle: canonicalName,
+      sourceOrganization: "SmartCart",
+      sourceUrl: null,
+      reviewedAt: "2026-08-03",
+      formulaVersion: "2026.08",
+      notes: "SmartCart curated baseline recipes requiring owner review for final event execution.",
+    },
     baseYield,
     ingredients,
     components,
+    essentialIngredientGroups,
     supportedYieldUnits: [baseYield.unit],
     confidence: "high",
   });
@@ -3331,30 +3591,38 @@ export const CURATED_RECIPE_TEMPLATES: RecipeTemplate[] = [
   ]),
   template("hummus", "Hummus", "hummus", { value: 20, unit: "serving" }, [
     line("chickpeas-canned", 5, "pound"),
+    line("tahini", 1, "pound"),
+    line("lemon-juice", 0.25, "quart"),
     line("olive-oil", 0.25, "gallon"),
     line("garlic", 0.15, "pound"),
     line("kosher-salt", 0.08, "pound"),
-  ]),
+  ], [], [["chickpeas-canned"], ["tahini"], ["lemon-juice", "lime-juice"], ["garlic"]]),
   template("spinach-artichoke-dip", "Spinach-artichoke dip", "hot_dip", { value: 16, unit: "serving" }, [
     line("cream-cheese", 2, "pound"),
     line("sour-cream", 2, "pound"),
+    line("mayonnaise", 0.5, "quart"),
     line("mozzarella-shredded", 1, "pound"),
     line("spinach-frozen", 2, "pound"),
     line("artichoke-hearts", 2, "pound"),
+    line("garlic", 0.08, "pound"),
     line("kosher-salt", 0.08, "pound"),
   ]),
   template("barbecue-meatballs", "Barbecue meatballs", "meatballs", { value: 30, unit: "serving" }, [
     line("ground-beef", 8, "pound"),
     line("ground-pork", 4, "pound"),
     line("eggs-whole", 3, "each"),
-    line("flour-all-purpose", 0.5, "pound"),
+    line("breadcrumbs-panko", 1.25, "pound"),
+    line("onions-yellow", 1, "pound"),
     line("kosher-salt", 0.12, "pound"),
   ], [{ recipeId: "barbecue-sauce", batchesPerBaseYield: 1 }]),
-  template("barbecue-sauce", "Barbecue sauce", "sauce", { value: 1, unit: "batch" }, [
-    line("bbq-sauce", 0.75, "quart"),
+  template("barbecue-sauce", "Homemade barbecue sauce", "sauce", { value: 1, unit: "batch" }, [
+    line("ketchup", 0.75, "quart"),
+    line("vinegar-apple-cider", 0.25, "quart"),
+    line("mustard", 0.125, "quart"),
+    line("worcestershire-sauce", 4, "fluid_ounce"),
     line("sugar-brown", 0.5, "pound"),
-    line("sugar-granulated", 0.25, "pound"),
-  ]),
+    line("garlic", 0.05, "pound"),
+  ], [], [["ketchup"], ["vinegar-apple-cider", "vinegar-white"], ["mustard"], ["worcestershire-sauce"]]),
   template("caprese-skewers", "Caprese skewers", "appetizer", { value: 150, unit: "piece" }, [
     line("mozzarella-fresh", 5, "pound"),
     line("tomatoes-roma-fresh", 10, "pound"),
@@ -3370,6 +3638,10 @@ export const CURATED_RECIPE_TEMPLATES: RecipeTemplate[] = [
   ], [{ recipeId: "salsa", batchesPerBaseYield: 1 }]),
   template("salsa", "Salsa", "sauce", { value: 1, unit: "batch" }, [
     line("tomatoes-fresh", 4, "pound"),
+    line("onions-yellow", 1, "pound"),
+    line("jalapenos", 0.25, "pound"),
+    line("cilantro", 2, "ounce"),
+    line("lime-juice", 0.125, "quart"),
     line("garlic", 0.1, "pound"),
     line("kosher-salt", 0.04, "pound"),
   ]),
@@ -3410,20 +3682,24 @@ export const CURATED_RECIPE_TEMPLATES: RecipeTemplate[] = [
   ], [{ recipeId: "vinaigrette", batchesPerBaseYield: 1 }]),
   template("vinaigrette", "Vinaigrette", "dressing", { value: 1, unit: "batch" }, [
     line("olive-oil", 0.05, "gallon"),
-    line("vinegar", 0.05, "gallon"),
+    line("vinegar-apple-cider", 0.05, "gallon"),
+    line("mustard", 0.02, "quart"),
     line("kosher-salt", 0.01, "pound"),
   ]),
   template("dinner-rolls", "Dinner rolls", "yeast_bread", { value: 24, unit: "piece" }, [
     line("flour-bread", 2, "pound"),
+    line("yeast-active-dry", 0.25, "ounce"),
+    line("milk-whole", 0.25, "gallon"),
     line("butter-unsalted", 0.25, "pound"),
     line("eggs-whole", 1, "each"),
     line("sugar-granulated", 0.125, "pound"),
     line("kosher-salt", 0.05, "pound"),
-  ]),
+  ], [], [["flour-bread"], ["yeast-active-dry"], ["milk-whole"], ["butter-unsalted"]]),
   template("chicken-tenders", "Chicken tenders", "fried_meat", { value: 16, unit: "serving" }, [
     line("chicken-tenders", 4, "pound"),
     line("buttermilk", 0.5, "gallon"),
     line("flour-all-purpose", 1.5, "pound"),
+    line("breadcrumbs-panko", 1, "pound"),
     line("neutral-oil", 1, "gallon"),
     line("eggs-whole", 4, "each"),
     line("kosher-salt", 0.05, "pound"),
@@ -3444,28 +3720,37 @@ export const CURATED_RECIPE_TEMPLATES: RecipeTemplate[] = [
     line("eggs-whole", 12, "each"),
     line("flour-all-purpose", 3, "pound"),
     line("sugar-granulated", 5, "pound"),
+    line("cocoa-powder", 1.5, "pound"),
+    line("chocolate-chips", 1.5, "pound"),
+    line("vanilla-extract", 4, "fluid_ounce"),
     line("kosher-salt", 0.05, "pound"),
-  ]),
-  template("cookies", "Cookies", "cookies", { value: 180, unit: "piece" }, [
+  ], [], [["cocoa-powder", "chocolate-chips"]]),
+  template("cookies", "Chocolate chip cookies", "cookies", { value: 180, unit: "piece" }, [
     line("butter-unsalted", 3, "pound"),
     line("eggs-whole", 12, "each"),
     line("flour-all-purpose", 5, "pound"),
     line("sugar-granulated", 4, "pound"),
     line("sugar-brown", 3, "pound"),
+    line("chocolate-chips", 4, "pound"),
+    line("vanilla-extract", 4, "fluid_ounce"),
+    line("baking-soda", 3, "ounce"),
     line("kosher-salt", 0.05, "pound"),
-  ]),
+  ], [], [["chocolate-chips"], ["baking-soda"]]),
   template("mini-cupcakes", "Mini cupcakes", "cupcakes", { value: 120, unit: "piece" }, [
     line("butter-unsalted", 1.5, "pound"),
     line("eggs-whole", 12, "each"),
     line("milk-whole", 0.5, "gallon"),
     line("flour-all-purpose", 4, "pound"),
     line("sugar-granulated", 5, "pound"),
+    line("baking-powder", 4, "ounce"),
+    line("vanilla-extract", 4, "fluid_ounce"),
     line("kosher-salt", 0.04, "pound"),
-  ], [{ recipeId: "buttercream", batchesPerBaseYield: 1 }]),
+  ], [{ recipeId: "buttercream", batchesPerBaseYield: 1 }], [["baking-powder"]]),
   template("buttercream", "Buttercream", "buttercream", { value: 1, unit: "batch" }, [
     line("butter-unsalted", 2, "pound"),
     line("sugar-powdered", 6, "pound"),
     line("cream-heavy", 0.5, "quart"),
+    line("vanilla-extract", 2, "fluid_ounce"),
   ]),
   template("popcorn", "Popcorn", "popcorn", { value: 100, unit: "serving" }, [
     line("popcorn-kernels", 4, "pound"),
@@ -3480,30 +3765,56 @@ export function getCuratedRecipeTemplate(templateId: string): RecipeTemplate | n
 }
 
 function applyCuratedRecipeTemplates(input: RecipeManifestInput): RecipeManifestInput {
-  const recipes = input.recipes.map((recipe) => {
-    if (!recipe.templateId) {
-      return recipe;
+  const recipesById = new Map(input.recipes.map((recipe) => [recipe.recipeId, recipe]));
+  const outputRecipes: RecipeDefinition[] = [];
+  const materializedComponentIds = new Set<string>();
+  const resolveRecipe = (recipe: RecipeDefinition): RecipeDefinition => {
+    const selectedTemplate = recipe.templateId ? getCuratedRecipeTemplate(recipe.templateId) : null;
+    return selectedTemplate
+      ? RecipeDefinitionSchema.parse({
+          ...recipe,
+          name: recipe.name || selectedTemplate.canonicalName,
+          category: selectedTemplate.category,
+          provenance: selectedTemplate.provenance,
+          confidence: selectedTemplate.confidence,
+          baseYield: selectedTemplate.baseYield,
+          ingredients: selectedTemplate.ingredients,
+          components: selectedTemplate.components,
+          notes: recipe.notes ?? selectedTemplate.sourceLabel,
+        })
+      : recipe;
+  };
+  const ensureComponents = (recipe: RecipeDefinition): void => {
+    for (const component of recipe.components) {
+      if (
+        outputRecipes.some((entry) => entry.recipeId === component.recipeId) ||
+        materializedComponentIds.has(component.recipeId)
+      ) {
+        continue;
+      }
+      if (recipesById.has(component.recipeId)) {
+        continue;
+      }
+      const componentTemplate = getCuratedRecipeTemplate(component.recipeId);
+      if (componentTemplate) {
+        materializedComponentIds.add(component.recipeId);
+        const resolvedComponent = resolveRecipe(
+          templateReferenceRecipe(component.recipeId, componentTemplate.canonicalName, componentTemplate.templateId),
+        );
+        outputRecipes.push(resolvedComponent);
+        ensureComponents(resolvedComponent);
+      }
     }
-    const selectedTemplate = getCuratedRecipeTemplate(recipe.templateId);
-    if (!selectedTemplate) {
-      return recipe;
-    }
-    return RecipeDefinitionSchema.parse({
-      ...recipe,
-      name: recipe.name || selectedTemplate.canonicalName,
-      category: selectedTemplate.category,
-      provenance: selectedTemplate.provenance,
-      confidence: selectedTemplate.confidence,
-      baseYield: selectedTemplate.baseYield,
-      ingredients: selectedTemplate.ingredients,
-      components: selectedTemplate.components,
-      notes: recipe.notes ?? selectedTemplate.sourceLabel,
-    });
-  });
-  return RecipeManifestInputSchema.parse({ ...input, recipes });
+  };
+  for (const recipe of input.recipes) {
+    const resolved = resolveRecipe(recipe);
+    outputRecipes.push(resolved);
+    ensureComponents(resolved);
+  }
+  return RecipeManifestInputSchema.parse({ ...input, recipes: outputRecipes });
 }
 
-function templateRecipe(recipeId: string, name: string, templateId = recipeId): RecipeDefinition {
+function templateReferenceRecipe(recipeId: string, name: string, templateId = recipeId): RecipeDefinition {
   return RecipeDefinitionSchema.parse({
     recipeId,
     name,
@@ -3516,6 +3827,10 @@ function templateRecipe(recipeId: string, name: string, templateId = recipeId): 
     components: [],
     notes: "Uses a SmartCart curated baseline template.",
   });
+}
+
+function templateRecipe(recipeId: string, name: string, templateId = recipeId): RecipeDefinition {
+  return templateReferenceRecipe(recipeId, name, templateId);
 }
 
 export const calibratedWeddingRecipeManifestInput: RecipeManifestInput = RecipeManifestInputSchema.parse({
@@ -3556,17 +3871,17 @@ export const calibratedWeddingExpectedSharedTotals = {
   "butter-unsalted": { value: 13.770833, unit: "pound" },
   "butter-salted": { value: 1, unit: "pound" },
   "eggs-whole": { value: 57.133333, unit: "each" },
-  "milk-whole": { value: 2.703125, unit: "gallon" },
+  "milk-whole": { value: 4.161458, unit: "gallon" },
   buttermilk: { value: 0.5, unit: "gallon" },
   "sour-cream": { value: 6.770833, unit: "pound" },
   "cream-cheese": { value: 2.5, unit: "pound" },
-  "flour-all-purpose": { value: 14.05, unit: "pound" },
+  "flour-all-purpose": { value: 13.5, unit: "pound" },
   "flour-bread": { value: 11.666667, unit: "pound" },
-  "sugar-granulated": { value: 15.004167, unit: "pound" },
+  "sugar-granulated": { value: 14.729167, unit: "pound" },
   "sugar-brown": { value: 3.55, unit: "pound" },
   "sugar-powdered": { value: 6, unit: "pound" },
   "neutral-oil": { value: 1.25, unit: "gallon" },
   "olive-oil": { value: 1.694167, unit: "gallon" },
-  garlic: { value: 2.029166, unit: "pound" },
+  garlic: { value: 2.164167, unit: "pound" },
   "kosher-salt": { value: 2.667834, unit: "pound" },
 } as const;

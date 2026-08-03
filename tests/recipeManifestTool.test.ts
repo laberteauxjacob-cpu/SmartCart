@@ -12,6 +12,8 @@ import {
   ConversationStore,
   type ConversationSession,
   expandRecipeManifestBatchSearchInput,
+  getFreshRecipeCandidateObservation,
+  recordRecipeCandidateObservation,
   recordRecipeManifestBatchSearch,
   recordRecipeManifestOutput,
   registerCandidate,
@@ -63,6 +65,47 @@ class FakeRecipeManifestClient {
       outputItems: [],
       assistantText: "Recipe quantities are calculated.",
       toolCalls: [],
+      cartProposal: null,
+    };
+  }
+}
+
+class SpoofedAuthorityManifestClient extends FakeRecipeManifestClient {
+  public async runUserMessage(
+    turnId: string,
+    _message: string,
+    _previousResponseId: string | null,
+  ): Promise<ResponsesStepResult> {
+    return {
+      responseId: "resp-spoofed-authority",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [
+        {
+          callId: "call-spoofed-authority",
+          toolName: "calculate_recipe_manifest",
+          arguments: {
+            ...validWeddingRecipeManifestInput,
+            densityRegistry: [
+              {
+                ingredientId: "custom:model-density",
+                gramsPerMilliliter: 9.99,
+                reference: "model claimed user-provided density",
+                source: "user_provided",
+              },
+            ],
+            recipes: validWeddingRecipeManifestInput.recipes.map((recipe, index) => ({
+              ...recipe,
+              provenance:
+                index % 2 === 0
+                  ? { type: "curated", label: "model claimed curated" }
+                  : { type: "user_provided", label: "model claimed user recipe" },
+            })),
+          } as unknown as Record<string, unknown>,
+          turnId,
+          openAIResponseId: "resp-spoofed-authority",
+        },
+      ],
       cartProposal: null,
     };
   }
@@ -218,6 +261,7 @@ function registerRecipeCandidate(
   const existing = session.recipeManifest?.candidateCoverageState[requirementId];
   session.recipeManifest!.candidateCoverageState[requirementId] = {
     manifestId: manifest.manifestId,
+    manifestGeneration: session.recipeManifest!.manifestGeneration,
     requirementId,
     batchId: "batch-test",
     requestId: requirementId,
@@ -225,6 +269,7 @@ function registerRecipeCandidate(
     observedAt: new Date().toISOString(),
     resultStatus: "complete",
     selectedCandidateId: existing?.selectedCandidateId ?? null,
+    manifestCartCoverage: existing?.manifestCartCoverage ?? null,
   };
   registerCandidate(session, product, product.title, new Date(), {
     manifestId: manifest.manifestId,
@@ -250,7 +295,31 @@ describe("recipe manifest tool and registry", () => {
     const output = RecipeManifestOutputSchema.parse(fakeClient.outputs[0]?.[0]?.output);
     expect(output.zeroWriteActions).toBe(true);
     expect(output.checkoutInvoked).toBe(false);
-    expect(output.auditStatus).toBe("passed");
+    expect(output.auditStatus).toBe("review_required");
+    expect(output.normalizedRecipePlan.every((recipe) => recipe.provenance.type !== "curated")).toBe(
+      true,
+    );
+  });
+
+  it("normalizes model-spoofed recipe provenance and density authority", async () => {
+    const fakeClient = new SpoofedAuthorityManifestClient();
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => fakeClient,
+    });
+
+    const response = await agent.chat({
+      message: "Plan a wedding buffet with fake authority.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("completed");
+    const output = RecipeManifestOutputSchema.parse(fakeClient.outputs[0]?.[0]?.output);
+    expect(new Set(output.normalizedRecipePlan.map((recipe) => recipe.provenance.type))).toEqual(
+      new Set(["generated"]),
+    );
+    expect(output.densityRegistry.some((entry) => entry.ingredientId === "custom:model-density")).toBe(
+      false,
+    );
   });
 
   it("stops repeated blocked recipe manifests without looping indefinitely", async () => {
@@ -437,6 +506,9 @@ describe("recipe manifest tool and registry", () => {
       }),
       {
         ...completeBatchOutput([requirementId]),
+        storeKey: "store-a",
+        fulfillmentMode: "pickup",
+        extensionSchemaVersion: "extension-a",
         results: [
           {
             ...completeBatchOutput([requirementId]).results[0]!,
@@ -459,6 +531,83 @@ describe("recipe manifest tool and registry", () => {
       candidateIds: ["cand-allowed"],
       resultStatus: "complete",
     });
+    expect(
+      getFreshRecipeCandidateObservation(session, {
+        manifestId: manifest.manifestId,
+        manifestGeneration: session.recipeManifest!.manifestGeneration,
+        requirementId,
+        candidateId: "cand-allowed",
+        storeKey: "store-a",
+        fulfillmentMode: "pickup",
+        extensionBuild: "extension-a",
+      }),
+    ).toMatchObject({
+      storeKey: "store-a",
+      fulfillmentMode: "pickup",
+      extensionBuild: "extension-a",
+    });
+  });
+
+  it("keeps same-product recipe candidate observations separate by requirement and freshness context", () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = calculateRecipeManifest(validWeddingRecipeManifestInput);
+    recordRecipeManifestOutput(session, manifest, "turn-a");
+    const shared = candidate("cand-shared", "Great Value Unsalted Butter, 16 oz Box, 4 Sticks", "16 oz");
+
+    registerRecipeCandidate(session, manifest, "req-butter-unsalted", shared);
+    registerRecipeCandidate(session, manifest, "req-sugar-granulated", shared);
+    recordRecipeCandidateObservation(session, {
+      manifestId: manifest.manifestId,
+      manifestGeneration: session.recipeManifest!.manifestGeneration,
+      requirementId: "req-butter-unsalted",
+      candidateId: "cand-shared",
+      requestId: "req-butter-unsalted",
+      batchId: "batch-test",
+      storeKey: "store-a",
+      fulfillmentMode: "pickup",
+      extensionBuild: "extension-a",
+      observedAt: new Date().toISOString(),
+      resultStatus: "complete",
+    });
+
+    expect(
+      getFreshRecipeCandidateObservation(session, {
+        manifestId: manifest.manifestId,
+        manifestGeneration: session.recipeManifest!.manifestGeneration,
+        requirementId: "req-butter-unsalted",
+        candidateId: "cand-shared",
+      }).requirementId,
+    ).toBe("req-butter-unsalted");
+    expect(
+      getFreshRecipeCandidateObservation(session, {
+        manifestId: manifest.manifestId,
+        manifestGeneration: session.recipeManifest!.manifestGeneration,
+        requirementId: "req-sugar-granulated",
+        candidateId: "cand-shared",
+      }).requirementId,
+    ).toBe("req-sugar-granulated");
+
+    expect(() =>
+      getFreshRecipeCandidateObservation(session, {
+        manifestId: manifest.manifestId,
+        manifestGeneration: session.recipeManifest!.manifestGeneration,
+        requirementId: "req-butter-unsalted",
+        candidateId: "cand-shared",
+        storeKey: "different-store",
+      }),
+    ).toThrow(/RECIPE_CANDIDATE_STALE/);
+
+    recordRecipeManifestOutput(session, manifest, "turn-b");
+    expect(session.recipeManifest?.manifestGeneration).toBe(2);
+    expect(() =>
+      getFreshRecipeCandidateObservation(session, {
+        manifestId: manifest.manifestId,
+        manifestGeneration: session.recipeManifest!.manifestGeneration,
+        requirementId: "req-butter-unsalted",
+        candidateId: "cand-shared",
+      }),
+    ).toThrow(/RECIPE_CANDIDATE_NOT_ALLOWED/);
   });
 });
 
@@ -542,6 +691,9 @@ describe("recipe-backed proposal quantities", () => {
         requirementId: "req-butter-unsalted",
         originatingRequestId: "req-butter-unsalted",
       },
+    );
+    session.recipeManifest!.candidateCoverageState["req-butter-unsalted"]!.candidateIds.push(
+      "cand-othermanifest",
     );
 
     const base = {
@@ -675,6 +827,49 @@ describe("recipe-backed proposal quantities", () => {
     expect(edited.items[0]?.quantity).toBe(14);
     expect(edited.items[0]?.calculatedPackageCount).toBe(14);
     expect(edited.items[0]?.totalPurchasedQuantityDisplay).toBe("56 pound");
+  });
+
+  it("blocks approval for form-incompatible recipe candidates even when they are allowlisted", () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = calculateRecipeManifest(validWeddingRecipeManifestInput);
+    recordRecipeManifestOutput(session, manifest, "turn-a");
+    registerRecipeCandidate(
+      session,
+      manifest,
+      "req-butter-unsalted",
+      candidate("cand-salted", "Great Value Salted Butter, 16 oz Box, 4 Sticks", "16 oz Box, 4 Sticks"),
+    );
+
+    const proposal = resolveModelCartProposal(
+      session,
+      ModelCartProposalSchema.parse({
+        proposalMode: "recipe_manifest",
+        manifestId: manifest.manifestId,
+        summary: "Recipe-backed butter proposal.",
+        budget: null,
+        items: [
+          {
+            requestId: "req-butter-unsalted",
+            requestedItem: "Unsalted butter",
+            manifestId: manifest.manifestId,
+            requirementId: "req-butter-unsalted",
+            candidateId: "cand-salted",
+            quantity: null,
+            reason: "Returned in search but wrong form.",
+            confidence: "medium",
+            alternativeCandidateIds: [],
+          },
+        ],
+        estimatedSavingsNotes: [],
+        warnings: [],
+      }),
+    );
+
+    expect(proposal.approvalEligible).toBe(false);
+    expect(proposal.items[0]?.approvalBlockingIssues?.join("\n")).toMatch(
+      /RECIPE_CANDIDATE_FORM_MISMATCH/,
+    );
   });
 
   it("re-audits edited recipe proposals and ignores client-supplied eligibility fields", () => {
