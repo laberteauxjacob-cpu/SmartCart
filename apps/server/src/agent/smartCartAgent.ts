@@ -12,7 +12,7 @@ import {
   assertCurrentWriterEligibleProposal,
   evaluateCurrentWriterEligibility,
   GetVisibleProductCandidatesOutputSchema,
-  RecipeManifestInputSchema,
+  ModelRecipeManifestInputSchema,
   RecipeManifestOutputSchema,
   RetailerContextSchema,
   SearchStatusSchema,
@@ -44,11 +44,13 @@ import {
 } from "../sessions/conversationStore.js";
 import {
   makeErrorChatResponse,
+  ModelToolArgumentValidationError,
   OpenAiResponsesClient,
   type ResponsesStepResult,
   type ValidatedToolOutputForOpenAI,
 } from "../openai/openaiResponsesClient.js";
 import { resolveEditableCartProposal, resolveModelCartProposal } from "./proposalResolver.js";
+import { normalizeModelRecipeManifestInput } from "./recipeManifestNormalizer.js";
 
 const LOST_TOOL_STATE_MESSAGE =
   "SmartCart lost track of the current verification step. No cart changes were made. Start a new conversation and try again.";
@@ -290,12 +292,23 @@ export class SmartCartAgent {
     this.conversations.update(session);
     const technicalMessage =
       error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+    const modelToolDiagnostics =
+      error instanceof ModelToolArgumentValidationError
+        ? {
+            stage: error.stage,
+            toolName: error.toolName,
+            responseIdSuffix: error.responseIdSuffix,
+            issueCodes: error.issues.map((issue) => issue.code),
+            issuePaths: error.issues.map((issue) => issue.path),
+          }
+        : {};
     return makeErrorChatResponse(
       session.id,
       OPENAI_REQUEST_FAILED_MESSAGE,
       "OPENAI_REQUEST_FAILED",
       {
         ...this.makeDiagnostics(session, "OPENAI_REQUEST_FAILED"),
+        ...modelToolDiagnostics,
         technicalMessage,
       },
       turnId,
@@ -516,8 +529,8 @@ export class SmartCartAgent {
             turnId,
           );
         }
-        const manifestInput = RecipeManifestInputSchema.parse(
-          normalizeModelRecipeManifestArguments(toolCall.arguments),
+        const manifestInput = normalizeModelRecipeManifestInput(
+          ModelRecipeManifestInputSchema.parse(toolCall.arguments),
         );
         const inputHash = hashStructuredValue(manifestInput);
         const output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
@@ -686,42 +699,4 @@ function idSuffix(value: string | null | undefined): string | null {
 
 function sanitizeDiagnosticMessage(message: string): string {
   return message.replace(/sk-[A-Za-z0-9_-]+/g, "sk-redacted").slice(0, 300);
-}
-
-function normalizeModelRecipeManifestArguments(argumentsValue: Record<string, unknown>): Record<string, unknown> {
-  const input = JSON.parse(JSON.stringify(argumentsValue)) as Record<string, unknown>;
-  const recipes = Array.isArray(input.recipes) ? input.recipes : [];
-  input.densityRegistry = [];
-  input.recipes = recipes.map((entry) => {
-    const recipe = entry && typeof entry === "object" ? { ...(entry as Record<string, unknown>) } : {};
-    const mode = typeof recipe.mode === "string" ? recipe.mode : null;
-    const recipeId = typeof recipe.recipeId === "string" && recipe.recipeId.trim()
-      ? recipe.recipeId
-      : typeof recipe.templateId === "string" && recipe.templateId.trim()
-        ? recipe.templateId
-        : "generated-recipe";
-    const name = typeof recipe.name === "string" && recipe.name.trim() ? recipe.name : recipeId;
-    if (mode === "template" || (typeof recipe.templateId === "string" && recipe.templateId.trim())) {
-      return {
-        recipeId,
-        name,
-        templateId: recipe.templateId,
-        category: "custom",
-        provenance: { type: "generated", label: "SmartCart model template reference" },
-        confidence: "medium",
-        baseYield: { value: 1, unit: "serving" },
-        ingredients: [],
-        components: [],
-        notes: "Template reference resolved server-side.",
-      };
-    }
-    delete recipe.mode;
-    return {
-      ...recipe,
-      templateId: null,
-      provenance: { type: "generated", label: "SmartCart generated recipe input" },
-      confidence: recipe.confidence === "low" ? "low" : "medium",
-    };
-  });
-  return input;
 }

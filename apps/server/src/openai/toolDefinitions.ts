@@ -1,56 +1,14 @@
-import { CURATED_RECIPE_TEMPLATES } from "@smartcart/recipe-core";
+import {
+  MODEL_INGREDIENT_UNITS,
+  MODEL_RECIPE_CATEGORIES,
+  MODEL_RECIPE_TEMPLATE_IDS,
+} from "@smartcart/contracts";
 
 export const SMARTCART_TOOL_SCHEMA_REVISION = "recipe-acceptance-readiness-v1";
 
-const curatedTemplateIdEnum = CURATED_RECIPE_TEMPLATES.map((template) => template.templateId);
-
-const recipeCategoryEnum = [
-  "grazing",
-  "hummus",
-  "cold_dip",
-  "hot_dip",
-  "meatballs",
-  "sauce",
-  "dressing",
-  "appetizer",
-  "roasted_meat",
-  "fried_meat",
-  "casserole",
-  "pasta",
-  "potato_side",
-  "vegetable_side",
-  "salad",
-  "yeast_bread",
-  "quick_bread",
-  "macaroni_and_cheese",
-  "fruit_service",
-  "brownies",
-  "cookies",
-  "cupcakes",
-  "buttercream",
-  "popcorn",
-  "snack",
-  "custom",
-] as const;
-
-const ingredientUnitEnum = [
-  "milligram",
-  "gram",
-  "kilogram",
-  "ounce",
-  "pound",
-  "milliliter",
-  "liter",
-  "teaspoon",
-  "tablespoon",
-  "fluid_ounce",
-  "cup",
-  "pint",
-  "quart",
-  "gallon",
-  "each",
-  "dozen",
-] as const;
+const curatedTemplateIdEnum = MODEL_RECIPE_TEMPLATE_IDS;
+const recipeCategoryEnum = MODEL_RECIPE_CATEGORIES;
+const ingredientUnitEnum = MODEL_INGREDIENT_UNITS;
 
 const quantitySchema = {
   type: "object",

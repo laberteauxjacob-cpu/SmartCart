@@ -4,6 +4,13 @@ import {
   smartCartToolDefinitions,
 } from "../apps/server/src/openai/toolDefinitions.js";
 import {
+  getToolInputSchema,
+  MODEL_RECIPE_CATEGORIES,
+  MODEL_RECIPE_TEMPLATE_IDS,
+  ModelRecipeManifestInputSchema,
+  RecipeManifestInputSchema,
+} from "@smartcart/contracts";
+import {
   createApprovedCartPlan,
   validateApprovedCartPlan,
 } from "../apps/server/src/security/approval.js";
@@ -50,20 +57,193 @@ function getPresentCartProposalItemProperties(): Record<string, unknown> {
   >;
 }
 
+function getCalculateRecipeManifestTool() {
+  const tool = smartCartToolDefinitions.find(
+    (definition) => definition.name === "calculate_recipe_manifest",
+  );
+  if (!tool) {
+    throw new Error("calculate_recipe_manifest tool definition missing");
+  }
+  return tool;
+}
+
+function modelTemplateManifestInput(): Record<string, unknown> {
+  return {
+    planningMetadata: {
+      planId: "model-template-fixture",
+      title: "Template fixture",
+      eventType: "test",
+    },
+    audienceSegments: [
+      { segmentId: "guests", label: "Guests", count: 12, servingMultiplier: 1 },
+    ],
+    serviceGroups: [],
+    dishes: [
+      {
+        dishId: "hummus",
+        name: "Hummus",
+        recipeId: "hummus",
+        demand: {
+          mode: "fixed",
+          target: { value: 12, unit: "serving" },
+          roundingPolicy: "none",
+        },
+        required: true,
+      },
+    ],
+    recipes: [
+      { mode: "template", recipeId: "hummus", name: "Hummus", templateId: "hummus" },
+    ],
+    pantryInventory: [],
+    customIngredients: [],
+  };
+}
+
+function modelGeneratedManifestInput(): Record<string, unknown> {
+  return {
+    planningMetadata: {
+      planId: "model-generated-fixture",
+      title: "Generated fixture",
+      eventType: "test",
+    },
+    audienceSegments: [
+      { segmentId: "guests", label: "Guests", count: 12, servingMultiplier: 1 },
+    ],
+    serviceGroups: [],
+    dishes: [
+      {
+        dishId: "brownies",
+        name: "Brownies",
+        recipeId: "brownies",
+        demand: {
+          mode: "fixed",
+          target: { value: 12, unit: "piece" },
+          roundingPolicy: "none",
+        },
+        required: true,
+      },
+    ],
+    recipes: [
+      {
+        mode: "generated",
+        recipeId: "brownies",
+        name: "Brownies",
+        category: "brownies",
+        confidence: "medium",
+        baseYield: { value: 12, unit: "piece" },
+        ingredients: [
+          {
+            ingredientId: "eggs",
+            quantity: { value: 2, unit: "each" },
+            required: true,
+            displayName: "Eggs",
+            form: null,
+            preparation: null,
+          },
+        ],
+        components: [],
+        notes: "Minimal generated fixture for schema parity.",
+      },
+    ],
+    pantryInventory: [],
+    customIngredients: [],
+  };
+}
+
 describe("OpenAI tool definition compatibility", () => {
   it("declares the schema revision that live health checks use to detect stale servers", () => {
     expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("recipe-acceptance-readiness-v1");
   });
 
   it("exposes the deterministic recipe manifest tool", () => {
-    const tool = smartCartToolDefinitions.find(
-      (definition) => definition.name === "calculate_recipe_manifest",
-    );
+    const tool = getCalculateRecipeManifestTool();
 
     expect(tool).toBeTruthy();
     expect(tool?.description).toContain("Performs no Walmart actions");
     expect(tool?.parameters.properties).toHaveProperty("audienceSegments");
     expect(tool?.parameters.properties).toHaveProperty("recipes");
+  });
+
+  it("uses the compact model-facing recipe manifest schema at runtime", () => {
+    const templateInput = modelTemplateManifestInput();
+    const generatedInput = modelGeneratedManifestInput();
+    const runtimeSchema = getToolInputSchema("calculate_recipe_manifest");
+
+    expect(ModelRecipeManifestInputSchema.safeParse(templateInput).success).toBe(true);
+    expect(ModelRecipeManifestInputSchema.safeParse(generatedInput).success).toBe(true);
+    expect(runtimeSchema.safeParse(templateInput).success).toBe(true);
+    expect(runtimeSchema.safeParse(generatedInput).success).toBe(true);
+    expect(RecipeManifestInputSchema.safeParse(templateInput).success).toBe(false);
+    expect(runtimeSchema.safeParse({ ...templateInput, densityRegistry: [] }).success).toBe(false);
+    expect(
+      runtimeSchema.safeParse({
+        ...templateInput,
+        recipes: [
+          {
+            ...(templateInput.recipes as Record<string, unknown>[])[0],
+            provenance: { type: "curated", label: "model spoof" },
+          },
+        ],
+      }).success,
+    ).toBe(false);
+    expect(
+      runtimeSchema.safeParse({
+        ...templateInput,
+        recipes: [
+          {
+            ...(templateInput.recipes as Record<string, unknown>[])[0],
+            templateId: "missing-template",
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it("keeps calculate_recipe_manifest OpenAI schema aligned with runtime model schema", () => {
+    const tool = getCalculateRecipeManifestTool();
+    const properties = tool.parameters.properties as Record<string, any>;
+    const recipeBranches = properties.recipes.items.anyOf as Array<Record<string, any>>;
+    const templateBranch = recipeBranches.find(
+      (branch) => branch.properties.mode.enum[0] === "template",
+    );
+    const generatedBranch = recipeBranches.find(
+      (branch) => branch.properties.mode.enum[0] === "generated",
+    );
+
+    expect(Object.keys(properties).sort()).toEqual([
+      "audienceSegments",
+      "customIngredients",
+      "dishes",
+      "pantryInventory",
+      "planningMetadata",
+      "recipes",
+      "serviceGroups",
+    ]);
+    expect(tool.parameters.required).toEqual([
+      "planningMetadata",
+      "audienceSegments",
+      "serviceGroups",
+      "dishes",
+      "recipes",
+      "pantryInventory",
+      "customIngredients",
+    ]);
+    expect(templateBranch?.required).toEqual(["mode", "recipeId", "name", "templateId"]);
+    expect(templateBranch?.properties.templateId.enum).toEqual(MODEL_RECIPE_TEMPLATE_IDS);
+    expect(templateBranch?.properties).not.toHaveProperty("provenance");
+    expect(generatedBranch?.properties.category.enum).toEqual(MODEL_RECIPE_CATEGORIES);
+    expect(generatedBranch?.required).toEqual([
+      "mode",
+      "recipeId",
+      "name",
+      "category",
+      "confidence",
+      "baseYield",
+      "ingredients",
+      "components",
+      "notes",
+    ]);
+    expect(properties).not.toHaveProperty("densityRegistry");
   });
 
   it("exposes the controlled batch Walmart search tool for multi-item shopping", () => {

@@ -1,13 +1,19 @@
-import type { ProductCandidate, ToolCall } from "@smartcart/contracts";
+import type { ModelRecipeManifestInput, ProductCandidate, ToolCall, ToolOutput } from "@smartcart/contracts";
 import {
   BatchSearchWalmartProductsInputSchema,
+  ModelRecipeManifestInputSchema,
   ModelCartProposalSchema,
 } from "@smartcart/contracts";
 import { describe, expect, it } from "vitest";
 import { SmartCartAgent } from "../apps/server/src/agent/smartCartAgent.js";
+import { normalizeModelRecipeManifestInput } from "../apps/server/src/agent/recipeManifestNormalizer.js";
 import { resolveEditableCartProposal, resolveModelCartProposal } from "../apps/server/src/agent/proposalResolver.js";
 import type { SmartCartConfig } from "../apps/server/src/config.js";
-import type { ResponsesStepResult, ValidatedToolOutputForOpenAI } from "../apps/server/src/openai/openaiResponsesClient.js";
+import {
+  OpenAiResponsesClient,
+  type ResponsesStepResult,
+  type ValidatedToolOutputForOpenAI,
+} from "../apps/server/src/openai/openaiResponsesClient.js";
 import {
   ConversationStore,
   type ConversationSession,
@@ -21,8 +27,11 @@ import {
 import {
   badWeddingRecipeManifestInput,
   calculateRecipeManifest,
+  calibratedWeddingRecipeManifestInput,
+  normalizeRecipeManifestInput,
   RecipeManifestOutputSchema,
   validWeddingRecipeManifestInput,
+  type RecipeManifestInput,
   type RecipeManifestOutput,
 } from "@smartcart/recipe-core";
 
@@ -36,6 +45,87 @@ const testConfig: SmartCartConfig = {
   batchSearchConcurrency: 3,
   usingDevelopmentApprovalSecret: false,
 };
+
+function modelPlanningMetadata(input: RecipeManifestInput): ModelRecipeManifestInput["planningMetadata"] {
+  return {
+    planId: input.planningMetadata.planId ?? "model-plan",
+    title: input.planningMetadata.title ?? "Model plan",
+    eventType: input.planningMetadata.eventType ?? "test",
+  };
+}
+
+function modelCustomIngredients(input: RecipeManifestInput): ModelRecipeManifestInput["customIngredients"] {
+  return input.customIngredients.map((definition) => ({
+    ingredientId: definition.ingredientId,
+    displayName: definition.displayName,
+    aliases: definition.aliases ?? [],
+    dimension: definition.dimension,
+    form: definition.form ?? null,
+    preparation: definition.preparation ?? null,
+    substitutionGroup: definition.substitutionGroup ?? null,
+    densityReference: definition.densityReference ?? null,
+    preferredSearchQuery: definition.preferredSearchQuery,
+    shoppingUnit:
+      definition.shoppingUnit ??
+      (definition.dimension === "mass"
+        ? "pound"
+        : definition.dimension === "volume"
+          ? "fluid_ounce"
+          : "each"),
+    packagePreference: definition.packagePreference ?? "",
+    ambiguousMergeOf: definition.ambiguousMergeOf ?? [],
+  }));
+}
+
+function modelGeneratedManifestInput(input: RecipeManifestInput): ModelRecipeManifestInput {
+  return ModelRecipeManifestInputSchema.parse({
+    planningMetadata: modelPlanningMetadata(input),
+    audienceSegments: input.audienceSegments,
+    serviceGroups: input.serviceGroups,
+    dishes: input.dishes,
+    recipes: input.recipes.map((recipe) => ({
+      mode: "generated",
+      recipeId: recipe.recipeId,
+      name: recipe.name,
+      category: recipe.category,
+      confidence: recipe.confidence === "low" ? "low" : "medium",
+      baseYield: recipe.baseYield,
+      ingredients: recipe.ingredients.map((line) => ({
+        ingredientId: line.ingredientId,
+        quantity: line.quantity,
+        required: line.required,
+        displayName: line.displayName ?? line.ingredientId,
+        form: line.form ?? null,
+        preparation: line.preparation ?? null,
+      })),
+      components: recipe.components,
+      notes: recipe.notes ?? "",
+    })),
+    pantryInventory: input.pantryInventory,
+    customIngredients: modelCustomIngredients(input),
+  });
+}
+
+function modelTemplateManifestInput(input: RecipeManifestInput): ModelRecipeManifestInput {
+  return ModelRecipeManifestInputSchema.parse({
+    planningMetadata: modelPlanningMetadata(input),
+    audienceSegments: input.audienceSegments,
+    serviceGroups: input.serviceGroups,
+    dishes: input.dishes,
+    recipes: input.recipes.map((recipe) => ({
+      mode: "template",
+      recipeId: recipe.recipeId,
+      name: recipe.name,
+      templateId: recipe.templateId ?? recipe.recipeId,
+    })),
+    pantryInventory: input.pantryInventory,
+    customIngredients: modelCustomIngredients(input),
+  });
+}
+
+const validWeddingModelInput = modelGeneratedManifestInput(validWeddingRecipeManifestInput);
+const badWeddingModelInput = modelGeneratedManifestInput(badWeddingRecipeManifestInput);
+const calibratedWeddingModelInput = modelTemplateManifestInput(calibratedWeddingRecipeManifestInput);
 
 class FakeRecipeManifestClient {
   public readonly outputs: ValidatedToolOutputForOpenAI[][] = [];
@@ -85,7 +175,7 @@ class SpoofedAuthorityManifestClient extends FakeRecipeManifestClient {
           callId: "call-spoofed-authority",
           toolName: "calculate_recipe_manifest",
           arguments: {
-            ...validWeddingRecipeManifestInput,
+            ...validWeddingModelInput,
             densityRegistry: [
               {
                 ingredientId: "custom:model-density",
@@ -94,7 +184,7 @@ class SpoofedAuthorityManifestClient extends FakeRecipeManifestClient {
                 source: "user_provided",
               },
             ],
-            recipes: validWeddingRecipeManifestInput.recipes.map((recipe, index) => ({
+            recipes: validWeddingModelInput.recipes.map((recipe, index) => ({
               ...recipe,
               provenance:
                 index % 2 === 0
@@ -140,7 +230,7 @@ class RepeatedBlockedManifestClient {
         {
           callId: `call-${responseId}`,
           toolName: "calculate_recipe_manifest",
-          arguments: badWeddingRecipeManifestInput as unknown as Record<string, unknown>,
+          arguments: badWeddingModelInput as unknown as Record<string, unknown>,
           turnId,
           openAIResponseId: responseId,
         },
@@ -180,9 +270,9 @@ class RevisionLimitManifestClient {
           callId: `call-${responseId}`,
           toolName: "calculate_recipe_manifest",
           arguments: {
-            ...badWeddingRecipeManifestInput,
+            ...badWeddingModelInput,
             planningMetadata: {
-              ...badWeddingRecipeManifestInput.planningMetadata,
+              ...badWeddingModelInput.planningMetadata,
               planId: `bad-wedding-${revision}`,
             },
           } as unknown as Record<string, unknown>,
@@ -199,7 +289,7 @@ function manifestToolCall(turnId: string): ToolCall {
   return {
     callId: "call-recipe-manifest",
     toolName: "calculate_recipe_manifest",
-    arguments: validWeddingRecipeManifestInput as unknown as Record<string, unknown>,
+    arguments: validWeddingModelInput as unknown as Record<string, unknown>,
     turnId,
     openAIResponseId: "resp-manifest",
   };
@@ -252,6 +342,65 @@ function completeBatchOutput(requirementIds: string[]) {
   };
 }
 
+function rawFunctionCallResponse(
+  responseId: string,
+  callId: string,
+  toolName: string,
+  args: unknown,
+) {
+  return {
+    id: responseId,
+    output: [
+      {
+        id: `fc-${callId}`,
+        type: "function_call",
+        call_id: callId,
+        name: toolName,
+        arguments: JSON.stringify(args),
+        status: "completed",
+      },
+    ],
+    output_text: "",
+  };
+}
+
+function rawAssistantResponse(responseId: string, text: string) {
+  return {
+    id: responseId,
+    output: [
+      {
+        id: `msg-${responseId}`,
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text }],
+      },
+    ],
+    output_text: text,
+  };
+}
+
+function walmartContextOutput() {
+  return {
+    isWalmart: true,
+    pageType: "home",
+    fulfillmentMode: "pickup",
+    selectedStoreText: "Mesa Supercenter",
+    signedInHint: true,
+    challengeDetected: false,
+    currentUrl: "https://www.walmart.com/",
+  };
+}
+
+function toolOutputFor(toolCall: ToolCall, output: unknown): ToolOutput {
+  return {
+    callId: toolCall.callId,
+    toolName: toolCall.toolName,
+    turnId: toolCall.turnId,
+    openAIResponseId: toolCall.openAIResponseId,
+    output,
+  };
+}
+
 function registerRecipeCandidate(
   session: ConversationSession,
   manifest: RecipeManifestOutput,
@@ -301,7 +450,92 @@ describe("recipe manifest tool and registry", () => {
     );
   });
 
-  it("normalizes model-spoofed recipe provenance and density authority", async () => {
+  it("normalizes compact template references into authoritative recipe-core input", () => {
+    expect(calibratedWeddingModelInput.recipes).toHaveLength(23);
+    expect(calibratedWeddingModelInput.recipes.every((recipe) => recipe.mode === "template")).toBe(
+      true,
+    );
+
+    const normalizedInput = normalizeRecipeManifestInput(
+      normalizeModelRecipeManifestInput(calibratedWeddingModelInput),
+    );
+
+    expect(normalizedInput.densityRegistry).toEqual([]);
+    expect(normalizedInput.recipes).toHaveLength(23);
+    expect(normalizedInput.recipes.every((recipe) => recipe.provenance.type === "curated")).toBe(
+      true,
+    );
+    expect(
+      normalizedInput.recipes.find((recipe) => recipe.recipeId === "barbecue-meatballs")
+        ?.components,
+    ).toEqual([{ recipeId: "barbecue-sauce", batchesPerBaseYield: 1 }]);
+    expect(
+      normalizedInput.recipes.find((recipe) => recipe.recipeId === "mini-cupcakes")?.components,
+    ).toEqual([{ recipeId: "buttercream", batchesPerBaseYield: 1 }]);
+  });
+
+  it("accepts compact recipe templates through the real mocked OpenAI Responses flow", async () => {
+    const createRequests: Record<string, unknown>[] = [];
+    const rawResponses = [
+      rawFunctionCallResponse("resp-context", "call-context", "get_walmart_context", {}),
+      rawFunctionCallResponse(
+        "resp-manifest-template",
+        "call-manifest-template",
+        "calculate_recipe_manifest",
+        calibratedWeddingModelInput,
+      ),
+      rawAssistantResponse("resp-final", "Recipe quantities are calculated."),
+    ];
+    const responsesClient = new OpenAiResponsesClient(
+      { apiKey: "test-key", model: "gpt-test" },
+      {
+        async create(request) {
+          createRequests.push(request);
+          const response = rawResponses.shift();
+          if (!response) {
+            throw new Error("Unexpected mocked OpenAI request");
+          }
+          return response;
+        },
+      },
+    );
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => responsesClient,
+    });
+
+    const contextStep = await agent.chat({
+      message: "Plan a calibrated wedding buffet.",
+      toolOutputs: [],
+    });
+    expect(contextStep.status).toBe("requires_tools");
+    expect(contextStep.toolCalls[0]?.toolName).toBe("get_walmart_context");
+
+    const final = await agent.chat({
+      conversationId: contextStep.conversationId,
+      toolOutputs: [toolOutputFor(contextStep.toolCalls[0]!, walmartContextOutput())],
+    });
+
+    expect(final.status).toBe("completed");
+    expect(final.assistantText).toBe("Recipe quantities are calculated.");
+    expect(createRequests).toHaveLength(3);
+    const manifestOutputEnvelope = ((createRequests[2]?.input as any[]) ?? [])[0] as
+      | { output?: string }
+      | undefined;
+    const manifestOutput = RecipeManifestOutputSchema.parse(
+      JSON.parse(manifestOutputEnvelope?.output ?? "{}"),
+    );
+    expect(manifestOutput.auditStatus).toBe("passed");
+    expect(manifestOutput.guestEquivalents).toBe(92);
+    expect(manifestOutput.dishTargets).toHaveLength(19);
+    expect(manifestOutput.normalizedRecipePlan).toHaveLength(19);
+    expect(manifestOutput.ingredientRequirements).toHaveLength(63);
+    expect(manifestOutput.internalSearchBatchPlan.map((batch) => batch.requirementIds.length))
+      .toEqual([25, 25, 13]);
+    expect(manifestOutput.zeroWriteActions).toBe(true);
+    expect(manifestOutput.checkoutInvoked).toBe(false);
+  });
+
+  it("rejects model-spoofed recipe provenance and density authority", async () => {
     const fakeClient = new SpoofedAuthorityManifestClient();
     const agent = new SmartCartAgent(testConfig, {
       responsesClientFactory: () => fakeClient,
@@ -312,14 +546,53 @@ describe("recipe manifest tool and registry", () => {
       toolOutputs: [],
     });
 
-    expect(response.status).toBe("completed");
-    const output = RecipeManifestOutputSchema.parse(fakeClient.outputs[0]?.[0]?.output);
-    expect(new Set(output.normalizedRecipePlan.map((recipe) => recipe.provenance.type))).toEqual(
-      new Set(["generated"]),
+    expect(response.status).toBe("error");
+    expect(response.errorCode).toBe("OPENAI_REQUEST_FAILED");
+    expect(fakeClient.outputs).toHaveLength(0);
+  });
+
+  it("reports sanitized model argument validation diagnostics from raw OpenAI responses", async () => {
+    const invalidInput = {
+      ...calibratedWeddingModelInput,
+      recipes: [
+        {
+          ...calibratedWeddingModelInput.recipes[0]!,
+          templateId: "missing-template",
+        },
+      ],
+    };
+    const responsesClient = new OpenAiResponsesClient(
+      { apiKey: "test-key", model: "gpt-test" },
+      {
+        async create() {
+          return rawFunctionCallResponse(
+            "resp-invalid-template-12345678",
+            "call-invalid-template",
+            "calculate_recipe_manifest",
+            invalidInput,
+          );
+        },
+      },
     );
-    expect(output.densityRegistry.some((entry) => entry.ingredientId === "custom:model-density")).toBe(
-      false,
-    );
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => responsesClient,
+    });
+
+    const response = await agent.chat({
+      message: "Plan a wedding buffet with a bad template.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("error");
+    expect(response.errorCode).toBe("OPENAI_REQUEST_FAILED");
+    expect(response.diagnostics).toMatchObject({
+      stage: "MODEL_TOOL_ARGUMENT_VALIDATION",
+      toolName: "calculate_recipe_manifest",
+      responseIdSuffix: "12345678",
+    });
+    expect((response.diagnostics?.issuePaths as string[]).some((path) => path.includes("recipes")))
+      .toBe(true);
+    expect(JSON.stringify(response.diagnostics)).not.toContain("missing-template");
   });
 
   it("stops repeated blocked recipe manifests without looping indefinitely", async () => {

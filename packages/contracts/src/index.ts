@@ -1,11 +1,20 @@
 import { z } from "zod";
 import {
+  CountUnitSchema,
+  CURATED_RECIPE_TEMPLATES,
+  IngredientUnitSchema,
+  MassUnitSchema,
+  QuantityDimensionSchema,
   DensityConversionSchema,
   PackageCoverageSchema,
   PackageDescriptorSchema,
   QuantitySchema,
-  RecipeManifestInputSchema,
+  RecipeCategorySchema,
+  RecipeComponentSchema,
+  RecipeIngredientLineSchema,
   RecipeManifestOutputSchema,
+  VolumeUnitSchema,
+  YieldQuantitySchema,
 } from "@smartcart/recipe-core";
 
 export {
@@ -25,6 +34,182 @@ export type {
   RecipeManifestInput,
   RecipeManifestOutput,
 } from "@smartcart/recipe-core";
+
+const modelRecipeTemplateIds = CURATED_RECIPE_TEMPLATES.map((template) => template.templateId);
+if (modelRecipeTemplateIds.length === 0) {
+  throw new Error("SmartCart recipe template registry must contain at least one template.");
+}
+export const MODEL_RECIPE_TEMPLATE_IDS = modelRecipeTemplateIds as [string, ...string[]];
+export const ModelRecipeTemplateIdSchema = z.enum(MODEL_RECIPE_TEMPLATE_IDS);
+export type ModelRecipeTemplateId = z.infer<typeof ModelRecipeTemplateIdSchema>;
+
+export const MODEL_RECIPE_CATEGORIES = RecipeCategorySchema.options;
+export const MODEL_INGREDIENT_UNITS = [
+  ...MassUnitSchema.options,
+  ...VolumeUnitSchema.options,
+  ...CountUnitSchema.options,
+] as const;
+
+const ModelYieldQuantitySchema = YieldQuantitySchema;
+const ModelQuantitySchema = QuantitySchema;
+
+export const ModelRecipeDemandSchema = z.discriminatedUnion("mode", [
+  z
+    .object({
+      mode: z.literal("shared_service_group"),
+      groupId: z.string().min(1).max(80),
+      shareWithinGroup: z.number().min(0).max(1),
+      roundingPolicy: z.enum(["none", "ceil", "nearest"]),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal("independent"),
+      audienceSegmentIds: z.array(z.string().min(1).max(80)).min(1).max(20),
+      participationRate: z.number().min(0).max(1),
+      servingsPerParticipatingGuest: z.number().min(0),
+      bufferPercent: z.number().min(0).max(200),
+      roundingPolicy: z.enum(["none", "ceil", "nearest"]),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal("fixed"),
+      target: ModelYieldQuantitySchema,
+      roundingPolicy: z.enum(["none", "ceil", "nearest"]),
+    })
+    .strict(),
+]);
+export type ModelRecipeDemand = z.infer<typeof ModelRecipeDemandSchema>;
+
+export const ModelAudienceSegmentSchema = z
+  .object({
+    segmentId: z.string().min(1).max(80),
+    label: z.string().min(1).max(120),
+    count: z.number().int().min(0),
+    servingMultiplier: z.number().min(0).max(5),
+  })
+  .strict();
+export type ModelAudienceSegment = z.infer<typeof ModelAudienceSegmentSchema>;
+
+export const ModelServiceGroupSchema = z
+  .object({
+    groupId: z.string().min(1).max(80),
+    label: z.string().min(1).max(120),
+    audienceSegmentIds: z.array(z.string().min(1).max(80)).min(1).max(20),
+    servingsPerGuestEquivalent: z.number().min(0),
+    bufferPercent: z.number().min(0).max(200),
+  })
+  .strict();
+export type ModelServiceGroup = z.infer<typeof ModelServiceGroupSchema>;
+
+export const ModelDishDefinitionSchema = z
+  .object({
+    dishId: z.string().min(1).max(100),
+    name: z.string().min(1).max(160),
+    recipeId: z.string().min(1).max(120),
+    demand: ModelRecipeDemandSchema,
+    required: z.boolean(),
+  })
+  .strict();
+export type ModelDishDefinition = z.infer<typeof ModelDishDefinitionSchema>;
+
+export const ModelGeneratedRecipeIngredientLineSchema = RecipeIngredientLineSchema.required({
+  displayName: true,
+  form: true,
+  preparation: true,
+});
+export type ModelGeneratedRecipeIngredientLine = z.infer<
+  typeof ModelGeneratedRecipeIngredientLineSchema
+>;
+
+export const ModelRecipeComponentSchema = RecipeComponentSchema;
+export type ModelRecipeComponent = z.infer<typeof ModelRecipeComponentSchema>;
+
+export const ModelTemplateRecipeReferenceSchema = z
+  .object({
+    mode: z.literal("template"),
+    recipeId: z.string().min(1).max(120),
+    name: z.string().min(1).max(180),
+    templateId: ModelRecipeTemplateIdSchema,
+  })
+  .strict();
+export type ModelTemplateRecipeReference = z.infer<typeof ModelTemplateRecipeReferenceSchema>;
+
+export const ModelGeneratedRecipeSchema = z
+  .object({
+    mode: z.literal("generated"),
+    recipeId: z.string().min(1).max(120),
+    name: z.string().min(1).max(180),
+    category: RecipeCategorySchema,
+    confidence: z.enum(["medium", "low"]),
+    baseYield: ModelYieldQuantitySchema,
+    ingredients: z.array(ModelGeneratedRecipeIngredientLineSchema).max(80),
+    components: z.array(ModelRecipeComponentSchema).max(40),
+    notes: z.string().max(600),
+  })
+  .strict();
+export type ModelGeneratedRecipe = z.infer<typeof ModelGeneratedRecipeSchema>;
+
+export const ModelRecipeDefinitionSchema = z.discriminatedUnion("mode", [
+  ModelTemplateRecipeReferenceSchema,
+  ModelGeneratedRecipeSchema,
+]);
+export type ModelRecipeDefinition = z.infer<typeof ModelRecipeDefinitionSchema>;
+
+export const ModelPantryInventoryItemSchema = z.discriminatedUnion("status", [
+  z
+    .object({
+      ingredientId: z.string().min(1).max(120),
+      status: z.literal("known_quantity"),
+      quantity: ModelQuantitySchema,
+    })
+    .strict(),
+  z
+    .object({
+      ingredientId: z.string().min(1).max(120),
+      status: z.literal("available_unspecified"),
+    })
+    .strict(),
+]);
+export type ModelPantryInventoryItem = z.infer<typeof ModelPantryInventoryItemSchema>;
+
+export const ModelCustomIngredientSchema = z
+  .object({
+    ingredientId: z.string().min(1).max(120),
+    displayName: z.string().min(1).max(160),
+    aliases: z.array(z.string().min(1).max(120)).max(20),
+    dimension: QuantityDimensionSchema,
+    form: z.string().max(120).nullable(),
+    preparation: z.string().max(120).nullable(),
+    substitutionGroup: z.string().max(120).nullable(),
+    densityReference: z.string().max(120).nullable(),
+    preferredSearchQuery: z.string().min(1).max(160),
+    shoppingUnit: IngredientUnitSchema,
+    packagePreference: z.string().max(160),
+    ambiguousMergeOf: z.array(z.string().max(120)).max(20),
+  })
+  .strict();
+export type ModelCustomIngredient = z.infer<typeof ModelCustomIngredientSchema>;
+
+export const ModelRecipeManifestInputSchema = z
+  .object({
+    planningMetadata: z
+      .object({
+        planId: z.string().max(120),
+        title: z.string().max(180),
+        eventType: z.string().max(120),
+      })
+      .strict(),
+    audienceSegments: z.array(ModelAudienceSegmentSchema).min(1).max(20),
+    serviceGroups: z.array(ModelServiceGroupSchema).max(40),
+    dishes: z.array(ModelDishDefinitionSchema).min(1).max(120),
+    recipes: z.array(ModelRecipeDefinitionSchema).min(1).max(160),
+    pantryInventory: z.array(ModelPantryInventoryItemSchema).max(120),
+    customIngredients: z.array(ModelCustomIngredientSchema).max(120),
+  })
+  .strict();
+export type ModelRecipeManifestInput = z.infer<typeof ModelRecipeManifestInputSchema>;
 
 export const WalmartPageTypeSchema = z.enum([
   "home",
@@ -761,7 +946,7 @@ export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
     case "search_walmart_products":
       return SearchWalmartProductsInputSchema.strict();
     case "calculate_recipe_manifest":
-      return RecipeManifestInputSchema;
+      return ModelRecipeManifestInputSchema;
     case "get_visible_product_candidates":
       return CandidateRequestSchema.strict();
     case "batch_search_walmart_products":
