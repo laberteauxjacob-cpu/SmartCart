@@ -5,6 +5,7 @@ import type {
   BatchSearchWalmartRequest,
   CartLine,
   CartSnapshot,
+  ManifestCartCoverage,
   ProductCandidate,
   RetailerContext,
   ToolCall,
@@ -24,6 +25,10 @@ import {
   type BatchSearchTab,
   type BatchSearchTabResult,
 } from "./walmartBatchSearch.js";
+import {
+  evaluateManifestCartCoverage,
+  requestWithManifestCartCoverage,
+} from "./manifestCartCoverage.js";
 
 export const ACTIVE_BATCH_JOB_STORAGE_KEY = "smartcart.activeBatchJob.v1";
 
@@ -136,6 +141,7 @@ export interface PersistedBatchJob {
   expectedContext: RetailerContext | null;
   expectedStore: WalmartStoreSnapshot | null;
   fulfillmentMode: RetailerContext["fulfillmentMode"] | "unknown";
+  manifestCartCoverageByRequestId?: Record<string, ManifestCartCoverage>;
   results: BatchSearchResult[];
   pendingRequestIds: string[];
   activeRequests: ActiveBatchRequest[];
@@ -320,36 +326,64 @@ export async function startWalmartBatchJob(
     const existingCartItems = sanitizeCartLines(cart.items);
     const results: BatchSearchResult[] = [];
     const pendingRequestIds: string[] = [];
+    const effectiveRequests: BatchSearchWalmartRequest[] = [];
+    const manifestCartCoverageByRequestId: Record<string, ManifestCartCoverage> = {};
     let cacheHitCount = 0;
 
     for (const request of input.requests) {
-      const alreadySatisfiedBy = existingCartItems.find((line) =>
-        existingCartSatisfiesRequest(line, {
-          ingredient: request.ingredient ?? request.query,
-          query: request.query,
-        }),
-      );
-      if (alreadySatisfiedBy) {
+      const manifestCoverage =
+        input.mode === "recipe_manifest" ? evaluateManifestCartCoverage(existingCartItems, request) : null;
+      if (manifestCoverage?.status === "fully_covered") {
+        manifestCartCoverageByRequestId[request.requestId] = manifestCoverage;
         results.push({
           requestId: request.requestId,
           query: request.query,
           status: "already_satisfied",
           candidates: [],
-          diagnosticCode: null,
-          alreadySatisfiedBy,
+          diagnosticCode: "RECIPE_REQUIREMENT_ALREADY_FULLY_COVERED",
+          alreadySatisfiedBy: manifestCoverage.matchedCartLines[0] ?? null,
+          manifestCartCoverage: manifestCoverage,
           cacheHit: false,
           retryCount: 0,
         });
+        effectiveRequests.push(request);
         continue;
       }
+      if (!manifestCoverage) {
+        const alreadySatisfiedBy = existingCartItems.find((line) =>
+          existingCartSatisfiesRequest(line, {
+            ingredient: request.ingredient ?? request.query,
+            query: request.query,
+          }),
+        );
+        if (alreadySatisfiedBy) {
+          results.push({
+            requestId: request.requestId,
+            query: request.query,
+            status: "already_satisfied",
+            candidates: [],
+            diagnosticCode: null,
+            alreadySatisfiedBy,
+            cacheHit: false,
+            retryCount: 0,
+          });
+          effectiveRequests.push(request);
+          continue;
+        }
+      }
+      const effectiveRequest = requestWithManifestCartCoverage(request, manifestCoverage ?? null);
+      if (manifestCoverage) {
+        manifestCartCoverageByRequestId[request.requestId] = manifestCoverage;
+      }
+      effectiveRequests.push(effectiveRequest);
 
       const cached = input.refresh
         ? null
         : (deps.cache?.get({
-            query: request.query,
+            query: effectiveRequest.query,
             store,
             fulfillmentMode,
-            preferredPackageText: request.preferredPackageText,
+            preferredPackageText: effectiveRequest.preferredPackageText,
             schemaVersion: deps.schemaVersion,
           }) ?? null);
       if (cached) {
@@ -357,6 +391,7 @@ export async function startWalmartBatchJob(
           ...cached,
           requestId: request.requestId,
           query: request.query,
+          manifestCartCoverage: manifestCoverage ?? cached.manifestCartCoverage ?? null,
           cacheHit: true,
         });
         cacheHitCount += 1;
@@ -365,6 +400,7 @@ export async function startWalmartBatchJob(
 
       pendingRequestIds.push(request.requestId);
     }
+    const effectiveInput = { ...input, requests: effectiveRequests };
 
     let job: PersistedBatchJob = {
       schemaVersion: JOB_SCHEMA_VERSION,
@@ -373,7 +409,7 @@ export async function startWalmartBatchJob(
       batchSchemaVersion: deps.schemaVersion,
       conversationId,
       toolCall,
-      input,
+      input: effectiveInput,
       jobId: input.jobId,
       batchId,
       status: "running",
@@ -395,6 +431,7 @@ export async function startWalmartBatchJob(
       expectedContext: context,
       expectedStore: store,
       fulfillmentMode,
+      manifestCartCoverageByRequestId,
       results,
       pendingRequestIds,
       activeRequests: [],
@@ -1112,6 +1149,9 @@ function makeTerminalOutput(
     candidateCount: countCandidates(results),
     cacheHitCount: job.cacheHitCount,
     retryCount: job.retryCount,
+    storeKey: job.expectedStore?.normalizedStoreKey ?? null,
+    fulfillmentMode: job.fulfillmentMode,
+    extensionSchemaVersion: job.batchSchemaVersion,
     existingCartItems: job.existingCartItems,
     zeroWriteActions: true,
     checkoutInvoked: false,
@@ -1120,9 +1160,14 @@ function makeTerminalOutput(
 
 function orderedResults(job: PersistedBatchJob): BatchSearchResult[] {
   return job.input.requests.map(
-    (request) =>
-      job.results.find((result) => result.requestId === request.requestId) ??
-      makeFailedResult(request, "BATCH_REQUEST_NOT_COMPLETED", 0),
+    (request) => {
+      const result =
+        job.results.find((entry) => entry.requestId === request.requestId) ??
+        makeFailedResult(request, "BATCH_REQUEST_NOT_COMPLETED", 0);
+      const coverage =
+        result.manifestCartCoverage ?? job.manifestCartCoverageByRequestId?.[request.requestId] ?? null;
+      return coverage ? { ...result, manifestCartCoverage: coverage } : result;
+    },
   );
 }
 

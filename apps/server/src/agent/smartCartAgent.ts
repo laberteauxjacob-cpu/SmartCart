@@ -9,8 +9,10 @@ import {
   BatchSearchWalmartProductsInputSchema,
   BatchSearchWalmartProductsOutputSchema,
   CartProposalSchema,
+  assertCurrentWriterEligibleProposal,
+  evaluateCurrentWriterEligibility,
   GetVisibleProductCandidatesOutputSchema,
-  RecipeManifestInputSchema,
+  ModelRecipeManifestInputSchema,
   RecipeManifestOutputSchema,
   RetailerContextSchema,
   SearchStatusSchema,
@@ -42,11 +44,13 @@ import {
 } from "../sessions/conversationStore.js";
 import {
   makeErrorChatResponse,
+  ModelToolArgumentValidationError,
   OpenAiResponsesClient,
   type ResponsesStepResult,
   type ValidatedToolOutputForOpenAI,
 } from "../openai/openaiResponsesClient.js";
 import { resolveEditableCartProposal, resolveModelCartProposal } from "./proposalResolver.js";
+import { normalizeModelRecipeManifestInput } from "./recipeManifestNormalizer.js";
 
 const LOST_TOOL_STATE_MESSAGE =
   "SmartCart lost track of the current verification step. No cart changes were made. Start a new conversation and try again.";
@@ -288,12 +292,23 @@ export class SmartCartAgent {
     this.conversations.update(session);
     const technicalMessage =
       error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+    const modelToolDiagnostics =
+      error instanceof ModelToolArgumentValidationError
+        ? {
+            stage: error.stage,
+            toolName: error.toolName,
+            responseIdSuffix: error.responseIdSuffix,
+            issueCodes: error.issues.map((issue) => issue.code),
+            issuePaths: error.issues.map((issue) => issue.path),
+          }
+        : {};
     return makeErrorChatResponse(
       session.id,
       OPENAI_REQUEST_FAILED_MESSAGE,
       "OPENAI_REQUEST_FAILED",
       {
         ...this.makeDiagnostics(session, "OPENAI_REQUEST_FAILED"),
+        ...modelToolDiagnostics,
         technicalMessage,
       },
       turnId,
@@ -434,15 +449,16 @@ export class SmartCartAgent {
       }
       if (accepted.pending.toolName === "batch_search_walmart_products") {
         const batchOutput = BatchSearchWalmartProductsOutputSchema.parse(accepted.validatedOutput);
+        const batchInput = BatchSearchWalmartProductsInputSchema.parse(accepted.pending.arguments);
         recordBatchSearchJobOutput(session, batchOutput);
         recordRecipeManifestBatchSearch(
           session,
-          BatchSearchWalmartProductsInputSchema.parse(accepted.pending.arguments),
+          batchInput,
           batchOutput,
         );
         for (const result of batchOutput.results) {
           for (const candidate of result.candidates) {
-            registerCandidate(session, candidate, result.query);
+            registerCandidate(session, candidate, result.query, new Date());
           }
         }
       }
@@ -491,15 +507,60 @@ export class SmartCartAgent {
           turnId,
         );
       }
-      const outputs = internalToolCalls.map((toolCall) => {
-        const manifestInput = RecipeManifestInputSchema.parse(toolCall.arguments);
+      if (session.manifestRevisionState?.turnId !== turnId) {
+        session.manifestRevisionState = {
+          turnId,
+          count: 0,
+          inputHashes: [],
+          outputHashes: [],
+          blockedOutputHashes: [],
+        };
+      }
+      const outputs: ValidatedToolOutputForOpenAI[] = [];
+      for (const toolCall of internalToolCalls) {
+        if ((session.manifestRevisionState?.count ?? 0) >= 4) {
+          session.status = "error";
+          this.conversations.update(session);
+          return makeErrorChatResponse(
+            session.id,
+            "SmartCart reached the recipe-manifest revision limit. No Walmart actions were made.",
+            "RECIPE_MANIFEST_REVISION_LIMIT",
+            this.makeDiagnostics(session, "RECIPE_MANIFEST_REVISION_LIMIT"),
+            turnId,
+          );
+        }
+        const manifestInput = normalizeModelRecipeManifestInput(
+          ModelRecipeManifestInputSchema.parse(toolCall.arguments),
+        );
+        const inputHash = hashStructuredValue(manifestInput);
         const output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
+        const outputHash = hashStructuredValue(output);
+        session.manifestRevisionState!.count += 1;
+        session.manifestRevisionState!.inputHashes.push(inputHash);
+        session.manifestRevisionState!.outputHashes.push(outputHash);
+        if (
+          output.auditStatus === "blocked" &&
+          session.manifestRevisionState!.blockedOutputHashes.includes(outputHash)
+        ) {
+          session.status = "error";
+          this.conversations.update(session);
+          return makeErrorChatResponse(
+            session.id,
+            "SmartCart repeated the same blocked recipe manifest. No Walmart actions were made.",
+            "RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT",
+            this.makeDiagnostics(session, "RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT"),
+            turnId,
+          );
+        }
+        if (output.auditStatus === "blocked") {
+          session.manifestRevisionState!.blockedOutputHashes.push(outputHash);
+        }
         recordRecipeManifestOutput(session, output, turnId);
-        return {
+        outputs.push({
           callId: toolCall.callId,
           output,
-        };
-      });
+        });
+      }
       this.conversations.update(session);
       const next = await this.responsesClientFactory().runToolOutputs(
         turnId,
@@ -522,6 +583,7 @@ export class SmartCartAgent {
         ...resolveModelCartProposal(session, result.cartProposal),
         expectedStore: session.latestConfirmedStore,
       });
+      const writerEligibility = evaluateCurrentWriterEligibility(cartProposal);
       return {
         conversationId: session.id,
         turnId,
@@ -530,11 +592,13 @@ export class SmartCartAgent {
           "I found a Walmart cart for review. Please check the items before approving.",
         toolCalls: [],
         cartProposal,
-        approvedPlan: createApprovedCartPlan(
-          cartProposal,
-          this.config.approvalSecret,
-          session.latestConfirmedStore,
-        ),
+        approvedPlan: writerEligibility.eligible
+          ? createApprovedCartPlan(
+              cartProposal,
+              this.config.approvalSecret,
+              session.latestConfirmedStore,
+            )
+          : null,
         status: "proposal_ready",
       };
     }
@@ -603,13 +667,12 @@ export class SmartCartAgent {
 
   public approveProposal(conversationId: string | undefined, proposal: unknown) {
     const session = this.conversations.getOrCreate(conversationId);
+    const parsed = CartProposalSchema.parse(proposal);
+    assertCurrentWriterEligibleProposal(parsed);
     const resolved = CartProposalSchema.parse({
-      ...resolveEditableCartProposal(session, CartProposalSchema.parse(proposal)),
+      ...resolveEditableCartProposal(session, parsed),
       expectedStore: session.latestConfirmedStore,
     });
-    if (resolved.approvalEligible === false || resolved.quantityAwareWriteRequired === true) {
-      throw new Error("Recipe-backed proposal is not eligible for the current cart writer.");
-    }
     return createApprovedCartPlan(
       resolved,
       this.config.approvalSecret,

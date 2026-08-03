@@ -1,24 +1,215 @@
 import { z } from "zod";
 import {
+  CountUnitSchema,
+  CURATED_RECIPE_TEMPLATES,
+  IngredientUnitSchema,
+  MassUnitSchema,
+  QuantityDimensionSchema,
+  DensityConversionSchema,
   PackageCoverageSchema,
   PackageDescriptorSchema,
-  RecipeManifestInputSchema,
+  QuantitySchema,
+  RecipeCategorySchema,
+  RecipeComponentSchema,
+  RecipeIngredientLineSchema,
   RecipeManifestOutputSchema,
+  VolumeUnitSchema,
+  YieldQuantitySchema,
 } from "@smartcart/recipe-core";
 
 export {
+  DensityConversionSchema,
   PackageCoverageSchema,
   PackageDescriptorSchema,
+  QuantitySchema,
   RecipeManifestInputSchema,
   RecipeManifestOutputSchema,
 } from "@smartcart/recipe-core";
 export type {
   ConsolidatedIngredientRequirement,
+  DensityConversion,
   PackageCoverage,
   PackageDescriptor,
+  Quantity,
   RecipeManifestInput,
   RecipeManifestOutput,
 } from "@smartcart/recipe-core";
+
+const modelRecipeTemplateIds = CURATED_RECIPE_TEMPLATES.map((template) => template.templateId);
+if (modelRecipeTemplateIds.length === 0) {
+  throw new Error("SmartCart recipe template registry must contain at least one template.");
+}
+export const MODEL_RECIPE_TEMPLATE_IDS = modelRecipeTemplateIds as [string, ...string[]];
+export const ModelRecipeTemplateIdSchema = z.enum(MODEL_RECIPE_TEMPLATE_IDS);
+export type ModelRecipeTemplateId = z.infer<typeof ModelRecipeTemplateIdSchema>;
+
+export const MODEL_RECIPE_CATEGORIES = RecipeCategorySchema.options;
+export const MODEL_INGREDIENT_UNITS = [
+  ...MassUnitSchema.options,
+  ...VolumeUnitSchema.options,
+  ...CountUnitSchema.options,
+] as const;
+
+const ModelYieldQuantitySchema = YieldQuantitySchema;
+const ModelQuantitySchema = QuantitySchema;
+
+export const ModelRecipeDemandSchema = z.discriminatedUnion("mode", [
+  z
+    .object({
+      mode: z.literal("shared_service_group"),
+      groupId: z.string().min(1).max(80),
+      shareWithinGroup: z.number().min(0).max(1),
+      roundingPolicy: z.enum(["none", "ceil", "nearest"]),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal("independent"),
+      audienceSegmentIds: z.array(z.string().min(1).max(80)).min(1).max(20),
+      participationRate: z.number().min(0).max(1),
+      servingsPerParticipatingGuest: z.number().min(0),
+      bufferPercent: z.number().min(0).max(200),
+      roundingPolicy: z.enum(["none", "ceil", "nearest"]),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal("fixed"),
+      target: ModelYieldQuantitySchema,
+      roundingPolicy: z.enum(["none", "ceil", "nearest"]),
+    })
+    .strict(),
+]);
+export type ModelRecipeDemand = z.infer<typeof ModelRecipeDemandSchema>;
+
+export const ModelAudienceSegmentSchema = z
+  .object({
+    segmentId: z.string().min(1).max(80),
+    label: z.string().min(1).max(120),
+    count: z.number().int().min(0),
+    servingMultiplier: z.number().min(0).max(5),
+  })
+  .strict();
+export type ModelAudienceSegment = z.infer<typeof ModelAudienceSegmentSchema>;
+
+export const ModelServiceGroupSchema = z
+  .object({
+    groupId: z.string().min(1).max(80),
+    label: z.string().min(1).max(120),
+    audienceSegmentIds: z.array(z.string().min(1).max(80)).min(1).max(20),
+    servingsPerGuestEquivalent: z.number().min(0),
+    bufferPercent: z.number().min(0).max(200),
+  })
+  .strict();
+export type ModelServiceGroup = z.infer<typeof ModelServiceGroupSchema>;
+
+export const ModelDishDefinitionSchema = z
+  .object({
+    dishId: z.string().min(1).max(100),
+    name: z.string().min(1).max(160),
+    recipeId: z.string().min(1).max(120),
+    demand: ModelRecipeDemandSchema,
+    required: z.boolean(),
+  })
+  .strict();
+export type ModelDishDefinition = z.infer<typeof ModelDishDefinitionSchema>;
+
+export const ModelGeneratedRecipeIngredientLineSchema = RecipeIngredientLineSchema.required({
+  displayName: true,
+  form: true,
+  preparation: true,
+});
+export type ModelGeneratedRecipeIngredientLine = z.infer<
+  typeof ModelGeneratedRecipeIngredientLineSchema
+>;
+
+export const ModelRecipeComponentSchema = RecipeComponentSchema;
+export type ModelRecipeComponent = z.infer<typeof ModelRecipeComponentSchema>;
+
+export const ModelTemplateRecipeReferenceSchema = z
+  .object({
+    mode: z.literal("template"),
+    recipeId: z.string().min(1).max(120),
+    name: z.string().min(1).max(180),
+    templateId: ModelRecipeTemplateIdSchema,
+  })
+  .strict();
+export type ModelTemplateRecipeReference = z.infer<typeof ModelTemplateRecipeReferenceSchema>;
+
+export const ModelGeneratedRecipeSchema = z
+  .object({
+    mode: z.literal("generated"),
+    recipeId: z.string().min(1).max(120),
+    name: z.string().min(1).max(180),
+    category: RecipeCategorySchema,
+    confidence: z.enum(["medium", "low"]),
+    baseYield: ModelYieldQuantitySchema,
+    ingredients: z.array(ModelGeneratedRecipeIngredientLineSchema).max(80),
+    components: z.array(ModelRecipeComponentSchema).max(40),
+    notes: z.string().max(600),
+  })
+  .strict();
+export type ModelGeneratedRecipe = z.infer<typeof ModelGeneratedRecipeSchema>;
+
+export const ModelRecipeDefinitionSchema = z.discriminatedUnion("mode", [
+  ModelTemplateRecipeReferenceSchema,
+  ModelGeneratedRecipeSchema,
+]);
+export type ModelRecipeDefinition = z.infer<typeof ModelRecipeDefinitionSchema>;
+
+export const ModelPantryInventoryItemSchema = z.discriminatedUnion("status", [
+  z
+    .object({
+      ingredientId: z.string().min(1).max(120),
+      status: z.literal("known_quantity"),
+      quantity: ModelQuantitySchema,
+    })
+    .strict(),
+  z
+    .object({
+      ingredientId: z.string().min(1).max(120),
+      status: z.literal("available_unspecified"),
+    })
+    .strict(),
+]);
+export type ModelPantryInventoryItem = z.infer<typeof ModelPantryInventoryItemSchema>;
+
+export const ModelCustomIngredientSchema = z
+  .object({
+    ingredientId: z.string().min(1).max(120),
+    displayName: z.string().min(1).max(160),
+    aliases: z.array(z.string().min(1).max(120)).max(20),
+    dimension: QuantityDimensionSchema,
+    form: z.string().max(120).nullable(),
+    preparation: z.string().max(120).nullable(),
+    substitutionGroup: z.string().max(120).nullable(),
+    densityReference: z.string().max(120).nullable(),
+    preferredSearchQuery: z.string().min(1).max(160),
+    shoppingUnit: IngredientUnitSchema,
+    packagePreference: z.string().max(160),
+    ambiguousMergeOf: z.array(z.string().max(120)).max(20),
+  })
+  .strict();
+export type ModelCustomIngredient = z.infer<typeof ModelCustomIngredientSchema>;
+
+export const ModelRecipeManifestInputSchema = z
+  .object({
+    planningMetadata: z
+      .object({
+        planId: z.string().max(120),
+        title: z.string().max(180),
+        eventType: z.string().max(120),
+      })
+      .strict(),
+    audienceSegments: z.array(ModelAudienceSegmentSchema).min(1).max(20),
+    serviceGroups: z.array(ModelServiceGroupSchema).max(40),
+    dishes: z.array(ModelDishDefinitionSchema).min(1).max(120),
+    recipes: z.array(ModelRecipeDefinitionSchema).min(1).max(160),
+    pantryInventory: z.array(ModelPantryInventoryItemSchema).max(120),
+    customIngredients: z.array(ModelCustomIngredientSchema).max(120),
+  })
+  .strict();
+export type ModelRecipeManifestInput = z.infer<typeof ModelRecipeManifestInputSchema>;
 
 export const WalmartPageTypeSchema = z.enum([
   "home",
@@ -53,6 +244,8 @@ export type StoreVerificationStatus = z.infer<typeof StoreVerificationStatusSche
 
 export const ConfidenceSchema = z.enum(["high", "medium", "low"]);
 export type Confidence = z.infer<typeof ConfidenceSchema>;
+export const ProposalModeSchema = z.enum(["direct", "recipe_manifest"]);
+export type ProposalMode = z.infer<typeof ProposalModeSchema>;
 
 export const WalmartSafeUrlSchema = z
   .string()
@@ -209,6 +402,21 @@ export const BatchSearchWalmartRequestSchema = z
     mealUses: z.array(z.string().max(120)).max(12).default([]),
     manifestId: z.string().min(1).max(120).nullable().optional(),
     requirementId: z.string().min(1).max(120).nullable().optional(),
+    recipeRequirement: z
+      .object({
+        manifestId: z.string().min(1).max(120),
+        requirementId: z.string().min(1).max(120),
+        ingredientId: z.string().min(1).max(120),
+        displayName: z.string().min(1).max(160),
+        requiredQuantity: QuantitySchema,
+        remainingQuantity: QuantitySchema,
+        requiredQuantityDisplay: z.string().min(1).max(120),
+        remainingQuantityDisplay: z.string().min(1).max(120),
+        densityRegistry: z.array(DensityConversionSchema).max(80).default([]),
+      })
+      .strict()
+      .nullable()
+      .optional(),
   })
   .strict();
 export type BatchSearchWalmartRequest = z.infer<typeof BatchSearchWalmartRequestSchema>;
@@ -265,6 +473,30 @@ export const BatchSearchResultStatusSchema = z.enum([
 ]);
 export type BatchSearchResultStatus = z.infer<typeof BatchSearchResultStatusSchema>;
 
+export const ManifestCartCoverageStatusSchema = z.enum([
+  "not_present",
+  "partially_covered",
+  "fully_covered",
+  "unresolved",
+]);
+export type ManifestCartCoverageStatus = z.infer<typeof ManifestCartCoverageStatusSchema>;
+
+export const ManifestCartCoverageSchema = z
+  .object({
+    requirementId: z.string().min(1).max(120),
+    status: ManifestCartCoverageStatusSchema,
+    matchedCartLines: z.array(CartLineSchema).max(20),
+    parsedExistingPackageContents: z.array(PackageDescriptorSchema).max(20),
+    existingPackageCount: z.number().int().min(0).max(999),
+    existingCoveredQuantity: QuantitySchema,
+    remainingQuantity: QuantitySchema,
+    existingCoveredQuantityDisplay: z.string().max(120),
+    remainingQuantityDisplay: z.string().max(120),
+    diagnosticCodes: z.array(z.string().max(120)).max(20).default([]),
+  })
+  .strict();
+export type ManifestCartCoverage = z.infer<typeof ManifestCartCoverageSchema>;
+
 export const BatchSearchResultSchema = z
   .object({
     requestId: z.string().max(80),
@@ -273,6 +505,7 @@ export const BatchSearchResultSchema = z
     candidates: z.array(RankedProductCandidateSchema).max(5),
     diagnosticCode: z.string().max(120).nullable(),
     alreadySatisfiedBy: CartLineSchema.nullable().optional(),
+    manifestCartCoverage: ManifestCartCoverageSchema.nullable().optional(),
     cacheHit: z.boolean().default(false),
     retryCount: z.number().int().min(0).max(1).default(0),
   })
@@ -293,6 +526,9 @@ export const BatchSearchWalmartProductsOutputSchema = z
     candidateCount: z.number().int().min(0).max(125),
     cacheHitCount: z.number().int().min(0).max(25).default(0),
     retryCount: z.number().int().min(0).max(25).default(0),
+    storeKey: z.string().max(160).nullable().optional(),
+    fulfillmentMode: WalmartFulfillmentModeSchema.optional(),
+    extensionSchemaVersion: z.string().max(160).optional(),
     existingCartItems: z.array(CartLineSchema).max(200).default([]),
     zeroWriteActions: z.literal(true),
     checkoutInvoked: z.literal(false),
@@ -352,6 +588,8 @@ export type ModelCartProposalItem = z.infer<typeof ModelCartProposalItemSchema>;
 
 export const ModelCartProposalSchema = z
   .object({
+    proposalMode: ProposalModeSchema.optional(),
+    manifestId: z.string().min(1).max(120).nullable().optional(),
     summary: z.string().min(1).max(240),
     budget: z.number().nonnegative().nullable(),
     items: z.array(ModelCartProposalItemSchema).min(1).max(80),
@@ -386,6 +624,10 @@ export const CartProposalItemSchema = z.object({
   minimumPackageCount: z.number().int().min(0).max(999).nullable().optional(),
   totalPurchasedQuantityDisplay: z.string().max(120).nullable().optional(),
   coverageStatus: z.enum(["covered", "undercovered", "blocked", "review_required"]).nullable().optional(),
+  existingCartCoverage: ManifestCartCoverageSchema.nullable().optional(),
+  existingCoverageDisplay: z.string().max(120).nullable().optional(),
+  remainingQuantityAfterExistingDisplay: z.string().max(120).nullable().optional(),
+  finalCoverageDisplay: z.string().max(120).nullable().optional(),
   contributionSummary: z.string().max(240).nullable().optional(),
   contributingRecipes: z.array(z.string().max(180)).max(80).optional(),
   packageParseConfidence: ConfidenceSchema.nullable().optional(),
@@ -400,6 +642,7 @@ export const CartProposalItemSchema = z.object({
 export type CartProposalItem = z.infer<typeof CartProposalItemSchema>;
 
 export const CartProposalSchema = z.object({
+  proposalMode: ProposalModeSchema.optional(),
   summary: z.string().min(1).max(240),
   budget: z.number().nonnegative().nullable(),
   estimatedSubtotal: z.number().nonnegative().nullable(),
@@ -443,6 +686,8 @@ export const ApprovedCartPlanItemSchema = z.object({
   requirementId: z.string().min(1).max(120).nullable().optional(),
   calculatedPackageCount: z.number().int().min(0).max(999).nullable().optional(),
   quantityAwareWriteRequired: z.boolean().optional(),
+  currentWriterSupported: z.boolean().optional(),
+  approvalBlockingIssues: z.array(z.string().max(240)).max(20).optional(),
 });
 export type ApprovedCartPlanItem = z.infer<typeof ApprovedCartPlanItemSchema>;
 
@@ -457,6 +702,80 @@ export const ApprovedCartPlanSchema = z.object({
   approvalToken: z.string().min(40).max(240),
 });
 export type ApprovedCartPlan = z.infer<typeof ApprovedCartPlanSchema>;
+
+export const CurrentWriterEligibilityCodeSchema = z.enum([
+  "CURRENT_WRITER_QUANTITY_UNSUPPORTED",
+  "CURRENT_WRITER_PROPOSAL_INELIGIBLE",
+  "CURRENT_WRITER_RECIPE_QUANTITY_REQUIRED",
+]);
+export type CurrentWriterEligibilityCode = z.infer<typeof CurrentWriterEligibilityCodeSchema>;
+
+export interface CurrentWriterEligibility {
+  eligible: boolean;
+  codes: CurrentWriterEligibilityCode[];
+  messages: string[];
+}
+
+export class CurrentWriterEligibilityError extends Error {
+  public readonly codes: CurrentWriterEligibilityCode[];
+
+  public constructor(result: CurrentWriterEligibility) {
+    super(result.messages[0] ?? "CURRENT_WRITER_PROPOSAL_INELIGIBLE");
+    this.name = "CurrentWriterEligibilityError";
+    this.codes = result.codes;
+  }
+}
+
+export function evaluateCurrentWriterEligibility(
+  proposalOrPlan:
+    | Pick<CartProposal, "approvalEligible" | "approvalBlockingIssues" | "items">
+    | Pick<ApprovedCartPlan, "items">,
+): CurrentWriterEligibility {
+  const codes = new Set<CurrentWriterEligibilityCode>();
+  const messages = new Set<string>();
+  const maybeProposal = proposalOrPlan as Partial<CartProposal>;
+  if (maybeProposal.approvalEligible === false || (maybeProposal.approvalBlockingIssues?.length ?? 0) > 0) {
+    codes.add("CURRENT_WRITER_PROPOSAL_INELIGIBLE");
+    messages.add("CURRENT_WRITER_PROPOSAL_INELIGIBLE: proposal is not approval eligible.");
+  }
+  for (const item of proposalOrPlan.items) {
+    if (item.quantity !== 1) {
+      codes.add("CURRENT_WRITER_QUANTITY_UNSUPPORTED");
+      messages.add("CURRENT_WRITER_QUANTITY_UNSUPPORTED: current writer supports quantity-one items only.");
+    }
+    if (item.quantityAwareWriteRequired === true || (item.calculatedPackageCount ?? 1) > 1) {
+      codes.add("CURRENT_WRITER_RECIPE_QUANTITY_REQUIRED");
+      messages.add("CURRENT_WRITER_RECIPE_QUANTITY_REQUIRED: recipe-backed multi-package proposals are review-only.");
+    }
+    if ((item as Partial<CartProposalItem>).currentWriterSupported === false) {
+      codes.add("CURRENT_WRITER_PROPOSAL_INELIGIBLE");
+      messages.add("CURRENT_WRITER_PROPOSAL_INELIGIBLE: proposal item is not supported by the current writer.");
+    }
+    if (((item as Partial<CartProposalItem>).approvalBlockingIssues?.length ?? 0) > 0) {
+      codes.add("CURRENT_WRITER_PROPOSAL_INELIGIBLE");
+      messages.add("CURRENT_WRITER_PROPOSAL_INELIGIBLE: proposal has approval-blocking issues.");
+    }
+  }
+  return {
+    eligible: codes.size === 0,
+    codes: [...codes],
+    messages: [...messages],
+  };
+}
+
+export function assertCurrentWriterEligibleProposal(proposal: CartProposal): void {
+  const result = evaluateCurrentWriterEligibility(proposal);
+  if (!result.eligible) {
+    throw new CurrentWriterEligibilityError(result);
+  }
+}
+
+export function assertCurrentWriterEligiblePlan(plan: ApprovedCartPlan): void {
+  const result = evaluateCurrentWriterEligibility(plan);
+  if (!result.eligible) {
+    throw new CurrentWriterEligibilityError(result);
+  }
+}
 
 export const CartExecutionItemResultSchema = z.object({
   requestId: z.string().max(80),
@@ -525,6 +844,18 @@ export const SmartCartErrorCodeSchema = z.enum([
   "RECIPE_MANIFEST_BLOCKED",
   "RECIPE_MANIFEST_REQUIREMENT_MISMATCH",
   "RECIPE_MANIFEST_INCOMPLETE",
+  "RECIPE_CANDIDATE_NOT_ALLOWED",
+  "RECIPE_CANDIDATE_STALE",
+  "RECIPE_CANDIDATE_MANIFEST_MISMATCH",
+  "RECIPE_ALTERNATIVE_NOT_ALLOWED",
+  "RECIPE_CANDIDATE_INGREDIENT_MISMATCH",
+  "RECIPE_CANDIDATE_FORM_MISMATCH",
+  "RECIPE_CANDIDATE_REVIEW_REQUIRED",
+  "RECIPE_MANIFEST_REVISION_LIMIT",
+  "RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT",
+  "CURRENT_WRITER_QUANTITY_UNSUPPORTED",
+  "CURRENT_WRITER_PROPOSAL_INELIGIBLE",
+  "CURRENT_WRITER_RECIPE_QUANTITY_REQUIRED",
 ]);
 export type SmartCartErrorCode = z.infer<typeof SmartCartErrorCodeSchema>;
 
@@ -615,7 +946,7 @@ export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
     case "search_walmart_products":
       return SearchWalmartProductsInputSchema.strict();
     case "calculate_recipe_manifest":
-      return RecipeManifestInputSchema;
+      return ModelRecipeManifestInputSchema;
     case "get_visible_product_candidates":
       return CandidateRequestSchema.strict();
     case "batch_search_walmart_products":

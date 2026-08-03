@@ -1,5 +1,7 @@
 import { createHmac, createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
+  assertCurrentWriterEligiblePlan,
+  assertCurrentWriterEligibleProposal,
   type ApprovedCartPlan,
   type ApprovedCartPlanItem,
   ApprovedCartPlanSchema,
@@ -43,7 +45,9 @@ export function normalizeProposalItems(proposal: CartProposal): ApprovedCartPlan
     manifestId: item.manifestId,
     requirementId: item.requirementId,
     calculatedPackageCount: item.calculatedPackageCount,
-    quantityAwareWriteRequired: item.quantityAwareWriteRequired
+    quantityAwareWriteRequired: item.quantityAwareWriteRequired,
+    currentWriterSupported: item.currentWriterSupported,
+    approvalBlockingIssues: item.approvalBlockingIssues
   }));
 }
 
@@ -79,6 +83,7 @@ export function createApprovedCartPlan(
   expectedStore: WalmartStoreSnapshot | null = proposal.expectedStore ?? null
 ): ApprovedCartPlan {
   const parsed = CartProposalSchema.parse(proposal);
+  assertCurrentWriterEligibleProposal(parsed);
   const planBase = {
     summary: parsed.summary,
     budget: roundNullableMoney(parsed.budget),
@@ -112,5 +117,6 @@ export function validateApprovedCartPlan(plan: ApprovedCartPlan, secret: string)
   if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
     throw new Error("Approved plan token is invalid.");
   }
+  assertCurrentWriterEligiblePlan(parsed);
   return parsed;
 }

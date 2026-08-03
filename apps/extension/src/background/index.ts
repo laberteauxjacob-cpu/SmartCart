@@ -65,6 +65,7 @@ import {
   type WalmartContentScriptConnectionDeps,
   type WalmartContentScriptOperation,
 } from "./walmartContentScriptConnection.js";
+import { assertCurrentWriterEligiblePlan } from "@smartcart/contracts";
 import { type BatchSearchTabResult } from "./walmartBatchSearch.js";
 import {
   ACTIVE_BATCH_JOB_STORAGE_KEY,
@@ -1282,6 +1283,7 @@ async function commitApprovedPlan(
   approvedPlan: ApprovedCartPlan,
   serverUrl: string,
 ): Promise<CartExecutionReport> {
+  assertCurrentWriterEligiblePlan(approvedPlan);
   const validation = await validatePlanWithServer(approvedPlan, serverUrl);
   const tab = await ensureWalmartTab();
   if (!tab.id) {

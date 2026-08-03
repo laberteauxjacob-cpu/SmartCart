@@ -1086,10 +1086,19 @@ export function App() {
                     {item.manifestId ? (
                       <div className="coverage-summary">
                         <span>Required: {item.requiredQuantityDisplay ?? "unknown"}</span>
+                        {item.existingCoverageDisplay ? (
+                          <span>Already in cart: {item.existingCoverageDisplay}</span>
+                        ) : null}
+                        {item.remainingQuantityAfterExistingDisplay ? (
+                          <span>Still needed: {item.remainingQuantityAfterExistingDisplay}</span>
+                        ) : null}
                         <span>Quantity: {item.calculatedPackageCount ?? item.quantity}</span>
                         <span>
                           Purchased: {item.totalPurchasedQuantityDisplay ?? "unresolved"}
                         </span>
+                        {item.finalCoverageDisplay ? (
+                          <span>Final coverage: {item.finalCoverageDisplay}</span>
+                        ) : null}
                         <span>Coverage: {item.coverageStatus ?? "unknown"}</span>
                         {item.contributionSummary ? (
                           <span>Used in: {item.contributionSummary}</span>

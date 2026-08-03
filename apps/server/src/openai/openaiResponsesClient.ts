@@ -8,9 +8,11 @@ import type {
 import {
   getToolInputSchema,
   ModelCartProposalSchema,
+  SmartCartToolNameSchema,
   ToolCallSchema
 } from "@smartcart/contracts";
 import OpenAI from "openai";
+import { ZodError, type ZodIssue } from "zod";
 import { SMARTCART_SYSTEM_PROMPT } from "../agent/smartcartSystemPrompt.v1.js";
 import { smartCartToolDefinitions } from "./toolDefinitions.js";
 
@@ -30,6 +32,32 @@ export interface ResponsesStepResult {
 export interface ValidatedToolOutputForOpenAI {
   callId: string;
   output: unknown;
+}
+
+export interface ModelToolArgumentValidationIssue {
+  path: string;
+  code: string;
+  message: string;
+}
+
+export class ModelToolArgumentValidationError extends Error {
+  public readonly stage = "MODEL_TOOL_ARGUMENT_VALIDATION";
+  public readonly responseIdSuffix: string;
+
+  public constructor(
+    public readonly toolName: string,
+    responseId: string,
+    public readonly issues: ModelToolArgumentValidationIssue[],
+  ) {
+    super(
+      `MODEL_TOOL_ARGUMENT_VALIDATION failed for ${toolName}: ${issues
+        .map((issue) => `${issue.path || "<root>"}:${issue.code}`)
+        .join(", ")
+        .slice(0, 220)}`,
+    );
+    this.name = "ModelToolArgumentValidationError";
+    this.responseIdSuffix = responseId.slice(-8);
+  }
 }
 
 export interface ResponsesCreateApi {
@@ -104,9 +132,31 @@ export class OpenAiResponsesClient {
       if (item?.type !== "function_call") {
         continue;
       }
-      const toolName = item.name as SmartCartToolName;
-      const rawArgs = typeof item.arguments === "string" ? JSON.parse(item.arguments) : item.arguments ?? {};
-      const args = getToolInputSchema(toolName).parse(rawArgs);
+      const parsedToolName = SmartCartToolNameSchema.safeParse(item.name);
+      if (!parsedToolName.success) {
+        throw new ModelToolArgumentValidationError("unknown", responseId, [
+          {
+            path: "name",
+            code: "invalid_tool_name",
+            message: "OpenAI function_call referenced an unknown SmartCart tool.",
+          },
+        ]);
+      }
+      const toolName = parsedToolName.data as SmartCartToolName;
+      const rawArgs = parseToolArguments(item.arguments, toolName, responseId);
+      let args: unknown;
+      try {
+        args = getToolInputSchema(toolName).parse(rawArgs);
+      } catch (error) {
+        if (error instanceof ZodError) {
+          throw new ModelToolArgumentValidationError(
+            toolName,
+            responseId,
+            sanitizeZodIssues(error.issues),
+          );
+        }
+        throw error;
+      }
       if (toolName === "present_cart_proposal") {
         cartProposal = ModelCartProposalSchema.parse(args);
         continue;
@@ -133,6 +183,31 @@ export class OpenAiResponsesClient {
       cartProposal
     };
   }
+}
+
+function parseToolArguments(value: unknown, toolName: string, responseId: string): unknown {
+  if (typeof value !== "string") {
+    return value ?? {};
+  }
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new ModelToolArgumentValidationError(toolName, responseId, [
+      {
+        path: "<arguments>",
+        code: "invalid_json",
+        message: "OpenAI function_call arguments were not valid JSON.",
+      },
+    ]);
+  }
+}
+
+function sanitizeZodIssues(issues: ZodIssue[]): ModelToolArgumentValidationIssue[] {
+  return issues.slice(0, 12).map((issue) => ({
+    path: issue.path.map((part) => String(part)).join("."),
+    code: issue.code,
+    message: issue.message.slice(0, 180),
+  }));
 }
 
 function extractAssistantText(response: any): string | null {
