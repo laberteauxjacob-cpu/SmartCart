@@ -76,10 +76,16 @@ import {
   resumeWalmartBatchJob,
   runNextWalmartBatchWave,
   startWalmartBatchJob,
+  type BatchSearchSessionCache,
+  type BatchSearchSessionCacheKey,
   type BatchJobIdentity,
   type BatchJobStorage,
   type WalmartBatchJobDeps,
 } from "./walmartBatchJob.js";
+import {
+  WALMART_HUMAN_VERIFICATION_DIAGNOSTIC,
+  detectWalmartHumanVerification,
+} from "./walmartHumanVerification.js";
 
 const BACKGROUND_TURN_ID = "00000000-0000-4000-8000-000000000000";
 const BACKGROUND_RESPONSE_ID = "background";
@@ -92,6 +98,8 @@ const contentScriptReadinessByTab = new Map<number, ContentScriptReadiness>();
 const connectorDiagnosticsByTab = new Map<number, ConnectorDiagnostics>();
 const lastSearchNavigationIdByTab = new Map<number, string>();
 const batchSearchCache = new BatchSearchCache<BatchSearchResult>();
+const SESSION_BATCH_SEARCH_CACHE_STORAGE_KEY = "smartcart.batchSearchResults.v1";
+const SESSION_BATCH_SEARCH_CACHE_TTL_MS = 20 * 60 * 1000;
 const batchJobStorage: BatchJobStorage = {
   get: async () => {
     const stored = await chrome.storage.session.get(ACTIVE_BATCH_JOB_STORAGE_KEY);
@@ -106,6 +114,126 @@ const batchJobStorage: BatchJobStorage = {
     await chrome.storage.session.remove(ACTIVE_BATCH_JOB_STORAGE_KEY);
   },
 };
+
+interface PersistedBatchSearchCacheEntry {
+  key: string;
+  storeKey: string;
+  schemaVersion: string;
+  buildCompatibility: string;
+  storedAt: number;
+  value: BatchSearchResult;
+}
+
+const persistentBatchSearchCache: BatchSearchSessionCache<BatchSearchResult> = {
+  get: async (key) => {
+    const cacheKey = sessionBatchSearchCacheKey(key);
+    const cache = await readSessionBatchSearchCache();
+    const entry = cache[cacheKey] ?? null;
+    if (!entry) {
+      return null;
+    }
+    if (!sessionCacheEntryIsCurrent(entry, key)) {
+      delete cache[cacheKey];
+      await chrome.storage.session.set({ [SESSION_BATCH_SEARCH_CACHE_STORAGE_KEY]: cache });
+      return null;
+    }
+    return entry.value;
+  },
+  set: async (key, value) => {
+    if (value.status !== "complete") {
+      return;
+    }
+    const cache = await readSessionBatchSearchCache();
+    pruneSessionBatchSearchCache(cache);
+    const cacheKey = sessionBatchSearchCacheKey(key);
+    cache[cacheKey] = {
+      key: cacheKey,
+      storeKey: sessionStoreKey(key),
+      schemaVersion: key.schemaVersion,
+      buildCompatibility: sessionBuildCompatibility(),
+      storedAt: Date.now(),
+      value,
+    };
+    await chrome.storage.session.set({ [SESSION_BATCH_SEARCH_CACHE_STORAGE_KEY]: cache });
+  },
+  invalidateForStoreChange: async (store) => {
+    const cache = await readSessionBatchSearchCache();
+    const currentStoreKey = sessionStoreKey({ store });
+    let changed = false;
+    for (const [key, entry] of Object.entries(cache)) {
+      if (entry.storeKey !== currentStoreKey || !sessionCacheEntryIsFresh(entry)) {
+        delete cache[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      await chrome.storage.session.set({ [SESSION_BATCH_SEARCH_CACHE_STORAGE_KEY]: cache });
+    }
+  },
+};
+
+async function readSessionBatchSearchCache(): Promise<
+  Record<string, PersistedBatchSearchCacheEntry>
+> {
+  const stored = await chrome.storage.session.get(SESSION_BATCH_SEARCH_CACHE_STORAGE_KEY);
+  const value = stored[SESSION_BATCH_SEARCH_CACHE_STORAGE_KEY];
+  return value && typeof value === "object"
+    ? ({ ...(value as Record<string, PersistedBatchSearchCacheEntry>) })
+    : {};
+}
+
+function pruneSessionBatchSearchCache(cache: Record<string, PersistedBatchSearchCacheEntry>): void {
+  for (const [key, entry] of Object.entries(cache)) {
+    if (!sessionCacheEntryIsFresh(entry)) {
+      delete cache[key];
+    }
+  }
+}
+
+function sessionCacheEntryIsCurrent(
+  entry: PersistedBatchSearchCacheEntry,
+  key: BatchSearchSessionCacheKey,
+): boolean {
+  return (
+    sessionCacheEntryIsFresh(entry) &&
+    entry.key === sessionBatchSearchCacheKey(key) &&
+    entry.storeKey === sessionStoreKey(key) &&
+    entry.schemaVersion === key.schemaVersion &&
+    entry.buildCompatibility === sessionBuildCompatibility()
+  );
+}
+
+function sessionCacheEntryIsFresh(entry: PersistedBatchSearchCacheEntry): boolean {
+  return Date.now() - entry.storedAt <= SESSION_BATCH_SEARCH_CACHE_TTL_MS;
+}
+
+function sessionBatchSearchCacheKey(key: BatchSearchSessionCacheKey): string {
+  return [
+    normalizeSessionCachePart(key.query),
+    sessionStoreKey(key),
+    normalizeSessionCachePart(key.fulfillmentMode),
+    normalizeSessionCachePart(key.preferredPackageText ?? ""),
+    normalizeSessionCachePart(key.schemaVersion),
+    sessionBuildCompatibility(),
+  ].join("|");
+}
+
+function sessionStoreKey(key: Pick<BatchSearchSessionCacheKey, "store">): string {
+  const store = key.store;
+  return normalizeSessionCachePart(
+    store?.normalizedStoreKey ?? store?.visibleStoreId ?? "unknown-store",
+  );
+}
+
+function sessionBuildCompatibility(): string {
+  return normalizeSessionCachePart(
+    `${EXTENSION_BUILD_IDENTITY.extensionVersion}:${EXTENSION_BUILD_IDENTITY.commit}`,
+  );
+}
+
+function normalizeSessionCachePart(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, " ").slice(0, 160);
+}
 
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
@@ -683,6 +811,7 @@ function makeBatchJobDeps(): WalmartBatchJobDeps {
     schemaVersion: `${EXTENSION_BUILD_IDENTITY.extensionVersion}:${EXTENSION_BUILD_IDENTITY.commit}`,
     buildIdentity: EXTENSION_BUILD_IDENTITY,
     cache: batchSearchCache,
+    persistentCache: persistentBatchSearchCache,
     buildSearchUrl: buildWalmartSearchUrl,
     createSearchTab: async (url) => {
       const created = await chrome.tabs.create({ url, active: false });
@@ -949,12 +1078,13 @@ async function executeBatchSearchRequestInTab(
     startingDocumentNonce: null,
     timeoutMs: 14000,
   });
-  if (
-    landing.challengeDetected ||
-    landing.pageType === "challenge" ||
-    landing.pageType === "login"
-  ) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+  const landingVerification = detectWalmartHumanVerification({
+    challengeDetected: landing.challengeDetected,
+    pageType: landing.pageType,
+    url: landing.url,
+  });
+  if (landingVerification.detected) {
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   if (!isUsableSearchLanding(landing, request.query)) {
     return {
@@ -969,8 +1099,14 @@ async function executeBatchSearchRequestInTab(
   }
 
   const observedContext = await tryGetFreshWalmartContext(tabId, parentToolCall);
-  if (observedContext?.challengeDetected) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+  const contextVerification = detectWalmartHumanVerification({
+    challengeDetected: observedContext?.challengeDetected ?? false,
+    pageType: observedContext?.pageType ?? null,
+    url: observedContext?.currentUrl ?? null,
+    documentNonce: observedContext?.documentNonce ?? null,
+  });
+  if (contextVerification.detected) {
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   if (expectedContext?.storeContext && observedContext) {
     const verification = compareStoreContextToExpected(
@@ -992,7 +1128,7 @@ async function executeBatchSearchRequestInTab(
 
   const ready = await waitForContentReady(tabId, 8000);
   if (ready?.challengeDetected) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   const pageType =
     ready?.pageType ?? inferWalmartPageTypeFromUrl((await chrome.tabs.get(tabId)).url);
@@ -1009,7 +1145,7 @@ async function executeBatchSearchRequestInTab(
     toolCall: makeBatchCandidateToolCall(parentToolCall, request, attempt),
   });
   if (output.challengeDetected) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   if (output.candidates.length === 0 && output.diagnostic) {
     return { status: "failed", candidates: [], diagnosticCode: output.diagnostic };

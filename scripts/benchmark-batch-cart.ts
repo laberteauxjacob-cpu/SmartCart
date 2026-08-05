@@ -100,11 +100,11 @@ async function runOrdinaryBenchmark() {
   ) {
     throw new Error("Ordinary benchmark failed safety assertions.");
   }
-  if (snapshot.currentWave !== 5) {
-    throw new Error(`Expected 5 waves; observed ${snapshot.currentWave}.`);
+  if (snapshot.currentWave !== 8) {
+    throw new Error(`Expected 8 waves; observed ${snapshot.currentWave}.`);
   }
-  if (harness.stats.maxActiveSearches > 3) {
-    throw new Error(`Expected max concurrency <= 3; observed ${harness.stats.maxActiveSearches}.`);
+  if (harness.stats.maxActiveSearches > 2) {
+    throw new Error(`Expected max concurrency <= 2; observed ${harness.stats.maxActiveSearches}.`);
   }
   if (harness.stats.cartReads !== 1) {
     throw new Error(`Expected exactly one cart read; observed ${harness.stats.cartReads}.`);
@@ -138,7 +138,7 @@ async function runCancelLateCompletionBenchmark() {
   });
   const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
   const running = runNextWalmartBatchWave(harness.deps, identity(started));
-  await waitUntil(() => deferredSearches.length === 3);
+  await waitUntil(() => deferredSearches.length === 2);
   const claimed = expectStored(harness.storage.peek());
   const canceled = expectSnapshot(
     await cancelWalmartBatchJob(harness.deps, {
@@ -176,7 +176,7 @@ async function runDuplicateWaveBenchmark() {
   });
   const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
   const first = runNextWalmartBatchWave(harness.deps, identity(started));
-  await waitUntil(() => deferredSearches.length === 3);
+  await waitUntil(() => deferredSearches.length === 2);
   const duplicate = await runNextWalmartBatchWave(harness.deps, identity(started));
   deferredSearches.forEach((deferred, index) =>
     deferred.resolve({
