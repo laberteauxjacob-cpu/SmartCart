@@ -388,11 +388,22 @@ export const RevalidateWalmartCandidatesInputSchema = z
   .object({
     jobId: z.string().trim().min(1).max(80),
     manifestId: z.string().min(1).max(120).nullable().optional(),
-    requests: z.array(RevalidateWalmartCandidateRequestSchema).min(1).max(10),
+    requests: z.array(RevalidateWalmartCandidateRequestSchema).min(1).max(25),
   })
   .strict();
 export type RevalidateWalmartCandidatesInput = z.infer<
   typeof RevalidateWalmartCandidatesInputSchema
+>;
+
+export const ModelRevalidateWalmartCandidatesInputSchema = z
+  .object({
+    jobId: z.string().trim().min(1).max(80),
+    manifestId: z.string().min(1).max(120),
+    requirementIds: z.array(z.string().min(1).max(120)).min(1).max(25),
+  })
+  .strict();
+export type ModelRevalidateWalmartCandidatesInput = z.infer<
+  typeof ModelRevalidateWalmartCandidatesInputSchema
 >;
 
 export const RevalidateWalmartCandidateResultSchema = z
@@ -415,7 +426,7 @@ export const RevalidateWalmartCandidatesOutputSchema = z
     jobId: z.string().trim().min(1).max(80),
     manifestId: z.string().min(1).max(120).nullable(),
     status: z.enum(["complete", "partial", "challenge"]),
-    results: z.array(RevalidateWalmartCandidateResultSchema).max(10),
+    results: z.array(RevalidateWalmartCandidateResultSchema).max(25),
     storeKey: z.string().max(160).nullable(),
     fulfillmentMode: WalmartFulfillmentModeSchema,
     zeroWriteActions: z.literal(true),
@@ -1011,7 +1022,7 @@ export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
     case "batch_search_walmart_products":
       return BatchSearchWalmartProductsInputSchema;
     case "revalidate_walmart_candidates":
-      return RevalidateWalmartCandidatesInputSchema;
+      return ModelRevalidateWalmartCandidatesInputSchema;
     case "present_cart_proposal":
       return ModelCartProposalSchema.strict();
   }

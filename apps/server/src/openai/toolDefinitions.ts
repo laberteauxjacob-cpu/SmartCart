@@ -4,7 +4,7 @@ import {
   MODEL_RECIPE_TEMPLATE_IDS,
 } from "@smartcart/contracts";
 
-export const SMARTCART_TOOL_SCHEMA_REVISION = "recipe-acceptance-readiness-v1";
+export const SMARTCART_TOOL_SCHEMA_REVISION = "catalog-revalidation-v1";
 
 const curatedTemplateIdEnum = MODEL_RECIPE_TEMPLATE_IDS;
 const recipeCategoryEnum = MODEL_RECIPE_CATEGORIES;
@@ -489,6 +489,40 @@ export const smartCartToolDefinitions = [
         },
       },
       required: ["mode", "jobId", "manifestId", "requirementIds", "requests", "refresh"],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: "function",
+    name: "revalidate_walmart_candidates",
+    description:
+      "Refresh exact known Walmart catalog candidates for recipe requirements. Provide only manifest and requirement IDs; SmartCart expands trusted product identities server-side. Performs no cart writes.",
+    strict: true,
+    parameters: {
+      type: "object",
+      properties: {
+        jobId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 80,
+        },
+        manifestId: {
+          type: "string",
+          minLength: 1,
+          maxLength: 120,
+        },
+        requirementIds: {
+          type: "array",
+          minItems: 1,
+          maxItems: 25,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 120,
+          },
+        },
+      },
+      required: ["jobId", "manifestId", "requirementIds"],
       additionalProperties: false,
     },
   },

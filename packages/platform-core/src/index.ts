@@ -507,6 +507,23 @@ export const SessionReportInputSchema = z
       .nullable()
       .default(null),
     catalogSummary: CatalogResolutionSummarySchema.nullable().default(null),
+    catalogBudget: z
+      .object({
+        manifestGeneration: z.number().int().nonnegative(),
+        catalogGeneration: z.number().int().nonnegative(),
+        totalBroadSearchBudget: z.number().int().nonnegative(),
+        cumulativeBroadSearchAttempted: z.number().int().nonnegative(),
+        remainingBroadSearchBudget: z.number().int().nonnegative(),
+        attemptedBroadSearchRequirementLabels: z.array(z.string().max(160)).max(200),
+        targetedRevalidationRequirementLabels: z.array(z.string().max(160)).max(200),
+        revalidationSuccessLabels: z.array(z.string().max(160)).max(200),
+        revalidationFailureLabels: z.array(z.string().max(160)).max(200),
+        catalogResolutionRerunCount: z.number().int().nonnegative(),
+        repeatedResolutionDidNotResetBudget: z.boolean(),
+      })
+      .strict()
+      .nullable()
+      .default(null),
     browserTelemetry: z
       .object({
         overallRequirements: z.number().int().nonnegative(),
@@ -571,6 +588,7 @@ export interface SanitizedSessionReport {
     manifestId: string | null;
     manifestSummary: ParsedSessionReportInput["manifestSummary"];
     catalogResolution: CatalogResolutionSummary | null;
+    catalogBudget: ParsedSessionReportInput["catalogBudget"];
     browserTelemetry: ParsedSessionReportInput["browserTelemetry"];
     providerSourceCounts: Record<string, number>;
     liveSearchBudget: number | null;
@@ -603,6 +621,9 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       summary
         ? `${summary.totalRequirements} requirements, ${summary.catalogHits} catalog hits, ${summary.liveSearches} live searches, ${summary.unresolved} unresolved`
         : "catalog resolution not available",
+      parsed.catalogBudget
+        ? `broad-search budget ${parsed.catalogBudget.cumulativeBroadSearchAttempted}/${parsed.catalogBudget.totalBroadSearchBudget}, ${parsed.catalogBudget.remainingBroadSearchBudget} remaining, ${parsed.catalogBudget.catalogResolutionRerunCount} catalog resolutions`
+        : "catalog budget not available",
       browser
         ? `${browser.completedRequirements}/${browser.overallRequirements} browser-work requirements complete, ${browser.terminalFailures} terminal failures, ${browser.totalAttempts} attempts`
         : "browser-work telemetry not available",
@@ -620,6 +641,7 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       manifestId: parsed.manifestId,
       manifestSummary: parsed.manifestSummary,
       catalogResolution: summary,
+      catalogBudget: parsed.catalogBudget,
       browserTelemetry: browser,
       providerSourceCounts: summary?.sourceCounts ?? {},
       liveSearchBudget: summary?.liveSearchBudget ?? null,

@@ -68,6 +68,7 @@ export interface RecipeCatalogResolutionResult {
   browserWorkItems: CatalogBrowserWorkItem[];
   broadLiveSearchBudget: number;
   broadLiveSearchUsed: number;
+  broadLiveSearchRemaining: number;
   unresolvedRequirementIds: string[];
   createdAt: string;
   updatedAt: string;
@@ -79,6 +80,10 @@ export interface RecipeCatalogResolutionInput {
   manifest: RecipeManifestOutput;
   store: WalmartStoreSnapshot | null;
   now?: Date;
+  broadLiveSearchBudget?: number;
+  broadLiveSearchAttemptedRequirementIds?: readonly string[];
+  targetedRevalidationAttemptedRequirementIds?: readonly string[];
+  targetedRevalidationFailedRequirementIds?: readonly string[];
 }
 
 export interface CatalogResolutionServiceOptions {
@@ -236,7 +241,15 @@ export function createCatalogResolutionService(
     resolveRecipeManifest: async (input) => {
       const now = input.now ?? new Date();
       const canonicalRequirements = canonicalRequirementsFromManifest(input.manifest);
-      const broadLiveSearchBudget = calculateDefaultLiveSearchBudget(canonicalRequirements.length);
+      const broadLiveSearchBudget =
+        input.broadLiveSearchBudget ?? calculateDefaultLiveSearchBudget(canonicalRequirements.length);
+      const broadLiveSearchAttemptedRequirementIds = new Set(
+        input.broadLiveSearchAttemptedRequirementIds ?? [],
+      );
+      const broadLiveSearchRemaining = Math.max(
+        0,
+        broadLiveSearchBudget - broadLiveSearchAttemptedRequirementIds.size,
+      );
       const output = await resolveCatalogRequirements(
         {
           conversationId: input.conversationId,
@@ -249,9 +262,9 @@ export function createCatalogResolutionService(
           policy: {
             now: now.toISOString(),
             identityFreshMs: 30 * 24 * 60 * 60 * 1000,
-            priceFreshMs: 24 * 60 * 60 * 1000,
-            availabilityFreshMs: 6 * 60 * 60 * 1000,
-            maximumLiveSearchRequirements: broadLiveSearchBudget,
+            priceFreshMs: 30 * 60 * 1000,
+            availabilityFreshMs: 30 * 60 * 1000,
+            maximumLiveSearchRequirements: broadLiveSearchRemaining,
             allowEstimatedProposals: true,
             approvalRequiresFreshPrice: true,
             approvalRequiresFreshAvailability: true,
@@ -263,11 +276,20 @@ export function createCatalogResolutionService(
       const browserWorkItems = browserWorkFromCatalogResolution(
         output.resolutions,
         canonicalRequirements,
-        broadLiveSearchBudget,
+        broadLiveSearchRemaining,
+        {
+          excludedBroadLiveSearchRequirementIds: broadLiveSearchAttemptedRequirementIds,
+          targetedRevalidationAttemptedRequirementIds: new Set(
+            input.targetedRevalidationAttemptedRequirementIds ?? [],
+          ),
+          targetedRevalidationFailedRequirementIds: new Set(
+            input.targetedRevalidationFailedRequirementIds ?? [],
+          ),
+        },
       );
       const broadLiveSearchUsed = browserWorkItems.filter(
         (item) => item.workType === "live_search",
-      ).length;
+      ).length + broadLiveSearchAttemptedRequirementIds.size;
       const unresolvedRequirementIds = canonicalRequirements
         .map((requirement) => requirement.requirementId)
         .filter(
@@ -284,6 +306,10 @@ export function createCatalogResolutionService(
         browserWorkItems,
         broadLiveSearchBudget,
         broadLiveSearchUsed,
+        broadLiveSearchRemaining: Math.max(
+          0,
+          broadLiveSearchBudget - broadLiveSearchAttemptedRequirementIds.size - browserWorkItems.filter((item) => item.workType === "live_search").length,
+        ),
         unresolvedRequirementIds,
         createdAt: timestamp,
         updatedAt: timestamp,
@@ -330,16 +356,51 @@ export function browserWorkFromCatalogResolution(
   resolutions: CatalogResolution[],
   requirements: CanonicalProductRequirement[],
   broadLiveSearchBudget: number,
+  options: {
+    excludedBroadLiveSearchRequirementIds?: ReadonlySet<string>;
+    targetedRevalidationAttemptedRequirementIds?: ReadonlySet<string>;
+    targetedRevalidationFailedRequirementIds?: ReadonlySet<string>;
+  } = {},
 ): CatalogBrowserWorkItem[] {
   const byRequirementId = new Map(requirements.map((requirement) => [requirement.requirementId, requirement]));
   const work: CatalogBrowserWorkItem[] = [];
   let broadLiveSearchCount = 0;
+  const excludedBroadLiveSearchRequirementIds =
+    options.excludedBroadLiveSearchRequirementIds ?? new Set<string>();
+  const targetedRevalidationAttemptedRequirementIds =
+    options.targetedRevalidationAttemptedRequirementIds ?? new Set<string>();
+  const targetedRevalidationFailedRequirementIds =
+    options.targetedRevalidationFailedRequirementIds ?? new Set<string>();
   for (const resolution of resolutions) {
     const requirement = byRequirementId.get(resolution.requirementId);
     if (!requirement) {
       continue;
     }
     if (resolution.selectedOffer && resolution.liveVerificationRequired) {
+      if (targetedRevalidationFailedRequirementIds.has(requirement.requirementId)) {
+        if (
+          broadLiveSearchCount >= broadLiveSearchBudget ||
+          excludedBroadLiveSearchRequirementIds.has(requirement.requirementId)
+        ) {
+          continue;
+        }
+        broadLiveSearchCount += 1;
+        work.push({
+          requirementId: requirement.requirementId,
+          label: requirement.displayName,
+          workType: "live_search",
+          reason: "targeted revalidation did not confirm the known candidate",
+          query: requirement.preferredSearchQuery ?? requirement.displayName,
+          preferredPackageText: requirement.preferredPackageText ?? "",
+          selectedCandidateId: null,
+          itemId: null,
+          canonicalProductUrl: null,
+        });
+        continue;
+      }
+      if (targetedRevalidationAttemptedRequirementIds.has(requirement.requirementId)) {
+        continue;
+      }
       work.push({
         requirementId: requirement.requirementId,
         label: requirement.displayName,
@@ -358,7 +419,10 @@ export function browserWorkFromCatalogResolution(
       continue;
     }
     if (!resolution.selectedOffer || resolution.status !== "resolved") {
-      if (broadLiveSearchCount >= broadLiveSearchBudget) {
+      if (
+        broadLiveSearchCount >= broadLiveSearchBudget ||
+        excludedBroadLiveSearchRequirementIds.has(requirement.requirementId)
+      ) {
         continue;
       }
       broadLiveSearchCount += 1;

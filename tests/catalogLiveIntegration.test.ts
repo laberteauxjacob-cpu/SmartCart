@@ -21,6 +21,8 @@ import type {
   CartProposal,
   ModelCartProposal,
   ProductCandidate,
+  RevalidateWalmartCandidatesInput,
+  RevalidateWalmartCandidatesOutput,
 } from "@smartcart/contracts";
 import {
   RecipeManifestOutputSchema,
@@ -36,7 +38,16 @@ import {
   type CatalogResolutionService,
   type RecipeCatalogResolutionResult,
 } from "../apps/server/src/catalog/catalogResolutionService.js";
-import { ConversationStore, expandRecipeManifestBatchSearchInput, recordCatalogResolutionState, recordRecipeManifestOutput } from "../apps/server/src/sessions/conversationStore.js";
+import {
+  ConversationStore,
+  expandRecipeManifestBatchSearchInput,
+  expandRecipeManifestRevalidationInput,
+  recordCatalogResolutionState,
+  recordRecipeManifestBatchSearch,
+  recordRecipeManifestOutput,
+  recordRecipeManifestRevalidation,
+  type ConversationSession,
+} from "../apps/server/src/sessions/conversationStore.js";
 import type { ResponsesStepResult, ValidatedToolOutputForOpenAI } from "../apps/server/src/openai/openaiResponsesClient.js";
 import { createApprovedCartPlan } from "../apps/server/src/security/approval.js";
 
@@ -76,24 +87,24 @@ describe("catalog live workflow integration", () => {
     expect(response.approvedPlan).toBeNull();
   });
 
-  it("does not expand Walmart search requests for fresh catalog hits", () => {
+  it("rejects broad Walmart search requests for fresh catalog hits", () => {
     const store = new ConversationStore();
     const session = store.create();
     const manifest = makeManifest(3);
     recordRecipeManifestOutput(session, manifest, "turn-catalog-fresh");
     recordCatalogResolutionState(session, makeFreshResolutionResult(session.id, manifest));
 
-    const expanded = expandRecipeManifestBatchSearchInput(session, {
-      mode: "recipe_manifest",
-      jobId: "job-1",
-      manifestId: manifest.manifestId,
-      requirementIds: manifest.ingredientRequirements.map((requirement) => requirement.requirementId),
-      requests: [],
-      refresh: false,
-    });
-
-    expect(expanded.requests).toHaveLength(0);
-    expect(expanded.requirementIds).toEqual([]);
+    expect(() =>
+      expandRecipeManifestBatchSearchInput(session, {
+        mode: "recipe_manifest",
+        jobId: "job-1",
+        manifestId: manifest.manifestId,
+        requirementIds: manifest.ingredientRequirements.map((requirement) => requirement.requirementId),
+        requests: [],
+        refresh: false,
+      }),
+    ).toThrow("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
   });
 
   it("creates targeted revalidation work for stale known candidates", async () => {
@@ -123,6 +134,103 @@ describe("catalog live workflow integration", () => {
     ]);
   });
 
+  it("expands targeted revalidation from conversation state using trusted catalog identity", async () => {
+    const { session, manifest, result } = await makeStaleCatalogSession();
+    const selectedOffer = result.output.resolutions[0]!.selectedOffer!;
+
+    const expanded = expandRecipeManifestRevalidationInput(session, {
+      jobId: "revalidate-stale-candidate",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+    });
+
+    expect(expanded.requests).toHaveLength(1);
+    expect(expanded.requests[0]).toMatchObject({
+      requestId: "req-00",
+      manifestId: manifest.manifestId,
+      requirementId: "req-00",
+      candidate: {
+        candidateId: selectedOffer.offerId,
+        itemId: selectedOffer.retailerIdentity.itemId,
+        title: selectedOffer.title,
+        brand: selectedOffer.brand,
+        sizeText: selectedOffer.package.displayText,
+        productUrl: selectedOffer.retailerIdentity.canonicalProductUrl,
+      },
+    });
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationAttemptedRequirementIds).toEqual([
+      "req-00",
+    ]);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
+  });
+
+  it("rejects targeted revalidation for non-stale catalog candidates", () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = makeManifest(1);
+    recordRecipeManifestOutput(session, manifest, "turn-fresh");
+    recordCatalogResolutionState(session, makeFreshResolutionResult(session.id, manifest));
+
+    expect(() =>
+      expandRecipeManifestRevalidationInput(session, {
+        jobId: "revalidate-fresh-candidate",
+        manifestId: manifest.manifestId,
+        requirementIds: ["req-00"],
+      }),
+    ).toThrow("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
+  });
+
+  it("removes browser work after successful targeted revalidation", async () => {
+    const { session, manifest, service } = await makeStaleCatalogSession();
+    const expanded = expandRecipeManifestRevalidationInput(session, {
+      jobId: "revalidate-success",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+    });
+    const output = makeRevalidationOutput(expanded, "complete");
+
+    recordRecipeManifestRevalidation(session, expanded, output);
+    expect(await service.ingestRevalidationOutput(expanded, output)).toBe(1);
+    const rerun = await resolveAndRecordCatalog(service, session, manifest);
+
+    expect(rerun.browserWorkItems).toHaveLength(0);
+    expect(rerun.output.resolutions[0]?.freshness).toMatchObject({
+      identity: "fresh",
+      price: "fresh",
+      availability: "fresh",
+    });
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationSucceededRequirementIds).toEqual([
+      "req-00",
+    ]);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
+  });
+
+  it("allows one bounded broad-search fallback after unavailable targeted revalidation", async () => {
+    const { session, manifest, service } = await makeStaleCatalogSession();
+    const expanded = expandRecipeManifestRevalidationInput(session, {
+      jobId: "revalidate-unavailable",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+    });
+    const output = makeRevalidationOutput(expanded, "unavailable");
+
+    recordRecipeManifestRevalidation(session, expanded, output);
+    expect(await service.ingestRevalidationOutput(expanded, output)).toBe(1);
+    const rerun = await resolveAndRecordCatalog(service, session, manifest);
+
+    expect(rerun.browserWorkItems).toEqual([
+      expect.objectContaining({
+        requirementId: "req-00",
+        workType: "live_search",
+        selectedCandidateId: null,
+      }),
+    ]);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationFailedRequirementIds).toEqual([
+      "req-00",
+    ]);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
+  });
+
   it("bounds cold live-search work for a 61-requirement manifest", async () => {
     const manifest = makeManifest(61);
     const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
@@ -138,6 +246,169 @@ describe("catalog live workflow integration", () => {
     expect(result.browserWorkItems).toHaveLength(13);
     expect(result.unresolvedRequirementIds).toHaveLength(48);
     expect(result.output.summary.liveSearches).toBe(0);
+  });
+
+  it("enforces a cumulative broad-search budget across catalog reruns for one manifest generation", async () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = makeManifest(61);
+    const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+    recordRecipeManifestOutput(session, manifest, "turn-cold");
+
+    const first = await resolveAndRecordCatalog(service, session, manifest);
+    const firstLiveIds = first.browserWorkItems
+      .filter((item) => item.workType === "live_search")
+      .map((item) => item.requirementId);
+    const expanded = expandRecipeManifestBatchSearchInput(session, {
+      mode: "recipe_manifest",
+      jobId: "job-cumulative-budget",
+      manifestId: manifest.manifestId,
+      requirementIds: firstLiveIds,
+      requests: [],
+      refresh: false,
+    });
+    const output = makeBatchOutputForRequests(expanded);
+
+    expect(firstLiveIds).toHaveLength(13);
+    expect(expanded.requests).toHaveLength(13);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toHaveLength(13);
+
+    expect(await service.ingestBatchSearchOutput(expanded, output)).toBe(13);
+    recordRecipeManifestBatchSearch(session, expanded, output);
+
+    const reruns: RecipeCatalogResolutionResult[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      reruns.push(await resolveAndRecordCatalog(service, session, manifest));
+    }
+
+    expect(reruns.map((rerun) => rerun.broadLiveSearchUsed)).toEqual([13, 13, 13, 13]);
+    expect(
+      reruns.every(
+        (rerun) => rerun.browserWorkItems.filter((item) => item.workType === "live_search").length === 0,
+      ),
+    ).toBe(true);
+    expect(reruns[0]!.unresolvedRequirementIds).toHaveLength(48);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toHaveLength(13);
+    expect(session.catalogLiveSearchBudget?.catalogResolutionRerunCount).toBeGreaterThanOrEqual(5);
+    expect(session.catalogLiveSearchBudget?.lastResolutionDidNotResetBudget).toBe(true);
+  });
+
+  it("does not reset exhausted broad-search budget on store changes", async () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = makeManifest(61);
+    const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+    recordRecipeManifestOutput(session, manifest, "turn-store-budget");
+
+    const first = await resolveAndRecordCatalog(service, session, manifest);
+    const expanded = expandRecipeManifestBatchSearchInput(session, {
+      mode: "recipe_manifest",
+      jobId: "job-store-budget",
+      manifestId: manifest.manifestId,
+      requirementIds: first.browserWorkItems.map((item) => item.requirementId),
+      requests: [],
+      refresh: false,
+    });
+    const output = makeBatchOutputForRequests(expanded);
+    await service.ingestBatchSearchOutput(expanded, output);
+    recordRecipeManifestBatchSearch(session, expanded, output);
+
+    const storeChanged = await resolveAndRecordCatalog(
+      service,
+      session,
+      manifest,
+      walmartStore("tempe", "pickup"),
+    );
+
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toHaveLength(13);
+    expect(storeChanged.browserWorkItems.filter((item) => item.workType === "live_search")).toHaveLength(0);
+    expect(storeChanged.browserWorkItems.filter((item) => item.workType === "targeted_revalidation")).toHaveLength(13);
+  });
+
+  it("gives a new manifest generation a fresh broad-search budget", async () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = makeManifest(61);
+    const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+    recordRecipeManifestOutput(session, manifest, "turn-original");
+
+    const first = await resolveAndRecordCatalog(service, session, manifest);
+    const expanded = expandRecipeManifestBatchSearchInput(session, {
+      mode: "recipe_manifest",
+      jobId: "job-original-budget",
+      manifestId: manifest.manifestId,
+      requirementIds: first.browserWorkItems.map((item) => item.requirementId),
+      requests: [],
+      refresh: false,
+    });
+    const output = makeBatchOutputForRequests(expanded);
+    await service.ingestBatchSearchOutput(expanded, output);
+    recordRecipeManifestBatchSearch(session, expanded, output);
+    await resolveAndRecordCatalog(service, session, manifest);
+
+    const nextManifest = RecipeManifestOutputSchema.parse({
+      ...makeManifest(61),
+      manifestId: "manifest-61-next",
+      sourceHash: "2".repeat(64),
+      normalizedInputHash: "3".repeat(64),
+    });
+    recordRecipeManifestOutput(session, nextManifest, "turn-next");
+    const next = await resolveAndRecordCatalog(service, session, nextManifest);
+
+    expect(next.browserWorkItems.filter((item) => item.workType === "live_search")).toHaveLength(13);
+    expect(session.catalogLiveSearchBudget?.manifestId).toBe(nextManifest.manifestId);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
+  });
+
+  it("uses 30-minute price and availability freshness while retaining 30-day identity evidence", async () => {
+    const manifest = makeManifest(1);
+    const requirements = canonicalRequirementsFromManifest(manifest);
+    const staleObservationAt = new Date(Date.parse(now) - 31 * 60 * 1000).toISOString();
+    const seed = seedCatalogForRequirements(requirements, { warmPercent: 1, now });
+    seed.storeObservations = seed.storeObservations.map((observation) => ({
+      ...observation,
+      observedAt: staleObservationAt,
+    }));
+    const staleService = createCatalogResolutionService({
+      repository: new InMemoryCatalogRepository(seed),
+    });
+    const stale = await staleService.resolveRecipeManifest({
+      conversationId: "conversation-thirty-minute-stale",
+      manifest,
+      store: walmartStore("mesa", "pickup"),
+      now: new Date(now),
+    });
+
+    expect(stale.output.resolutions[0]?.freshness.identity).toBe("fresh");
+    expect(stale.output.resolutions[0]?.freshness.price).toBe("stale");
+    expect(stale.output.resolutions[0]?.freshness.availability).toBe("stale");
+    expect(stale.browserWorkItems).toEqual([
+      expect.objectContaining({
+        requirementId: "req-00",
+        workType: "targeted_revalidation",
+      }),
+    ]);
+
+    const freshObservationAt = new Date(Date.parse(now) - 29 * 60 * 1000).toISOString();
+    const freshSeed = seedCatalogForRequirements(requirements, { warmPercent: 1, now });
+    freshSeed.storeObservations = freshSeed.storeObservations.map((observation) => ({
+      ...observation,
+      observedAt: freshObservationAt,
+    }));
+    const freshService = createCatalogResolutionService({
+      repository: new InMemoryCatalogRepository(freshSeed),
+    });
+    const fresh = await freshService.resolveRecipeManifest({
+      conversationId: "conversation-thirty-minute-fresh",
+      manifest,
+      store: walmartStore("mesa", "pickup"),
+      now: new Date(now),
+    });
+
+    expect(fresh.output.resolutions[0]?.freshness.identity).toBe("fresh");
+    expect(fresh.output.resolutions[0]?.freshness.price).toBe("fresh");
+    expect(fresh.output.resolutions[0]?.freshness.availability).toBe("fresh");
+    expect(fresh.browserWorkItems).toHaveLength(0);
   });
 
   it("persists verified live-search observations and reuses them after repository reconstruction", async () => {
@@ -334,6 +605,70 @@ describe("catalog live workflow integration", () => {
     expect(sessionReportContainsProhibitedData(report)).toBe(false);
     expect(JSON.stringify(report)).not.toMatch(/cookie|token|secret|address|payment|raw html|<html/i);
   });
+
+  it("session report includes cumulative broad-search budget and targeted revalidation evidence", async () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const { manifest, service } = await makeStaleCatalogSession(store, session);
+    const expandedRevalidation = expandRecipeManifestRevalidationInput(session, {
+      jobId: "revalidate-for-report",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+    });
+    const revalidationOutput = makeRevalidationOutput(expandedRevalidation, "unavailable");
+    recordRecipeManifestRevalidation(session, expandedRevalidation, revalidationOutput);
+    await service.ingestRevalidationOutput(expandedRevalidation, revalidationOutput);
+    await resolveAndRecordCatalog(service, session, manifest);
+    expandRecipeManifestBatchSearchInput(session, {
+      mode: "recipe_manifest",
+      jobId: "job-report-live-search",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+      requests: [],
+      refresh: false,
+    });
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new CatalogAwareRecipeClient(),
+      catalogResolutionService: service,
+    });
+
+    const report = agent.createSessionReport({
+      conversationId: session.id,
+      extensionBuildIdentity: {
+        commit: "3dc1c91",
+        buildTime: now,
+        extensionVersion: "0.1.1",
+        buildMode: "production",
+      },
+      backendBuildIdentity: {
+        commit: "3dc1c91",
+        buildTime: now,
+        extensionVersion: "0.1.1",
+        buildMode: "production",
+      },
+      proposalStatus: "incomplete_review_required",
+      executionStatus: null,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(report.json.catalogBudget).toMatchObject({
+      manifestGeneration: 1,
+      totalBroadSearchBudget: 10,
+      cumulativeBroadSearchAttempted: 1,
+      remainingBroadSearchBudget: 9,
+      attemptedBroadSearchRequirementLabels: ["Ingredient 0"],
+      targetedRevalidationRequirementLabels: ["Ingredient 0"],
+      revalidationSuccessLabels: [],
+      revalidationFailureLabels: ["Ingredient 0"],
+      repeatedResolutionDidNotResetBudget: true,
+    });
+    expect(report.readableSummary).toContain("broad-search budget 1/10");
+    expect(report.json.zeroWriteActions).toBe(true);
+    expect(report.json.checkoutInvoked).toBe(false);
+    expect(sessionReportContainsProhibitedData(report)).toBe(false);
+  });
 });
 
 class CatalogAwareRecipeClient implements SmartCartResponsesClient {
@@ -475,6 +810,56 @@ function hummusModelManifestInput() {
   };
 }
 
+async function makeStaleCatalogSession(
+  store = new ConversationStore(),
+  session = store.create(),
+) {
+  const manifest = makeManifest(1);
+  const requirements = canonicalRequirementsFromManifest(manifest);
+  const repository = new InMemoryCatalogRepository(
+    seedCatalogForRequirements(requirements, {
+      warmPercent: 1,
+      now,
+      stalePriceRequirementIds: new Set(["req-00"]),
+    }),
+  );
+  const service = createCatalogResolutionService({ repository });
+  recordRecipeManifestOutput(session, manifest, "turn-stale");
+  const result = await resolveAndRecordCatalog(service, session, manifest);
+  return { store, session, manifest, repository, service, result };
+}
+
+async function resolveAndRecordCatalog(
+  service: CatalogResolutionService,
+  session: ConversationSession,
+  manifest: RecipeManifestOutput,
+  store = walmartStore("mesa", "pickup"),
+): Promise<RecipeCatalogResolutionResult> {
+  const budget =
+    session.catalogLiveSearchBudget?.manifestId === manifest.manifestId &&
+    session.catalogLiveSearchBudget.manifestGeneration === session.recipeManifest?.manifestGeneration
+      ? session.catalogLiveSearchBudget
+      : null;
+  const result = await service.resolveRecipeManifest({
+    conversationId: session.id,
+    manifest,
+    store,
+    now: new Date(now),
+    ...(budget
+      ? {
+          broadLiveSearchBudget: budget.broadLiveSearchBudget,
+          broadLiveSearchAttemptedRequirementIds: budget.broadLiveSearchAttemptedRequirementIds,
+          targetedRevalidationAttemptedRequirementIds:
+            budget.targetedRevalidationAttemptedRequirementIds,
+          targetedRevalidationFailedRequirementIds:
+            budget.targetedRevalidationFailedRequirementIds,
+        }
+      : {}),
+  });
+  recordCatalogResolutionState(session, result, new Date(now));
+  return result;
+}
+
 function makeManifest(count: number): RecipeManifestOutput {
   const requirementIds = Array.from({ length: count }, (_entry, index) => `req-${String(index).padStart(2, "0")}`);
   return RecipeManifestOutputSchema.parse({
@@ -610,6 +995,7 @@ function makeFreshResolutionResult(
     browserWorkItems: [],
     broadLiveSearchBudget: Math.max(10, Math.ceil(requirements.length * 0.2)),
     broadLiveSearchUsed: 0,
+    broadLiveSearchRemaining: Math.max(10, Math.ceil(requirements.length * 0.2)),
     unresolvedRequirementIds: [],
     createdAt: now,
     updatedAt: now,
@@ -677,6 +1063,90 @@ function observationFor(
     observedAt: now,
     source: "store_catalog",
     schemaVersion: "catalog-core.v1",
+  };
+}
+
+function makeBatchOutputForRequests(input: BatchSearchWalmartProductsInput): BatchSearchWalmartProductsOutput {
+  const results = input.requests.map((request, index) => {
+    const candidate: ProductCandidate & { localScore: number; localScoreExplanation: string } = {
+      candidateId: `live-${request.requirementId ?? request.requestId}`,
+      itemId: `20${String(index).padStart(5, "0")}`,
+      title: `${request.ingredient ?? request.query} live result`,
+      brand: "Great Value",
+      sizeText: request.preferredPackageText || "1 count",
+      currentPrice: 1 + index / 100,
+      unitPriceText: null,
+      rating: null,
+      reviewCount: null,
+      sponsored: false,
+      inStock: true,
+      fulfillmentText: "pickup",
+      productUrl: `https://www.walmart.com/ip/live/${20_000 + index}`,
+      addButtonVisible: false,
+      localScore: 100,
+      localScoreExplanation: "fixture",
+    };
+    return {
+      requestId: request.requestId,
+      query: request.query,
+      status: "complete" as const,
+      candidates: [candidate],
+      diagnosticCode: null,
+      cacheHit: false,
+      retryCount: 0,
+    };
+  });
+  return {
+    jobId: input.jobId,
+    batchId: `batch-${input.jobId}`,
+    status: "complete",
+    results,
+    completedCount: results.length,
+    failedCount: 0,
+    candidateCount: results.length,
+    elapsedMs: results.length * 100,
+    internalSearchCount: results.length,
+    searchConcurrency: 1,
+    cacheHitCount: 0,
+    retryCount: 0,
+    storeKey: "mesa",
+    fulfillmentMode: "pickup",
+    extensionSchemaVersion: "test",
+    existingCartItems: [],
+    zeroWriteActions: true,
+    checkoutInvoked: false,
+  };
+}
+
+function makeRevalidationOutput(
+  input: RevalidateWalmartCandidatesInput,
+  status: "complete" | "unavailable" | "failed" | "challenge",
+): RevalidateWalmartCandidatesOutput {
+  return {
+    jobId: input.jobId,
+    manifestId: input.manifestId ?? null,
+    status: status === "complete" ? "complete" : status === "challenge" ? "challenge" : "partial",
+    results: input.requests.map((request) => ({
+      requestId: request.requestId,
+      manifestId: request.manifestId ?? input.manifestId ?? null,
+      requirementId: request.requirementId ?? null,
+      status,
+      candidate:
+        status === "failed"
+          ? null
+          : {
+              ...request.candidate,
+              currentPrice: request.candidate.currentPrice ?? 2.99,
+              inStock: status === "complete",
+              fulfillmentText: status === "complete" ? "pickup" : "out_of_stock",
+            },
+      challengeDetected: status === "challenge",
+      diagnosticCode: status === "complete" ? null : `REVALIDATION_${status.toUpperCase()}`,
+    })),
+    storeKey: "mesa",
+    fulfillmentMode: "pickup",
+    zeroWriteActions: true,
+    checkoutInvoked: false,
   };
 }
 
