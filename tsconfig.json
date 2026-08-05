@@ -7,6 +7,8 @@
   "include": ["tests/**/*.ts", "scripts/**/*.ts", "vitest.config.ts"],
   "references": [
     { "path": "./packages/recipe-core" },
+    { "path": "./packages/catalog-core" },
+    { "path": "./packages/platform-core" },
     { "path": "./packages/contracts" },
     { "path": "./packages/retailer-core" },
     { "path": "./packages/test-fixtures" },

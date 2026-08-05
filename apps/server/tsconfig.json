@@ -12,6 +12,7 @@
   "include": ["src/**/*.ts"],
   "references": [
     { "path": "../../packages/recipe-core" },
+    { "path": "../../packages/catalog-core" },
     { "path": "../../packages/contracts" },
     { "path": "../../packages/retailer-core" }
   ]

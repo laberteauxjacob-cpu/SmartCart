@@ -742,6 +742,15 @@ button:disabled {
   white-space: pre-wrap;
 }
 
+.diagnostics-full-height[open] {
+  max-height: min(80vh, 760px);
+}
+
+.diagnostics-full-height[open] > pre {
+  max-height: 520px;
+  overflow: auto;
+}
+
 .build-diagnostics {
   display: grid;
   gap: 10px;

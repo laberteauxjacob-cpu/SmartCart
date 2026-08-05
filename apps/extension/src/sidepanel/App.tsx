@@ -13,6 +13,7 @@ import type { ConnectorDiagnostics } from "../background/walmartContentScriptCon
 import type { BatchJobSnapshot } from "../background/walmartBatchJob.js";
 import type { WalmartCartParserDiagnostics } from "@smartcart/retailer-core/walmart-cart-extraction";
 import type { WalmartSearchParserDiagnostics } from "@smartcart/retailer-core/walmart-search-extraction";
+import { createSanitizedSessionReport, type CartJobStatus } from "@smartcart/platform-core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EXTENSION_BUILD_IDENTITY, type SmartCartBuildIdentity } from "../buildIdentity.js";
 import {
@@ -825,6 +826,42 @@ export function App() {
     }
   }
 
+  function makeSessionReportPayload() {
+    const snapshot = activeBatchSnapshotRef.current;
+    const completedCount =
+      shoppingProgress?.overallCompletedRequirements ?? shoppingProgress?.completed ?? 0;
+    const totalCount = shoppingProgress?.overallTotalRequirements ?? shoppingProgress?.total ?? 0;
+    return createSanitizedSessionReport({
+      buildIdentity: EXTENSION_BUILD_IDENTITY,
+      mode: backendHealth.liveWritesEnabled ? "live" : "read_only",
+      conversationId: conversationIdRef.current,
+      manifestId: proposal?.manifestId ?? manifestIdFromApprovedPlan(approvedPlan),
+      catalogSummary: null,
+      timing: {
+        shoppingElapsedMs: shoppingProgress?.elapsedMs ?? 0,
+        batchElapsedMs: snapshot?.elapsedMs ?? 0,
+        completedCount,
+        totalCount,
+        retryQueueSize: shoppingProgress?.retryQueueSize ?? 0,
+      },
+      proposalStatus: sessionProposalStatus(proposal),
+      executionStatus: sessionExecutionStatus(executionReport, shoppingProgress),
+      zeroWriteActions: executionReport ? executionReport.status === "read_only" : true,
+      checkoutInvoked: executionReport?.checkoutInvoked ?? false,
+    });
+  }
+
+  async function copySessionReport() {
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(makeSessionReportPayload(), null, 2),
+      );
+      appendMessage("status", "Copied sanitized session report.");
+    } catch {
+      appendMessage("error", "Could not copy session report to the clipboard.");
+    }
+  }
+
   async function analyzeCurrentSearchPage() {
     try {
       const response = await chrome.runtime.sendMessage({
@@ -1335,7 +1372,7 @@ export function App() {
         </button>
       </form>
 
-      <details className="diagnostics">
+      <details className="diagnostics diagnostics-full-height">
         <summary>Developer diagnostics</summary>
         <div className="build-diagnostics">
           <dl>
@@ -1457,6 +1494,9 @@ export function App() {
           </button>
           <button type="button" className="secondary-button" onClick={copyBatchDiagnostics}>
             Copy Batch Diagnostics
+          </button>
+          <button type="button" className="secondary-button" onClick={copySessionReport}>
+            Copy Session Report
           </button>
           <button
             type="button"
@@ -1583,6 +1623,62 @@ function formatStoreVerificationStatus(status: string): string {
     .toLowerCase()
     .replace(/_/g, " ")
     .replace(/^\w/, (letter) => letter.toUpperCase());
+}
+
+function manifestIdFromApprovedPlan(plan: ApprovedCartPlan | null): string | null {
+  return plan?.items.find((item) => item.manifestId)?.manifestId ?? null;
+}
+
+function sessionProposalStatus(
+  proposal: CartProposal | null,
+): "complete" | "complete_with_estimates" | "incomplete_review_required" | "blocked" | null {
+  if (!proposal) {
+    return null;
+  }
+  if (proposal.recipePlanSummary?.auditStatus === "blocked") {
+    return "blocked";
+  }
+  if (proposal.approvalEligible === false || (proposal.approvalBlockingIssues?.length ?? 0) > 0) {
+    return "incomplete_review_required";
+  }
+  if (
+    proposal.quantityAwareWriteRequired === true ||
+    proposal.recipePlanSummary?.auditStatus === "review_required"
+  ) {
+    return "complete_with_estimates";
+  }
+  return "complete";
+}
+
+function sessionExecutionStatus(
+  report: CartExecutionReport | null,
+  progress: ShoppingProgressUpdate | null,
+): CartJobStatus | null {
+  if (report) {
+    if (report.status === "completed") {
+      return "completed";
+    }
+    if (report.status === "failed" || report.status === "partial" || report.status === "blocked") {
+      return "failed";
+    }
+    return null;
+  }
+  if (!progress) {
+    return null;
+  }
+  if (progress.phase === "CANCELED") {
+    return "canceled";
+  }
+  if (progress.phase === "COMPLETED") {
+    return "completed";
+  }
+  if (progress.phase === "FAILED" || progress.phase === "PARTIAL") {
+    return "failed";
+  }
+  if (progress.phase === "COMMITTING" || progress.phase === "VERIFYING") {
+    return "running";
+  }
+  return null;
 }
 
 function formatShoppingPhase(progress: ShoppingProgressUpdate): string {
