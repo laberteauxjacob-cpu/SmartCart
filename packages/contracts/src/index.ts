@@ -372,6 +372,60 @@ export type GetVisibleProductCandidatesOutput = z.infer<
   typeof GetVisibleProductCandidatesOutputSchema
 >;
 
+export const RevalidateWalmartCandidateRequestSchema = z
+  .object({
+    requestId: z.string().trim().min(1).max(80),
+    manifestId: z.string().min(1).max(120).nullable().optional(),
+    requirementId: z.string().min(1).max(120).nullable().optional(),
+    candidate: ProductCandidateSchema,
+  })
+  .strict();
+export type RevalidateWalmartCandidateRequest = z.infer<
+  typeof RevalidateWalmartCandidateRequestSchema
+>;
+
+export const RevalidateWalmartCandidatesInputSchema = z
+  .object({
+    jobId: z.string().trim().min(1).max(80),
+    manifestId: z.string().min(1).max(120).nullable().optional(),
+    requests: z.array(RevalidateWalmartCandidateRequestSchema).min(1).max(10),
+  })
+  .strict();
+export type RevalidateWalmartCandidatesInput = z.infer<
+  typeof RevalidateWalmartCandidatesInputSchema
+>;
+
+export const RevalidateWalmartCandidateResultSchema = z
+  .object({
+    requestId: z.string().trim().min(1).max(80),
+    manifestId: z.string().min(1).max(120).nullable(),
+    requirementId: z.string().min(1).max(120).nullable(),
+    status: z.enum(["complete", "unavailable", "challenge", "failed"]),
+    candidate: ProductCandidateSchema.nullable(),
+    challengeDetected: z.boolean(),
+    diagnosticCode: z.string().max(160).nullable(),
+  })
+  .strict();
+export type RevalidateWalmartCandidateResult = z.infer<
+  typeof RevalidateWalmartCandidateResultSchema
+>;
+
+export const RevalidateWalmartCandidatesOutputSchema = z
+  .object({
+    jobId: z.string().trim().min(1).max(80),
+    manifestId: z.string().min(1).max(120).nullable(),
+    status: z.enum(["complete", "partial", "challenge"]),
+    results: z.array(RevalidateWalmartCandidateResultSchema).max(10),
+    storeKey: z.string().max(160).nullable(),
+    fulfillmentMode: WalmartFulfillmentModeSchema,
+    zeroWriteActions: z.literal(true),
+    checkoutInvoked: z.literal(false),
+  })
+  .strict();
+export type RevalidateWalmartCandidatesOutput = z.infer<
+  typeof RevalidateWalmartCandidatesOutputSchema
+>;
+
 export const CartLineSchema = z.object({
   itemId: z.string().max(80).nullable(),
   title: z.string().min(1).max(180),
@@ -408,6 +462,7 @@ export const BatchSearchWalmartRequestSchema = z
         requirementId: z.string().min(1).max(120),
         ingredientId: z.string().min(1).max(120),
         displayName: z.string().min(1).max(160),
+        form: z.string().max(120).nullable().optional(),
         requiredQuantity: QuantitySchema,
         remainingQuantity: QuantitySchema,
         requiredQuantityDisplay: z.string().min(1).max(120),
@@ -809,6 +864,7 @@ export const SmartCartToolNameSchema = z.enum([
   "search_walmart_products",
   "get_visible_product_candidates",
   "batch_search_walmart_products",
+  "revalidate_walmart_candidates",
   "get_current_cart_snapshot",
   "present_cart_proposal",
 ]);
@@ -954,6 +1010,8 @@ export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
       return CandidateRequestSchema.strict();
     case "batch_search_walmart_products":
       return BatchSearchWalmartProductsInputSchema;
+    case "revalidate_walmart_candidates":
+      return RevalidateWalmartCandidatesInputSchema;
     case "present_cart_proposal":
       return ModelCartProposalSchema.strict();
   }
@@ -971,6 +1029,8 @@ export function getToolOutputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
       return GetVisibleProductCandidatesOutputSchema;
     case "batch_search_walmart_products":
       return BatchSearchWalmartProductsOutputSchema;
+    case "revalidate_walmart_candidates":
+      return RevalidateWalmartCandidatesOutputSchema;
     case "get_current_cart_snapshot":
       return CartSnapshotSchema;
     case "present_cart_proposal":

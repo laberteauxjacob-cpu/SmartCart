@@ -15,11 +15,28 @@ import {
   ModelRecipeManifestInputSchema,
   RecipeManifestOutputSchema,
   RetailerContextSchema,
+  RevalidateWalmartCandidatesInputSchema,
+  RevalidateWalmartCandidatesOutputSchema,
   SearchStatusSchema,
   getToolOutputSchema,
 } from "@smartcart/contracts";
-import { calculateRecipeManifest } from "@smartcart/recipe-core";
+import {
+  RecipeCatalogResolutionSummarySchema,
+  calculateRecipeManifest,
+  type RecipeManifestOutput,
+} from "@smartcart/recipe-core";
+import {
+  createSanitizedSessionReport,
+  type SanitizedSessionReport,
+  type SessionReportInput,
+} from "@smartcart/platform-core";
 import type { SmartCartConfig } from "../config.js";
+import {
+  catalogCandidateToProductCandidate,
+  createCatalogResolutionService,
+  type CatalogResolutionService,
+  type RecipeCatalogResolutionResult,
+} from "../catalog/catalogResolutionService.js";
 import { createApprovedCartPlan } from "../security/approval.js";
 import {
   cloneChatResponse,
@@ -28,6 +45,8 @@ import {
   hashStructuredValue,
   makeToolOutputBatchKey,
   recordBatchSearchJobOutput,
+  recordCatalogCandidateCoverage,
+  recordCatalogResolutionState,
   recordRecipeManifestBatchSearch,
   recordRecipeManifestOutput,
   recordResponseHistory,
@@ -77,6 +96,7 @@ export interface SmartCartResponsesClient {
 export interface SmartCartAgentDependencies {
   conversationStore?: ConversationStore;
   responsesClientFactory?: () => SmartCartResponsesClient;
+  catalogResolutionService?: CatalogResolutionService;
 }
 
 interface AcceptedToolOutput {
@@ -96,12 +116,15 @@ interface ToolOutputValidation {
 export class SmartCartAgent {
   private readonly conversations: ConversationStore;
   private readonly responsesClientFactory: () => SmartCartResponsesClient;
+  private readonly catalogResolutionService: CatalogResolutionService;
 
   public constructor(
     private readonly config: SmartCartConfig,
     dependencies: SmartCartAgentDependencies = {},
   ) {
     this.conversations = dependencies.conversationStore ?? new ConversationStore();
+    this.catalogResolutionService =
+      dependencies.catalogResolutionService ?? createCatalogResolutionService();
     this.responsesClientFactory =
       dependencies.responsesClientFactory ??
       (() => {
@@ -229,7 +252,7 @@ export class SmartCartAgent {
         return validation.response;
       }
 
-      this.recordAcceptedToolOutputs(session, validation.acceptedOutputs);
+      await this.recordAcceptedToolOutputs(session, validation.acceptedOutputs);
       session.status = "running";
       this.conversations.update(session);
 
@@ -430,10 +453,10 @@ export class SmartCartAgent {
     };
   }
 
-  private recordAcceptedToolOutputs(
+  private async recordAcceptedToolOutputs(
     session: ConversationSession,
     acceptedOutputs: AcceptedToolOutput[],
-  ): void {
+  ): Promise<void> {
     const now = new Date().toISOString();
     for (const accepted of acceptedOutputs) {
       if (accepted.pending.toolName === "get_visible_product_candidates") {
@@ -451,14 +474,38 @@ export class SmartCartAgent {
         const batchOutput = BatchSearchWalmartProductsOutputSchema.parse(accepted.validatedOutput);
         const batchInput = BatchSearchWalmartProductsInputSchema.parse(accepted.pending.arguments);
         recordBatchSearchJobOutput(session, batchOutput);
+        await this.catalogResolutionService.ingestBatchSearchOutput(batchInput, batchOutput);
         recordRecipeManifestBatchSearch(
           session,
           batchInput,
           batchOutput,
         );
+        if ((batchInput.mode ?? "direct") === "recipe_manifest" && session.recipeManifest) {
+          await this.resolveCatalogForManifest(session, session.recipeManifest.output);
+        }
         for (const result of batchOutput.results) {
           for (const candidate of result.candidates) {
             registerCandidate(session, candidate, result.query, new Date());
+          }
+        }
+      }
+      if (accepted.pending.toolName === "revalidate_walmart_candidates") {
+        const revalidationOutput = RevalidateWalmartCandidatesOutputSchema.parse(
+          accepted.validatedOutput,
+        );
+        const revalidationInput = RevalidateWalmartCandidatesInputSchema.parse(
+          accepted.pending.arguments,
+        );
+        await this.catalogResolutionService.ingestRevalidationOutput(
+          revalidationInput,
+          revalidationOutput,
+        );
+        if (session.recipeManifest) {
+          await this.resolveCatalogForManifest(session, session.recipeManifest.output);
+        }
+        for (const result of revalidationOutput.results) {
+          if (result.candidate) {
+            registerCandidate(session, result.candidate, "catalog:targeted_revalidation", new Date());
           }
         }
       }
@@ -556,9 +603,15 @@ export class SmartCartAgent {
           session.manifestRevisionState!.blockedOutputHashes.push(outputHash);
         }
         recordRecipeManifestOutput(session, output, turnId);
+        const catalogResult = await this.resolveCatalogForManifest(session, output);
+        const outputForModel = RecipeManifestOutputSchema.parse({
+          ...output,
+          catalogResolution: makeModelCatalogResolutionSummary(catalogResult),
+        });
+        recordRecipeManifestOutput(session, outputForModel, turnId);
         outputs.push({
           callId: toolCall.callId,
-          output,
+          output: outputForModel,
         });
       }
       this.conversations.update(session);
@@ -680,6 +733,96 @@ export class SmartCartAgent {
     );
   }
 
+  public createSessionReport(input: {
+    conversationId?: string | null;
+    extensionBuildIdentity: SessionReportInput["buildIdentity"];
+    backendBuildIdentity: SessionReportInput["backendBuildIdentity"];
+    batchJob?: unknown;
+    proposalStatus?: SessionReportInput["proposalStatus"];
+    executionStatus?: SessionReportInput["executionStatus"];
+    zeroWriteActions?: boolean;
+    checkoutInvoked?: boolean;
+  }): SanitizedSessionReport {
+    const session = this.conversations.get(input.conversationId ?? undefined);
+    const manifest = session?.recipeManifest ?? null;
+    const catalog = session?.catalogResolution ?? null;
+    const batchTelemetry = makeBrowserTelemetry(input.batchJob);
+    return createSanitizedSessionReport({
+      buildIdentity: input.extensionBuildIdentity,
+      backendBuildIdentity: input.backendBuildIdentity,
+      mode: this.config.liveWritesEnabled ? "live" : "read_only",
+      generatedAt: new Date().toISOString(),
+      requestSummary: null,
+      conversationId: session?.id ?? input.conversationId ?? null,
+      manifestId: manifest?.manifestId ?? null,
+      manifestSummary: manifest
+        ? {
+            title: null,
+            requirementCount: manifest.output.ingredientRequirements.length,
+            dishCount: manifest.output.dishTargets.length,
+            recipeCount: new Set(manifest.output.recipeUsages.map((usage) => usage.recipeId)).size,
+            internalBatchSizes: manifest.output.internalSearchBatchPlan.map(
+              (batch) => batch.requirementIds.length,
+            ),
+            unresolvedRequirementIds: manifest.unresolvedRequirementIds,
+          }
+        : null,
+      catalogSummary: catalog?.summary ?? null,
+      browserTelemetry: batchTelemetry,
+      timing: {
+        batchElapsedMs: numberFromRecord(input.batchJob, "elapsedMs") ?? 0,
+        catalogGeneration: catalog?.catalogGeneration ?? 0,
+        manifestGeneration: manifest?.manifestGeneration ?? 0,
+      },
+      proposalStatus: input.proposalStatus ?? catalog?.resolutionStatus ?? null,
+      executionStatus: input.executionStatus ?? null,
+      zeroWriteActions: input.zeroWriteActions ?? true,
+      checkoutInvoked: input.checkoutInvoked ?? false,
+    });
+  }
+
+  private async resolveCatalogForManifest(
+    session: ConversationSession,
+    output: RecipeManifestOutput,
+  ): Promise<RecipeCatalogResolutionResult> {
+    const result = await this.catalogResolutionService.resolveRecipeManifest({
+      conversationId: session.id,
+      manifest: output,
+      store: session.latestConfirmedStore,
+    });
+    recordCatalogResolutionState(session, result);
+    this.registerResolvedCatalogCandidates(session, result);
+    return result;
+  }
+
+  private registerResolvedCatalogCandidates(
+    session: ConversationSession,
+    result: RecipeCatalogResolutionResult,
+  ): void {
+    const observedAt = new Date();
+    for (const resolution of result.output.resolutions) {
+      if (!resolution.selectedOffer || resolution.liveVerificationRequired) {
+        continue;
+      }
+      const candidate = catalogCandidateToProductCandidate(resolution);
+      if (!candidate) {
+        continue;
+      }
+      registerCandidate(session, candidate, `catalog:${resolution.source}`, observedAt, {
+        manifestId: result.manifestId,
+        requirementId: resolution.requirementId,
+        originatingRequestId: resolution.requirementId,
+      });
+      recordCatalogCandidateCoverage(session, {
+        manifestId: result.manifestId,
+        requirementId: resolution.requirementId,
+        candidateId: candidate.candidateId,
+        source: resolution.source,
+        observedAt,
+      });
+    }
+  }
+
   private prepareExternalToolCall(session: ConversationSession, toolCall: ToolCall): ToolCall {
     if (toolCall.toolName !== "batch_search_walmart_products") {
       return toolCall;
@@ -691,6 +834,162 @@ export class SmartCartAgent {
       arguments: expanded as unknown as Record<string, unknown>,
     };
   }
+}
+
+function makeModelCatalogResolutionSummary(result: RecipeCatalogResolutionResult) {
+  const browserWorkRequirementIds = uniqueSorted(
+    result.browserWorkItems.map((item) => item.requirementId),
+  );
+  const targetedRevalidationRequirementIds = uniqueSorted(
+    result.browserWorkItems
+      .filter((item) => item.workType === "targeted_revalidation")
+      .map((item) => item.requirementId),
+  );
+  const liveSearchRequirementIds = uniqueSorted(
+    result.browserWorkItems
+      .filter((item) => item.workType === "live_search")
+      .map((item) => item.requirementId),
+  );
+  const unresolvedRequirementIds = uniqueSorted(result.unresolvedRequirementIds);
+  const staleHits = result.output.resolutions.filter(
+    (resolution) => resolution.selectedOffer && resolution.liveVerificationRequired,
+  ).length;
+  const status =
+    (browserWorkRequirementIds.length > 0 || unresolvedRequirementIds.length > 0) &&
+    result.output.status === "complete_with_estimates"
+      ? "incomplete_review_required"
+      : result.output.status;
+  return RecipeCatalogResolutionSummarySchema.parse({
+    status,
+    totalRequirements: result.output.summary.totalRequirements,
+    catalogHits: result.output.summary.catalogHits,
+    staleHits,
+    revalidations: targetedRevalidationRequirementIds.length,
+    broadLiveSearchRequired: liveSearchRequirementIds.length,
+    liveSearchBudget: result.broadLiveSearchBudget,
+    liveSearchBudgetUsed: result.broadLiveSearchUsed,
+    unresolvedRequirementIds,
+    browserWorkRequirementIds,
+    targetedRevalidationRequirementIds,
+    liveSearchRequirementIds,
+    catalogCandidates: result.output.resolutions
+      .filter((resolution) => resolution.selectedOffer && !resolution.liveVerificationRequired)
+      .map((resolution) => ({
+        requirementId: resolution.requirementId,
+        candidateId: resolution.selectedOffer!.offerId,
+        title: resolution.selectedOffer!.title,
+        brand: resolution.selectedOffer!.brand,
+        sizeText: resolution.selectedOffer!.package.displayText,
+        currentPrice: resolution.alternatives[0]?.storeObservation?.price ?? null,
+        providerSource: resolution.source,
+        proposalState: resolution.proposalState,
+      })),
+    zeroWriteActions: true,
+    checkoutInvoked: false,
+  });
+}
+
+function uniqueSorted(values: readonly string[]): string[] {
+  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
+}
+
+function makeBrowserTelemetry(batchJob: unknown): SessionReportInput["browserTelemetry"] {
+  const snapshot = asRecord(batchJob);
+  if (!snapshot || snapshot.ok !== true) {
+    return null;
+  }
+  const toolCall = asRecord(snapshot.toolCall);
+  const args = asRecord(toolCall?.arguments);
+  const requests = Array.isArray(args?.requests)
+    ? args.requests.map(asRecord).filter((entry): entry is Record<string, unknown> => Boolean(entry))
+    : [];
+  const terminalOutput = asRecord(snapshot.terminalOutput);
+  const results = Array.isArray(terminalOutput?.results)
+    ? terminalOutput.results.map(asRecord).filter((entry): entry is Record<string, unknown> => Boolean(entry))
+    : [];
+  const resultByRequestId = new Map(
+    results.map((result) => [String(result.requestId ?? ""), result]),
+  );
+  const attempts = asRecord(snapshot.requestAttempts) ?? {};
+  const timings = Array.isArray(snapshot.attemptTimings)
+    ? snapshot.attemptTimings.map(asRecord).filter((entry): entry is Record<string, unknown> => Boolean(entry))
+    : [];
+  const timingByRequestId = new Map<string, number>();
+  for (const timing of timings) {
+    const requestId = String(timing.requestId ?? "");
+    const totalMs = numberFromRecord(timing, "totalMs") ?? numberFromRecord(timing, "totalDurationMs");
+    if (requestId && totalMs !== null) {
+      timingByRequestId.set(requestId, totalMs);
+    }
+  }
+  const attemptedRequirements = requests.map((request) => {
+    const requestId = String(request.requestId ?? "");
+    const result = resultByRequestId.get(requestId);
+    const attempt = asRecord((attempts as Record<string, unknown>)[requestId]);
+    return {
+      requestId,
+      label: String(request.ingredient ?? request.query ?? requestId).slice(0, 160),
+      status: String(result?.status ?? (attempt?.terminal ? "terminal" : "pending")).slice(0, 80),
+      attemptCount: numberFromRecord(attempt, "totalAttempts") ?? 0,
+      diagnostic: typeof result?.diagnosticCode === "string"
+        ? result.diagnosticCode.slice(0, 160)
+        : typeof attempt?.lastDiagnosticCode === "string"
+          ? attempt.lastDiagnosticCode.slice(0, 160)
+          : null,
+      timingMs: timingByRequestId.get(requestId) ?? null,
+    };
+  });
+  const failedRequirements = attemptedRequirements
+    .filter((entry) => ["failed", "no_results", "canceled", "terminal"].includes(entry.status))
+    .map((entry) => ({
+      requestId: entry.requestId,
+      label: entry.label,
+      attemptCount: entry.attemptCount,
+      diagnostics: entry.diagnostic ? [entry.diagnostic] : [],
+    }));
+  const progressTimeline = [
+    typeof snapshot.startedAt === "string" ? `started ${snapshot.startedAt}` : null,
+    typeof snapshot.customerMessage === "string" ? snapshot.customerMessage : null,
+    typeof snapshot.updatedAt === "string" ? `updated ${snapshot.updatedAt}` : null,
+    typeof snapshot.diagnosticCode === "string" ? `diagnostic ${snapshot.diagnosticCode}` : null,
+  ].filter((entry): entry is string => Boolean(entry));
+
+  return {
+    overallRequirements:
+      numberFromRecord(snapshot, "overallTotalRequirements") ??
+      numberFromRecord(snapshot, "total") ??
+      requests.length,
+    completedRequirements:
+      numberFromRecord(snapshot, "overallCompletedRequirements") ??
+      numberFromRecord(snapshot, "completed") ??
+      0,
+    terminalFailures:
+      numberFromRecord(snapshot, "terminalFailedCount") ??
+      numberFromRecord(snapshot, "failed") ??
+      failedRequirements.length,
+    totalAttempts: numberFromRecord(snapshot, "internalSearchCount") ?? 0,
+    poisonedAttempts: numberFromRecord(snapshot, "poisonedWorkerTabCount") ?? 0,
+    retryCount: numberFromRecord(snapshot, "retryCount") ?? 0,
+    challengeCount: numberFromRecord(snapshot, "challengedRequestCount") ?? 0,
+    cooldownCount: numberFromRecord(snapshot, "automaticCooldownCount") ?? 0,
+    pauseCount:
+      numberFromRecord(snapshot, "manualResumeCount") ??
+      (snapshot.status === "degraded_pause" || snapshot.status === "human_verification_required" ? 1 : 0),
+    attemptedRequirements,
+    failedRequirements,
+    progressTimeline,
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function numberFromRecord(record: unknown, key: string): number | null {
+  const value = asRecord(record)?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function idSuffix(value: string | null | undefined): string | null {

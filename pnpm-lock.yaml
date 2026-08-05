@@ -87,6 +87,9 @@ importers:
       '@smartcart/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@smartcart/platform-core':
+        specifier: workspace:*
+        version: link:../../packages/platform-core
       '@smartcart/recipe-core':
         specifier: workspace:*
         version: link:../../packages/recipe-core

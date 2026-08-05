@@ -826,17 +826,20 @@ export function App() {
     }
   }
 
-  function makeSessionReportPayload() {
-    const snapshot = activeBatchSnapshotRef.current;
+  function makeLocalSessionReportPayload(snapshot: BatchJobSnapshot | null) {
     const completedCount =
       shoppingProgress?.overallCompletedRequirements ?? shoppingProgress?.completed ?? 0;
     const totalCount = shoppingProgress?.overallTotalRequirements ?? shoppingProgress?.total ?? 0;
     return createSanitizedSessionReport({
       buildIdentity: EXTENSION_BUILD_IDENTITY,
+      backendBuildIdentity: backendHealth.buildIdentity,
       mode: backendHealth.liveWritesEnabled ? "live" : "read_only",
+      requestSummary: null,
       conversationId: conversationIdRef.current,
       manifestId: proposal?.manifestId ?? manifestIdFromApprovedPlan(approvedPlan),
+      manifestSummary: null,
       catalogSummary: null,
+      browserTelemetry: null,
       timing: {
         shoppingElapsedMs: shoppingProgress?.elapsedMs ?? 0,
         batchElapsedMs: snapshot?.elapsedMs ?? 0,
@@ -851,10 +854,28 @@ export function App() {
     });
   }
 
+  async function makeSessionReportPayload() {
+    const response = await chrome.runtime.sendMessage({ type: "SMARTCART_BATCH_JOB_GET" });
+    const snapshot = normalizeBatchJobSnapshot(response) ?? activeBatchSnapshotRef.current;
+    try {
+      return await postJson("/api/session-report", {
+        conversationId: conversationIdRef.current,
+        extensionBuildIdentity: EXTENSION_BUILD_IDENTITY,
+        batchJob: snapshot,
+        proposalStatus: sessionProposalStatus(proposal),
+        executionStatus: sessionExecutionStatus(executionReport, shoppingProgress),
+        zeroWriteActions: executionReport ? executionReport.status === "read_only" : true,
+        checkoutInvoked: executionReport?.checkoutInvoked ?? false,
+      });
+    } catch {
+      return makeLocalSessionReportPayload(snapshot);
+    }
+  }
+
   async function copySessionReport() {
     try {
       await navigator.clipboard.writeText(
-        JSON.stringify(makeSessionReportPayload(), null, 2),
+        JSON.stringify(await makeSessionReportPayload(), null, 2),
       );
       appendMessage("status", "Copied sanitized session report.");
     } catch {

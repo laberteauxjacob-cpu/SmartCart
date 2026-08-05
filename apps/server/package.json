@@ -15,6 +15,7 @@
     "@fastify/cors": "^11.1.0",
     "@smartcart/catalog-core": "workspace:*",
     "@smartcart/contracts": "workspace:*",
+    "@smartcart/platform-core": "workspace:*",
     "@smartcart/recipe-core": "workspace:*",
     "dotenv": "^17.2.1",
     "fastify": "^5.4.0",

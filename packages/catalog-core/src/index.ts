@@ -75,6 +75,7 @@ export const CanonicalProductRequirementSchema = z
     productCategory: z.string().min(1),
     compatibleDimensions: z.array(QuantityDimensionSchema).min(1),
     quantityNeededText: z.string().min(1),
+    preferredSearchQuery: z.string().min(1).optional(),
     preferredPackageText: z.string().optional(),
     required: z.boolean().default(true),
     brandConstraints: z.array(z.string().min(1)).default([]),
@@ -302,6 +303,16 @@ export interface SanitizedCatalogDiagnostics {
   exportedAt: string;
 }
 
+export const SanitizedCatalogDiagnosticsSchema = z
+  .object({
+    schemaVersion: z.string().min(1),
+    productFamilies: z.array(ProductFamilySchema),
+    retailerOffers: z.array(RetailerOfferSchema),
+    storeObservations: z.array(StoreOfferObservationSchema),
+    exportedAt: z.string().datetime(),
+  })
+  .strict();
+
 export class InMemoryCatalogRepository implements CatalogRepository {
   private readonly productFamilies = new Map<string, ProductFamily>();
   private readonly retailerOffers = new Map<string, RetailerOffer>();
@@ -494,8 +505,8 @@ export class KnownCandidateRevalidationProvider implements CandidateProvider {
   }
 }
 
-export class LiveWalmartSearchProvider implements CandidateProvider {
-  readonly name = "LiveWalmartSearchProvider";
+export class SyntheticLiveWalmartSearchProvider implements CandidateProvider {
+  readonly name = "SyntheticLiveWalmartSearchProvider";
   readonly source = "live_walmart_search" as const;
 
   async resolve(
@@ -515,13 +526,28 @@ export class LiveWalmartSearchProvider implements CandidateProvider {
   }
 }
 
+/**
+ * Compatibility alias for older tests. Production code must use
+ * productionCandidateProviders() and route live discovery through browser work.
+ */
+export class LiveWalmartSearchProvider extends SyntheticLiveWalmartSearchProvider {}
+
 export function defaultCandidateProviders(): CandidateProvider[] {
   return [
     new HouseholdHistoryProvider(),
     new StoreCatalogProvider(),
     new GlobalCatalogProvider(),
     new KnownCandidateRevalidationProvider(),
-    new LiveWalmartSearchProvider(),
+    new SyntheticLiveWalmartSearchProvider(),
+  ];
+}
+
+export function productionCandidateProviders(): CandidateProvider[] {
+  return [
+    new HouseholdHistoryProvider(),
+    new StoreCatalogProvider(),
+    new GlobalCatalogProvider(),
+    new KnownCandidateRevalidationProvider(),
   ];
 }
 
@@ -603,6 +629,7 @@ export function makeCatalogBenchmarkRequirements(count: number): CanonicalProduc
     productCategory: "grocery",
     compatibleDimensions: ["count"],
     quantityNeededText: "1 package",
+    preferredSearchQuery: `Ingredient ${index}`,
     preferredPackageText: "standard package",
     required: true,
     brandConstraints: index % 13 === 0 ? ["Great Value"] : [],

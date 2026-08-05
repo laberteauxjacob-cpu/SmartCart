@@ -354,6 +354,8 @@ export interface BatchJobSnapshot {
   toolCall: ToolCall;
   conversationId: string | null;
   terminalOutput: BatchSearchWalmartProductsOutput | null;
+  requestAttempts?: Record<string, BatchRequestAttemptState> | undefined;
+  attemptTimings?: BatchAttemptTiming[] | undefined;
 }
 
 export interface BatchJobEmptySnapshot {
@@ -2527,6 +2529,8 @@ function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJob
     toolCall: job.toolCall,
     conversationId: job.conversationId,
     terminalOutput: job.terminalOutput,
+    requestAttempts: job.requestAttempts,
+    attemptTimings: job.attemptTimings,
   };
 }
 

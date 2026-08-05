@@ -10,10 +10,22 @@ import type {
   WalmartStoreSnapshot,
 } from "@smartcart/contracts";
 import type {
+  CatalogFreshness,
+  CatalogResolution,
+  CatalogResolutionSummary,
+  CatalogSource,
+  RetailerOffer,
+  VerificationRequirement,
+} from "@smartcart/catalog-core";
+import type {
   BatchSearchWalmartProductsInput,
   BatchSearchWalmartRequest,
 } from "@smartcart/contracts";
 import type { RecipeManifestOutput } from "@smartcart/recipe-core";
+import type {
+  CatalogBrowserWorkItem,
+  RecipeCatalogResolutionResult,
+} from "../catalog/catalogResolutionService.js";
 
 export interface RegisteredCandidate {
   candidateId: string;
@@ -130,6 +142,34 @@ export interface ConversationRecipeManifestState {
   candidateCoverageState: Record<string, RecipeCandidateCoverageRecord>;
 }
 
+export interface ConversationCatalogResolutionRecord {
+  requirementId: string;
+  providerSource: CatalogSource;
+  selectedOffer: RetailerOffer | null;
+  alternatives: CatalogResolution["alternatives"];
+  freshness: CatalogFreshness;
+  verificationRequirements: VerificationRequirement[];
+  liveVerificationRequired: boolean;
+  liveSearchRequired: boolean;
+  proposalState: CatalogResolution["proposalState"];
+  status: CatalogResolution["status"];
+  unresolvedReason: string | null;
+}
+
+export interface ConversationCatalogResolutionState {
+  manifestId: string;
+  catalogGeneration: number;
+  resolutionStatus: "complete" | "complete_with_estimates" | "incomplete_review_required" | "blocked";
+  summary: CatalogResolutionSummary;
+  records: ConversationCatalogResolutionRecord[];
+  browserWorkItems: CatalogBrowserWorkItem[];
+  liveSearchBudget: number;
+  liveSearchBudgetUsed: number;
+  unresolvedRequirementIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ConversationSession {
   id: string;
   activeTurnId: string | null;
@@ -142,6 +182,7 @@ export interface ConversationSession {
   candidates: Map<string, RegisteredCandidate>;
   recipeCandidateObservations?: Map<string, RecipeCandidateObservation>;
   recipeManifest?: ConversationRecipeManifestState | null;
+  catalogResolution?: ConversationCatalogResolutionState | null;
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
@@ -177,6 +218,7 @@ export class ConversationStore {
       candidates: new Map(),
       recipeCandidateObservations: new Map(),
       recipeManifest: null,
+      catalogResolution: null,
       manifestRevisionState: null,
       latestConfirmedStore: null,
       shoppingJob: null,
@@ -449,7 +491,112 @@ export function recordRecipeManifestOutput(
     candidateCoverageState: sameGeneration ? existing.candidateCoverageState : {},
   };
   session.recipeManifest = state;
+  if (!sameGeneration) {
+    session.catalogResolution = null;
+  }
   return state;
+}
+
+export function recordCatalogResolutionState(
+  session: ConversationSession,
+  result: RecipeCatalogResolutionResult,
+  observedAt = new Date(),
+): ConversationCatalogResolutionState {
+  const existing =
+    session.catalogResolution?.manifestId === result.manifestId
+      ? session.catalogResolution
+      : null;
+  const catalogGeneration = (existing?.catalogGeneration ?? 0) + 1;
+  const unresolved = new Set<string>([
+    ...result.browserWorkItems.map((item) => item.requirementId),
+    ...result.unresolvedRequirementIds,
+  ]);
+  const timestamp = observedAt.toISOString();
+  const state: ConversationCatalogResolutionState = {
+    manifestId: result.manifestId,
+    catalogGeneration,
+    resolutionStatus:
+      unresolved.size > 0 && result.output.status === "complete_with_estimates"
+        ? "incomplete_review_required"
+        : result.output.status,
+    summary: result.output.summary,
+    records: result.output.resolutions.map((resolution) => ({
+      requirementId: resolution.requirementId,
+      providerSource: resolution.source,
+      selectedOffer: resolution.selectedOffer,
+      alternatives: resolution.alternatives,
+      freshness: resolution.freshness,
+      verificationRequirements: resolution.alternatives[0]?.verificationRequired ?? [],
+      liveVerificationRequired: resolution.liveVerificationRequired,
+      liveSearchRequired: resolution.liveSearchRequired,
+      proposalState: resolution.proposalState,
+      status: resolution.status,
+      unresolvedReason: resolution.unresolvedReason,
+    })),
+    browserWorkItems: result.browserWorkItems,
+    liveSearchBudget: result.broadLiveSearchBudget,
+    liveSearchBudgetUsed: result.broadLiveSearchUsed,
+    unresolvedRequirementIds: [...unresolved].sort((left, right) => left.localeCompare(right)),
+    createdAt: existing?.createdAt ?? result.createdAt,
+    updatedAt: timestamp,
+  };
+  session.catalogResolution = state;
+  if (session.recipeManifest?.manifestId === result.manifestId) {
+    const required = session.recipeManifest.output.ingredientRequirements
+      .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+      .map((requirement) => requirement.requirementId);
+    const catalogReady = result.output.resolutions
+      .filter((resolution) => resolution.selectedOffer && !resolution.liveVerificationRequired)
+      .map((resolution) => resolution.requirementId);
+    const searched = new Set([...session.recipeManifest.searchedRequirementIds, ...catalogReady]);
+    session.recipeManifest.searchedRequirementIds = [...searched].sort((left, right) =>
+      left.localeCompare(right),
+    );
+    session.recipeManifest.unresolvedRequirementIds = required.filter(
+      (requirementId) => !searched.has(requirementId) || unresolved.has(requirementId),
+    );
+  }
+  return state;
+}
+
+export function recordCatalogCandidateCoverage(
+  session: ConversationSession,
+  options: {
+    manifestId: string;
+    requirementId: string;
+    candidateId: string;
+    source: CatalogSource;
+    observedAt?: Date;
+  },
+): void {
+  const manifest = getConversationRecipeManifest(session, options.manifestId);
+  const observedAt = (options.observedAt ?? new Date()).toISOString();
+  const existing = manifest.candidateCoverageState[options.requirementId];
+  manifest.candidateCoverageState[options.requirementId] = {
+    manifestId: manifest.manifestId,
+    manifestGeneration: manifest.manifestGeneration,
+    requirementId: options.requirementId,
+    batchId: `catalog:${options.source}`,
+    requestId: options.requirementId,
+    candidateIds: uniqueSorted([...(existing?.candidateIds ?? []), options.candidateId]),
+    observedAt,
+    resultStatus: "complete",
+    selectedCandidateId: existing?.selectedCandidateId ?? null,
+    manifestCartCoverage: existing?.manifestCartCoverage ?? null,
+  };
+  recordRecipeCandidateObservation(session, {
+    manifestId: manifest.manifestId,
+    manifestGeneration: manifest.manifestGeneration,
+    requirementId: options.requirementId,
+    candidateId: options.candidateId,
+    requestId: options.requirementId,
+    batchId: `catalog:${options.source}`,
+    storeKey: session.latestConfirmedStore?.normalizedStoreKey ?? "unknown-store",
+    fulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? "unknown",
+    extensionBuild: "catalog",
+    observedAt,
+    resultStatus: "complete",
+  });
 }
 
 export function getConversationRecipeManifest(
@@ -480,17 +627,35 @@ export function expandRecipeManifestBatchSearchInput(
   const byRequirementId = new Map(
     manifest.output.ingredientRequirements.map((requirement) => [requirement.requirementId, requirement]),
   );
-  const requests: BatchSearchWalmartRequest[] = (input.requirementIds ?? []).map((requirementId) => {
+  const catalogWorkByRequirementId =
+    session.catalogResolution?.manifestId === manifest.manifestId
+      ? new Map(
+          session.catalogResolution.browserWorkItems.map((item) => [item.requirementId, item]),
+        )
+      : null;
+  const allowedRequirementIds = catalogWorkByRequirementId
+    ? new Set(catalogWorkByRequirementId.keys())
+    : null;
+  const requestedRequirementIds = input.requirementIds ?? [];
+  const filteredRequirementIds = allowedRequirementIds
+    ? requestedRequirementIds.filter((requirementId) => allowedRequirementIds.has(requirementId))
+    : requestedRequirementIds;
+  const effectiveRequirementIds =
+    filteredRequirementIds.length > 0 || !allowedRequirementIds
+      ? filteredRequirementIds
+      : [...allowedRequirementIds].slice(0, 25);
+  const requests: BatchSearchWalmartRequest[] = effectiveRequirementIds.map((requirementId) => {
     const requirement = byRequirementId.get(requirementId);
     if (!requirement) {
       throw new Error("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
     }
+    const catalogWork = catalogWorkByRequirementId?.get(requirementId) ?? null;
     return {
       requestId: requirement.requirementId.slice(0, 80),
-      query: requirement.preferredSearchQuery,
+      query: catalogWork?.query ?? requirement.preferredSearchQuery,
       ingredient: requirement.displayName,
       quantityNeededText: requirement.remainingQuantityDisplay,
-      preferredPackageText: requirement.preferredPackageText,
+      preferredPackageText: catalogWork?.preferredPackageText ?? requirement.preferredPackageText,
       maximumCandidates: 5,
       required: requirement.required,
       mealUses: requirement.usedBy.slice(0, 12),
@@ -501,6 +666,7 @@ export function expandRecipeManifestBatchSearchInput(
         requirementId: requirement.requirementId,
         ingredientId: requirement.ingredientId,
         displayName: requirement.displayName,
+        form: requirement.form,
         requiredQuantity: requirement.requiredQuantity,
         remainingQuantity: requirement.remainingQuantity,
         requiredQuantityDisplay: requirement.requiredQuantityDisplay,
@@ -513,10 +679,11 @@ export function expandRecipeManifestBatchSearchInput(
     .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
     .map((requirement) => requirement.requirementId);
   const batchIndex = manifest.output.internalSearchBatchPlan.findIndex((batch) =>
-    arraysEqual(batch.requirementIds, input.requirementIds ?? []),
+    arraysEqual(batch.requirementIds, effectiveRequirementIds),
   );
   const expanded = {
     ...input,
+    requirementIds: effectiveRequirementIds,
     requests,
     internalProgress: {
       overallTotalRequirements: requiredRequirementIds.length,
@@ -723,4 +890,8 @@ export function getFreshCandidate(
 
 function arraysEqual(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function uniqueSorted(values: readonly string[]): string[] {
+  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }

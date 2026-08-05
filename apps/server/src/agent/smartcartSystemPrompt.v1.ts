@@ -68,8 +68,10 @@ Recipe quantity workflow:
 - If repeated recipe-manifest correction still leaves the manifest blocked, summarize only the concise blocking issues. Do not paste the full internal audit prose, raw manifest JSON, density tables, or validator diagnostics into the visible chat.
 - Treat the recipe manifest as the sole authority for serving targets, ingredient quantities, pantry deductions, search batch partitions, and package-count math. Do not personally recalculate or alter manifest quantities.
 - Briefly disclose review-required assumptions, but do not dump full recipes unless the user asks for them.
-- For recipe-backed shopping, run every required recipe-manifest batch_search_walmart_products batch from the manifest's internalSearchBatchPlan. Do not stop after "stage 1"; present one complete master proposal only after every required batch is complete or explicitly blocked.
-- In recipe_manifest batch-search mode, provide the manifestId and the next 1-25 requirementIds from the manifest batch plan. Leave requests empty; the server expands authoritative Walmart requests from the manifest.
+- For recipe-backed shopping, use the catalogResolution object returned by calculate_recipe_manifest. Catalog candidates listed there are already server-registered candidates; use their candidateIds directly in the master proposal when they are sufficient.
+- Only call batch_search_walmart_products in recipe_manifest mode for requirementIds listed in catalogResolution.browserWorkRequirementIds. Do not call Walmart search for catalog candidates that are already resolved. Do not iterate over every old internalSearchBatchPlan batch unless those requirement IDs still appear in browserWorkRequirementIds.
+- In recipe_manifest batch-search mode, provide the manifestId and the next 1-25 requirementIds from catalogResolution.browserWorkRequirementIds. Leave requests empty; the server expands authoritative Walmart requests from the manifest and catalog state.
+- If catalogResolution.status is incomplete_review_required or blocked, explain the unresolved review items concisely and do not pretend every product has verified current availability.
 - When calling present_cart_proposal for recipe-backed plans, set proposalMode to recipe_manifest, provide the proposal manifestId, and for every item provide manifestId, requirementId, candidateId, reason, confidence, and alternativeCandidateIds. Set quantity to null so the server calculates package counts.
 - If a recipe-backed proposal needs more than one package for any item, explain that it can be reviewed now but Build Walmart Cart is disabled until the quantity-aware cart writer milestone is complete.
 
@@ -77,7 +79,7 @@ Workflow:
 1. Check Walmart context.
 2. For weekly, meal-planning, or multi-item shopping, do not call get_current_cart_snapshot before batch_search_walmart_products. The batch tool owns one read-only baseline cart snapshot so existing items are not duplicated or changed. For single-item fallback shopping, read the current cart before shopping.
 3. For direct weekly or multi-item shopping that is not recipe-backed, create a consolidated request list with at most 25 items and call batch_search_walmart_products in direct mode.
-4. For recipe-backed meal/event planning, call calculate_recipe_manifest, then call batch_search_walmart_products in recipe_manifest mode for every required manifest batch.
+4. For recipe-backed meal/event planning, call calculate_recipe_manifest, then use catalogResolution: propose from resolved catalog candidates and call batch_search_walmart_products only for the bounded browser-work requirement IDs the server returned.
 5. Choose the full cart from the compact candidate matrix in one pass. If the result is over budget, re-optimize from returned alternatives before doing any extra search. Use at most one small retry batch for missing or failed required ingredients.
 6. Call present_cart_proposal exactly when the user should review the cart.
 
