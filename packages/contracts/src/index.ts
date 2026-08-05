@@ -507,7 +507,7 @@ export const BatchSearchResultSchema = z
     alreadySatisfiedBy: CartLineSchema.nullable().optional(),
     manifestCartCoverage: ManifestCartCoverageSchema.nullable().optional(),
     cacheHit: z.boolean().default(false),
-    retryCount: z.number().int().min(0).max(1).default(0),
+    retryCount: z.number().int().min(0).max(3).default(0),
   })
   .strict();
 export type BatchSearchResult = z.infer<typeof BatchSearchResultSchema>;
@@ -521,7 +521,7 @@ export const BatchSearchWalmartProductsOutputSchema = z
     completedCount: z.number().int().min(0).max(25),
     failedCount: z.number().int().min(0).max(25),
     elapsedMs: z.number().int().min(0),
-    internalSearchCount: z.number().int().min(0).max(50),
+    internalSearchCount: z.number().int().min(0).max(75),
     searchConcurrency: z.number().int().min(1).max(4),
     candidateCount: z.number().int().min(0).max(125),
     cacheHitCount: z.number().int().min(0).max(25).default(0),
@@ -544,6 +544,8 @@ export const ShoppingJobPhaseSchema = z.enum([
   "CONSOLIDATING_INGREDIENTS",
   "READING_EXISTING_CART",
   "BATCH_SEARCHING",
+  "HUMAN_VERIFICATION_REQUIRED",
+  "DEGRADED_PAUSE",
   "OPTIMIZING_CART",
   "PROPOSAL_READY",
   "AWAITING_APPROVAL",

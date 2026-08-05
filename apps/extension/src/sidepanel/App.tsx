@@ -378,6 +378,15 @@ export function App() {
     activeBatchSnapshotRef.current = snapshot;
     onProgress(progressFromBatchSnapshot(snapshot));
     while (!snapshot.terminalOutput) {
+      if (isPausedBatchSnapshot(snapshot)) {
+        return snapshot;
+      }
+      if (snapshot.nextActionDelayMs > 0) {
+        await sleep(snapshot.nextActionDelayMs);
+        if (isCanceled()) {
+          continue;
+        }
+      }
       if (isCanceled()) {
         const canceled = await chrome.runtime.sendMessage({
           type: "SMARTCART_BATCH_JOB_CANCEL",
@@ -423,6 +432,10 @@ export function App() {
       if (snapshot.conversationId) {
         conversationIdRef.current = snapshot.conversationId;
         await setStoredConversationId(snapshot.conversationId);
+      }
+      if (isPausedBatchSnapshot(snapshot)) {
+        appendMessage("status", customerMessageForBatchSnapshot(snapshot));
+        return;
       }
       appendMessage("status", "Resuming the saved Walmart batch search.");
       busyRef.current = true;
@@ -476,7 +489,7 @@ export function App() {
         executeBatchTool: async (toolCall, onProgress, isCanceled) => {
           const terminalSnapshot = await executeBatchTool(toolCall, onProgress, isCanceled);
           if (!terminalSnapshot.terminalOutput) {
-            throw new Error("The batch search did not produce a terminal output.");
+            throw new Error(customerMessageForBatchSnapshot(terminalSnapshot));
           }
           batchDelivery = batchDeliveryFromSnapshot(terminalSnapshot);
           return terminalSnapshot.terminalOutput;
@@ -552,6 +565,44 @@ export function App() {
       appendMessage("status", "Canceled the Walmart batch search. No cart changes were made.");
     } catch {
       appendMessage("status", "Cancel requested. SmartCart will stop before the next shopping step.");
+    }
+  }
+
+  async function resumePausedShoppingJob() {
+    if (busyRef.current) {
+      return;
+    }
+    try {
+      busyRef.current = true;
+      setBusy(true);
+      const currentBatch = activeBatchSnapshotRef.current;
+      const response = await chrome.runtime.sendMessage({
+        type: "SMARTCART_BATCH_JOB_RESUME",
+        jobId: currentBatch?.jobId,
+        batchId: currentBatch?.batchId,
+      });
+      let snapshot = requireBatchJobSnapshot(response, "SmartCart could not resume the batch search.");
+      activeBatchSnapshotRef.current = snapshot;
+      setShoppingProgress(progressFromBatchSnapshot(snapshot));
+      if (isPausedBatchSnapshot(snapshot)) {
+        appendMessage("status", customerMessageForBatchSnapshot(snapshot));
+        return;
+      }
+      appendMessage("status", "Resuming the saved Walmart batch search.");
+      snapshot = await continueBatchJob(snapshot, setShoppingProgress, () => cancelRequestedRef.current);
+      if (!snapshot.terminalOutput) {
+        appendMessage("status", customerMessageForBatchSnapshot(snapshot));
+        return;
+      }
+      await runConversation({
+        toolOutputs: [makeToolOutput(snapshot.toolCall, snapshot.terminalOutput)],
+        batchDelivery: batchDeliveryFromSnapshot(snapshot),
+      });
+    } catch (error) {
+      appendMessage("error", error instanceof Error ? error.message : "Could not resume the batch search.");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
     }
   }
 
@@ -1006,29 +1057,47 @@ export function App() {
           <section className="shopping-progress-card" aria-label="Shopping job progress">
             <div>
               <span className="progress-phase">{formatShoppingPhase(shoppingProgress.phase)}</span>
-              <strong>
-                {shoppingProgress.completed}/{shoppingProgress.total} searched
-              </strong>
+              <strong>{formatShoppingProgressSummary(shoppingProgress)}</strong>
             </div>
             <div className="progress-meta">
               {shoppingProgress.currentWave ? (
                 <span>Wave {shoppingProgress.currentWave}</span>
               ) : null}
+              {formatCurrentRecipeBatchProgress(shoppingProgress) ? (
+                <span>{formatCurrentRecipeBatchProgress(shoppingProgress)}</span>
+              ) : null}
               <span>{formatElapsedMs(shoppingProgress.elapsedMs)}</span>
               {shoppingProgress.failed > 0 ? <span>{shoppingProgress.failed} failed</span> : null}
+              {shoppingProgress.retryingCount ? (
+                <span>{shoppingProgress.retryingCount} retrying</span>
+              ) : null}
               {shoppingProgress.stalled ? <span className="warning-text">No new progress</span> : null}
-              {shoppingProgress.diagnosticCode ? (
-                <span>{shoppingProgress.diagnosticCode}</span>
+              {shoppingProgress.customerMessage ? (
+                <span className="warning-text">{shoppingProgress.customerMessage}</span>
               ) : null}
             </div>
-            <button
-              type="button"
-              className="secondary-button"
-              disabled={!busy || shoppingProgress.phase === "CANCELED"}
-              onClick={() => void cancelShoppingJob()}
-            >
-              Cancel
-            </button>
+            <div className="progress-actions">
+              {isPausedShoppingPhase(shoppingProgress.phase) ? (
+                <button
+                  type="button"
+                  className="secondary-button"
+                  disabled={busy}
+                  onClick={() => void resumePausedShoppingJob()}
+                >
+                  {shoppingProgress.phase === "HUMAN_VERIFICATION_REQUIRED"
+                    ? "Resume after verification"
+                    : "Resume search"}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={isTerminalShoppingPhase(shoppingProgress.phase)}
+                onClick={() => void cancelShoppingJob()}
+              >
+                Cancel
+              </button>
+            </div>
           </section>
         ) : null}
 
@@ -1509,10 +1578,42 @@ function formatStoreVerificationStatus(status: string): string {
 }
 
 function formatShoppingPhase(phase: ShoppingProgressUpdate["phase"]): string {
+  if (phase === "HUMAN_VERIFICATION_REQUIRED") {
+    return "Human verification required";
+  }
+  if (phase === "DEGRADED_PAUSE") {
+    return "Paused before retrying";
+  }
   return phase
     .toLowerCase()
     .replace(/_/g, " ")
     .replace(/^\w/, (letter) => letter.toUpperCase());
+}
+
+function formatShoppingProgressSummary(progress: ShoppingProgressUpdate): string {
+  if (
+    typeof progress.overallCompletedRequirements === "number" &&
+    typeof progress.overallTotalRequirements === "number" &&
+    progress.overallTotalRequirements > progress.total
+  ) {
+    return `${progress.overallCompletedRequirements}/${progress.overallTotalRequirements} ingredients complete`;
+  }
+  return `${progress.completed}/${progress.total} searched`;
+}
+
+function formatCurrentRecipeBatchProgress(progress: ShoppingProgressUpdate): string | null {
+  if (
+    typeof progress.currentBatchIndex !== "number" ||
+    typeof progress.totalBatchCount !== "number" ||
+    typeof progress.currentBatchSize !== "number"
+  ) {
+    return null;
+  }
+  const currentCompleted =
+    typeof progress.currentBatchCompleted === "number"
+      ? progress.currentBatchCompleted
+      : progress.completed;
+  return `Batch ${progress.currentBatchIndex} of ${progress.totalBatchCount}: ${currentCompleted}/${progress.currentBatchSize}`;
 }
 
 function formatElapsedMs(value: number): string {
@@ -1567,7 +1668,36 @@ function progressFromBatchSnapshot(snapshot: BatchJobSnapshot): ShoppingProgress
       Number.isFinite(lastProgressAtMs) &&
       Date.now() - lastProgressAtMs > 45000,
     diagnosticCode: snapshot.diagnosticCode,
+    recoverableFailedCount: snapshot.recoverableFailedCount,
+    terminalFailedCount: snapshot.terminalFailedCount,
+    challengedRequestCount: snapshot.challengedRequestCount,
+    retryingCount: snapshot.retryingCount,
+    pausedReason: snapshot.pausedReason,
+    nextActionDelayMs: snapshot.nextActionDelayMs,
+    concurrencyMode: snapshot.concurrencyMode,
+    overallTotalRequirements: snapshot.overallTotalRequirements,
+    overallCompletedRequirements: snapshot.overallCompletedRequirements,
+    totalBatchCount: snapshot.totalBatchCount,
+    currentBatchIndex: snapshot.currentBatchIndex,
+    currentBatchSize: snapshot.currentBatchSize,
+    currentBatchCompleted: snapshot.currentBatchCompleted,
+    customerMessage: snapshot.customerMessage,
   };
+}
+
+function isPausedBatchSnapshot(snapshot: BatchJobSnapshot): boolean {
+  return snapshot.phase === "HUMAN_VERIFICATION_REQUIRED" || snapshot.phase === "DEGRADED_PAUSE";
+}
+
+function isPausedShoppingPhase(phase: ShoppingProgressUpdate["phase"]): boolean {
+  return phase === "HUMAN_VERIFICATION_REQUIRED" || phase === "DEGRADED_PAUSE";
+}
+
+function customerMessageForBatchSnapshot(snapshot: BatchJobSnapshot): string {
+  return (
+    snapshot.customerMessage ??
+    "SmartCart paused the saved Walmart search before making any cart changes. You can resume from the progress card."
+  );
 }
 
 function isTerminalShoppingPhase(phase: ShoppingProgressUpdate["phase"]): boolean {
@@ -1582,6 +1712,10 @@ function isTerminalShoppingPhase(phase: ShoppingProgressUpdate["phase"]): boolea
     phase === "FAILED" ||
     phase === "CANCELED"
   );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 }
 
 function makeBatchDiagnosticsPayload(snapshot: BatchJobSnapshot | null) {
@@ -1613,6 +1747,22 @@ function makeBatchDiagnosticsPayload(snapshot: BatchJobSnapshot | null) {
           activeRequestCount: snapshot.activeRequestIds.length,
           workerTabCount: snapshot.workerTabCount,
           poisonedWorkerTabCount: snapshot.poisonedWorkerTabCount,
+          recoverableFailedCount: snapshot.recoverableFailedCount,
+          terminalFailedCount: snapshot.terminalFailedCount,
+          challengedRequestCount: snapshot.challengedRequestCount,
+          retryingCount: snapshot.retryingCount,
+          resumeCount: snapshot.resumeCount,
+          pausedReason: snapshot.pausedReason,
+          nextActionDelayMs: snapshot.nextActionDelayMs,
+          concurrencyMode: snapshot.concurrencyMode,
+          overallTotalRequirements: snapshot.overallTotalRequirements,
+          overallCompletedRequirements: snapshot.overallCompletedRequirements,
+          totalBatchCount: snapshot.totalBatchCount,
+          currentBatchIndex: snapshot.currentBatchIndex,
+          currentBatchSize: snapshot.currentBatchSize,
+          currentBatchCompleted: snapshot.currentBatchCompleted,
+          customerMessage: snapshot.customerMessage,
+          humanVerification: snapshot.humanVerification,
           cancellationRequested: snapshot.cancellationRequested,
           outputDelivered: snapshot.outputDelivered,
           diagnosticCode: snapshot.diagnosticCode

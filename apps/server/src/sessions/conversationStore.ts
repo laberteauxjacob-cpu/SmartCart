@@ -509,10 +509,27 @@ export function expandRecipeManifestBatchSearchInput(
       },
     };
   });
-  return {
+  const requiredRequirementIds = manifest.output.ingredientRequirements
+    .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+    .map((requirement) => requirement.requirementId);
+  const batchIndex = manifest.output.internalSearchBatchPlan.findIndex((batch) =>
+    arraysEqual(batch.requirementIds, input.requirementIds ?? []),
+  );
+  const expanded = {
     ...input,
     requests,
+    internalProgress: {
+      overallTotalRequirements: requiredRequirementIds.length,
+      overallCompletedRequirements: manifest.searchedRequirementIds.filter((requirementId) =>
+        requiredRequirementIds.includes(requirementId),
+      ).length,
+      totalBatchCount: manifest.output.internalSearchBatchPlan.length,
+      currentBatchIndex: batchIndex >= 0 ? batchIndex + 1 : null,
+      currentBatchSize: requests.length,
+      currentBatchCompleted: 0,
+    },
   };
+  return expanded as unknown as BatchSearchWalmartProductsInput;
 }
 
 export function recordRecipeManifestBatchSearch(
@@ -702,4 +719,8 @@ export function getFreshCandidate(
     throw new Error(`Stale candidate ID: ${candidateId}.`);
   }
   return candidate;
+}
+
+function arraysEqual(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }

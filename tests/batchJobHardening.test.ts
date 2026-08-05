@@ -10,12 +10,14 @@ import type {
 import { BatchSearchWalmartProductsOutputSchema } from "@smartcart/contracts";
 import { BatchSearchCache } from "@smartcart/retailer-core/walmart-batch-shopping";
 import { beforeEach, describe, expect, it } from "vitest";
+import { detectWalmartHumanVerification } from "../apps/extension/src/background/walmartHumanVerification.js";
 import {
   BatchJobTimeoutError,
   cancelWalmartBatchJob,
   clearWalmartBatchJob,
   getWalmartBatchJob,
   markWalmartBatchJobOutputDelivered,
+  resumeWalmartBatchJob,
   resetBatchJobRuntimeStateForTests,
   runNextWalmartBatchWave,
   startWalmartBatchJob,
@@ -35,7 +37,7 @@ describe("persistent Walmart batch job runner", () => {
     resetBatchJobRuntimeStateForTests();
   });
 
-  it("runs a 15 item batch in five persisted waves with incremental progress and one tool output", async () => {
+  it("runs a 15 item direct batch with capped concurrency, incremental progress, and one tool output", async () => {
     const harness = makeHarness(makeRequests(15));
     let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
 
@@ -46,7 +48,7 @@ describe("persistent Walmart batch job runner", () => {
     expect(harness.stats.cartReads).toBe(1);
 
     const completedByWave: number[] = [];
-    for (let wave = 0; wave < 5; wave += 1) {
+    for (let wave = 0; wave < 8; wave += 1) {
       harness.advance(1000);
       snapshot = await runWave(harness, snapshot);
       completedByWave.push(snapshot.completed);
@@ -55,13 +57,13 @@ describe("persistent Walmart batch job runner", () => {
     }
 
     const finalSnapshot = expectSnapshot(await getWalmartBatchJob(harness.deps));
-    expect(completedByWave).toEqual([3, 6, 9, 12, 15]);
+    expect(completedByWave).toEqual([2, 4, 6, 8, 10, 12, 14, 15]);
     expect(finalSnapshot.terminalOutput?.status).toBe("complete");
     expect(finalSnapshot.terminalOutput?.zeroWriteActions).toBe(true);
     expect(finalSnapshot.terminalOutput?.checkoutInvoked).toBe(false);
     expect(finalSnapshot.terminalOutput).toBeTruthy();
-    expect(harness.stats.createdTabs).toHaveLength(3);
-    expect(harness.stats.maxActiveSearches).toBeLessThanOrEqual(3);
+    expect(harness.stats.createdTabs).toHaveLength(2);
+    expect(harness.stats.maxActiveSearches).toBeLessThanOrEqual(2);
     expect([...new Set(harness.stats.closedTabs)].sort()).toEqual(harness.stats.createdTabs.sort());
   });
 
@@ -77,7 +79,7 @@ describe("persistent Walmart batch job runner", () => {
     });
     const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
     const runPromise = runNextWalmartBatchWave(harness.deps, identity(started));
-    await waitUntil(() => deferredSearches.length === 3);
+    await waitUntil(() => deferredSearches.length === 2);
     const claimed = expectStored(harness.storage.peek());
 
     const canceled = expectSnapshot(
@@ -122,11 +124,12 @@ describe("persistent Walmart batch job runner", () => {
     expect(expectStored(harness.storage.peek()).status).toBe("canceled");
   });
 
-  it("closes and poisons a request-timeout tab and never reuses it", async () => {
+  it("closes timed-out tabs and pauses degraded recovery before reusing them", async () => {
     const never = new Promise<BatchSearchTabResult>(() => undefined);
     const harness = makeHarness(makeRequests(2), {
       concurrency: 1,
       requestTimeoutMs: 5,
+      recoverableRetryBackoffMs: 0,
       searchRequestInTab: async (_tabId, request) => {
         harness.stats.searches.push(request.requestId);
         return request.requestId === "item-0"
@@ -144,16 +147,20 @@ describe("persistent Walmart batch job runner", () => {
     const poisonedTab = harness.stats.createdTabs[0];
     expect(snapshot.poisonedWorkerTabCount).toBe(1);
     expect(harness.stats.closedTabs).toContain(poisonedTab);
+    expect(snapshot.pendingCount).toBe(2);
+    expect(snapshot.terminalOutput).toBeNull();
 
     snapshot = await runWave(harness, snapshot);
     expect(harness.stats.createdTabs[1]).not.toBe(poisonedTab);
     expect(harness.stats.navigations.some((nav) => nav.tabId === poisonedTab && nav.url.includes("item%201"))).toBe(
       false,
     );
-    expect(snapshot.terminalOutput?.status).toBe("partial");
+    expect(snapshot.status).toBe("degraded_pause");
+    expect(snapshot.phase).toBe("DEGRADED_PAUSE");
+    expect(snapshot.terminalOutput).toBeNull();
   });
 
-  it("preserves completed results before a wave timeout and discards late completions", async () => {
+  it("preserves completed results before a wave timeout and requeues unfinished requests", async () => {
     const deferred = [makeDeferred<BatchSearchTabResult>(), makeDeferred<BatchSearchTabResult>()];
     const harness = makeHarness(makeRequests(3), {
       requestTimeoutMs: 1000,
@@ -173,12 +180,10 @@ describe("persistent Walmart batch job runner", () => {
     const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
     const snapshot = await runWave(harness, started);
 
-    expect(snapshot.terminalOutput?.status).toBe("partial");
-    expect(snapshot.terminalOutput?.results[0]?.status).toBe("complete");
-    expect(snapshot.terminalOutput?.results.slice(1).every((result) => result.diagnosticCode === "BATCH_WAVE_TIMEOUT")).toBe(
-      true,
-    );
-    expect(harness.stats.closedTabs.sort()).toEqual(harness.stats.createdTabs.sort());
+    expect(snapshot.terminalOutput).toBeNull();
+    expect(snapshot.completed).toBe(1);
+    expect(snapshot.pendingCount).toBe(2);
+    expect(harness.stats.closedTabs).toEqual([harness.stats.createdTabs[1]]);
 
     deferred.forEach((entry, index) =>
       entry.resolve({
@@ -188,7 +193,8 @@ describe("persistent Walmart batch job runner", () => {
       }),
     );
     await delay(0);
-    expect(expectStored(harness.storage.peek()).terminalOutput?.completedCount).toBe(1);
+    expect(expectStored(harness.storage.peek()).terminalOutput).toBeNull();
+    expect(expectStored(harness.storage.peek()).results).toHaveLength(1);
   });
 
   it("allows only one simultaneous RUN_NEXT_WAVE caller to obtain the lease", async () => {
@@ -203,11 +209,11 @@ describe("persistent Walmart batch job runner", () => {
     });
     const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
     const first = runNextWalmartBatchWave(harness.deps, identity(started));
-    await waitUntil(() => deferredSearches.length === 3);
+    await waitUntil(() => deferredSearches.length === 2);
     const second = await runNextWalmartBatchWave(harness.deps, identity(started));
 
     expectError(second, "BATCH_WAVE_ALREADY_RUNNING");
-    expect(harness.stats.searches).toEqual(["item-0", "item-1", "item-2"]);
+    expect(harness.stats.searches).toEqual(["item-0", "item-1"]);
 
     deferredSearches.forEach((deferred, index) =>
       deferred.resolve({
@@ -217,7 +223,8 @@ describe("persistent Walmart batch job runner", () => {
       }),
     );
     const firstResult = expectSnapshot(await first);
-    expect(firstResult.terminalOutput?.internalSearchCount).toBe(3);
+    expect(firstResult.terminalOutput).toBeNull();
+    expect(firstResult.completed).toBe(2);
   });
 
   it("rejects stale side panel mutations for the wrong job", async () => {
@@ -281,10 +288,12 @@ describe("persistent Walmart batch job runner", () => {
     const repaired = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(interrupted)));
     expect(repaired.diagnosticCode).toBe("BATCH_JOB_RESUMED_AFTER_INTERRUPTION");
     expect(repaired.pendingCount).toBe(2);
-    expect(repaired.completed).toBe(3);
+    expect(repaired.completed).toBe(2);
     expect(harness.stats.closedTabs).toContain(999);
 
-    const completed = await runWave(harness, repaired);
+    const afterRepairWave = await runWave(harness, repaired);
+    expect(afterRepairWave.terminalOutput).toBeNull();
+    const completed = await runWave(harness, afterRepairWave);
     expect(completed.terminalOutput?.status).toBe("complete");
     expect(harness.stats.searches.filter((requestId) => requestId === "item-0")).toHaveLength(1);
     expect(harness.stats.searches.filter((requestId) => requestId === "item-3")).toHaveLength(1);
@@ -347,6 +356,172 @@ describe("persistent Walmart batch job runner", () => {
       BatchJobTimeoutError,
     );
   });
+
+  it("detects Walmart human verification from challenge signals without exposing page text", () => {
+    const diagnostic = detectWalmartHumanVerification({
+      pageType: "search",
+      url: "https://www.walmart.com/blocked?x=private",
+      visibleText: "Robot or human? Press and hold to continue.",
+      documentNonce: "doc-private",
+      observedAt: "2026-08-01T00:00:00.000Z",
+    });
+
+    expect(diagnostic.detected).toBe(true);
+    expect(diagnostic.signals).toEqual(["url_challenge", "visible_text"]);
+    expect(diagnostic.urlPath).toBe("/blocked");
+    expect(JSON.stringify(diagnostic)).not.toContain("Press and hold");
+  });
+
+  it("pauses on human verification, preserves completed and pending work, and resumes only after a normal Walmart context", async () => {
+    let challengeStillVisible = true;
+    let challengeReturned = false;
+    const harness = makeHarness(makeRequests(4), {
+      concurrency: 2,
+      readCurrentContext: async () => ({
+        ...storeContext(),
+        pageType: challengeStillVisible ? "challenge" : "search",
+        challengeDetected: challengeStillVisible,
+      }),
+      searchRequestInTab: async (_tabId, request) => {
+        harness.stats.searches.push(request.requestId);
+        if (request.requestId === "item-1" && !challengeReturned) {
+          challengeReturned = true;
+          return {
+            status: "challenge",
+            candidates: [],
+            diagnosticCode: "WALMART_HUMAN_VERIFICATION_REQUIRED",
+          };
+        }
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+    const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    const paused = await runWave(harness, started);
+
+    expect(paused.status).toBe("human_verification_required");
+    expect(paused.phase).toBe("HUMAN_VERIFICATION_REQUIRED");
+    expect(paused.terminalOutput).toBeNull();
+    expect(paused.completed).toBe(1);
+    expect(paused.pendingCount).toBe(3);
+    expect(paused.customerMessage).toContain("human verification");
+    expect([...new Set(harness.stats.closedTabs)].sort()).toEqual(harness.stats.createdTabs.sort());
+
+    const stillPaused = expectSnapshot(await resumeWalmartBatchJob(harness.deps, identity(paused)));
+    expect(stillPaused.status).toBe("human_verification_required");
+    expect(harness.stats.searches).toEqual(["item-0", "item-1"]);
+
+    challengeStillVisible = false;
+    const resumed = expectSnapshot(await resumeWalmartBatchJob(harness.deps, identity(stillPaused)));
+    expect(resumed.status).toBe("running");
+    expect(resumed.searchConcurrency).toBe(1);
+    expect(resumed.concurrencyMode).toBe("challenge_recovery");
+
+    let snapshot = await runWave(harness, resumed);
+    snapshot = await runWave(harness, snapshot);
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.terminalOutput?.status).toBe("complete");
+    expect(harness.stats.searches).toEqual(["item-0", "item-1", "item-1", "item-2", "item-3"]);
+  });
+
+  it("retries recoverable failed searches in fresh tabs after backoff and never retries in the same tab", async () => {
+    const attempts: Array<{ requestId: string; tabId: number; attempt: number }> = [];
+    const harness = makeHarness(makeRequests(2), {
+      concurrency: 2,
+      recoverableRetryBackoffMs: 5000,
+      searchRequestInTab: async (tabId, request, attempt) => {
+        attempts.push({ requestId: request.requestId, tabId, attempt });
+        harness.stats.searches.push(request.requestId);
+        if (request.requestId === "item-0" && attempt === 0) {
+          return { status: "failed", candidates: [], diagnosticCode: "SEARCH_NOT_READY" };
+        }
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    snapshot = await runWave(harness, snapshot);
+
+    expect(snapshot.completed).toBe(1);
+    expect(snapshot.retryingCount).toBe(1);
+    expect(snapshot.pendingCount).toBe(1);
+    expect(snapshot.nextActionDelayMs).toBe(5000);
+    const firstTab = attempts.find((attempt) => attempt.requestId === "item-0")?.tabId;
+
+    harness.advance(4999);
+    const waiting = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(snapshot)));
+    expect(waiting.pendingCount).toBe(1);
+    expect(waiting.nextActionDelayMs).toBe(1);
+    expect(attempts.filter((attempt) => attempt.requestId === "item-0")).toHaveLength(1);
+
+    harness.advance(1);
+    snapshot = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(waiting)));
+    expect(snapshot.terminalOutput?.status).toBe("complete");
+    const itemAttempts = attempts.filter((attempt) => attempt.requestId === "item-0");
+    expect(itemAttempts.map((attempt) => attempt.attempt)).toEqual([0, 1]);
+    expect(itemAttempts[1]?.tabId).not.toBe(firstTab);
+  });
+
+  it("caps recoverable retry budgets and terminalizes only after the allowed fresh-tab attempts", async () => {
+    const attempts: Array<{ tabId: number; attempt: number }> = [];
+    const harness = makeHarness(makeRequests(1), {
+      concurrency: 1,
+      recoverableRetryBackoffMs: 0,
+      searchRequestInTab: async (tabId, request, attempt) => {
+        attempts.push({ tabId, attempt });
+        harness.stats.searches.push(request.requestId);
+        return { status: "failed", candidates: [], diagnosticCode: "SEARCH_NOT_READY" };
+      },
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    snapshot = await runWave(harness, snapshot);
+    snapshot = await runWave(harness, snapshot);
+    snapshot = await runWave(harness, snapshot);
+
+    expect(snapshot.terminalOutput?.status).toBe("failed");
+    expect(snapshot.terminalOutput?.retryCount).toBe(2);
+    expect(snapshot.terminalFailedCount).toBe(1);
+    expect(attempts.map((attempt) => attempt.attempt)).toEqual([0, 1, 2]);
+    expect(new Set(attempts.map((attempt) => attempt.tabId)).size).toBe(3);
+  });
+
+  it("runs recipe-manifest batches one request at a time with cumulative progress and a 2.5 second success gate", async () => {
+    const harness = makeHarness(makeRequests(3), {
+      concurrency: 4,
+      recipeSearchDelayMs: 2500,
+      toolCall: makeRecipeToolCall("wedding", makeRequests(3)),
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    expect(snapshot.searchConcurrency).toBe(1);
+    expect(snapshot.concurrencyMode).toBe("recipe_conservative");
+    expect(snapshot.overallTotalRequirements).toBe(63);
+    expect(snapshot.overallCompletedRequirements).toBe(5);
+    expect(snapshot.totalBatchCount).toBe(3);
+    expect(snapshot.currentBatchIndex).toBe(1);
+
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.completed).toBe(1);
+    expect(snapshot.currentBatchCompleted).toBe(1);
+    expect(snapshot.overallCompletedRequirements).toBe(6);
+    expect(snapshot.nextActionDelayMs).toBe(2500);
+
+    const waiting = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(snapshot)));
+    expect(waiting.completed).toBe(1);
+    expect(waiting.nextActionDelayMs).toBe(2500);
+    expect(harness.stats.searches).toEqual(["item-0"]);
+
+    harness.advance(2500);
+    snapshot = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(waiting)));
+    expect(snapshot.completed).toBe(2);
+    expect(snapshot.overallCompletedRequirements).toBe(7);
+    expect(harness.stats.maxActiveSearches).toBeLessThanOrEqual(1);
+  });
 });
 
 function identity(snapshot: BatchJobSnapshot | PersistedBatchJob) {
@@ -394,6 +569,10 @@ function makeHarness(
     concurrency?: number;
     requestTimeoutMs?: number;
     waveTimeoutMs?: number;
+    recoverableRetryBackoffMs?: number;
+    recipeSearchDelayMs?: number;
+    toolCall?: ToolCall;
+    readCurrentContext?: WalmartBatchJobDeps["readCurrentContext"];
     searchRequestInTab?: WalmartBatchJobDeps["searchRequestInTab"];
   } = {},
 ) {
@@ -410,7 +589,7 @@ function makeHarness(
   let now = Date.parse("2026-08-01T00:00:00.000Z");
   const storage = options.storage ?? makeStorage();
   const build = options.buildIdentity ?? buildIdentity("builda");
-  const toolCall = makeToolCall("weekly", requests);
+  const toolCall = options.toolCall ?? makeToolCall("weekly", requests);
   const deps: WalmartBatchJobDeps = {
     storage: storage.storage,
     concurrency: options.concurrency ?? 3,
@@ -434,7 +613,7 @@ function makeHarness(
       stats.cartReads += 1;
       return emptyCart();
     },
-    readCurrentContext: async () => storeContext(),
+    readCurrentContext: options.readCurrentContext ?? (async () => storeContext()),
     searchRequestInTab:
       options.searchRequestInTab ??
       (async (_tabId, request) => {
@@ -451,6 +630,12 @@ function makeHarness(
     cache: new BatchSearchCache<BatchSearchResult>(10 * 60 * 1000, () => now),
     requestTimeoutMs: options.requestTimeoutMs ?? 100,
     waveTimeoutMs: options.waveTimeoutMs ?? 200,
+    ...(options.recoverableRetryBackoffMs !== undefined
+      ? { recoverableRetryBackoffMs: options.recoverableRetryBackoffMs }
+      : {}),
+    ...(options.recipeSearchDelayMs !== undefined
+      ? { recipeSearchDelayMs: options.recipeSearchDelayMs }
+      : {}),
   };
   return {
     deps,
@@ -488,6 +673,35 @@ function makeToolCall(jobId: string, requests: BatchSearchWalmartRequest[]): Too
     callId: `call-${jobId}`,
     toolName: "batch_search_walmart_products",
     arguments: { jobId, requests, refresh: false },
+    turnId: "00000000-0000-4000-8000-000000000099",
+    openAIResponseId: `response-${jobId}`,
+  };
+}
+
+function makeRecipeToolCall(jobId: string, requests: BatchSearchWalmartRequest[]): ToolCall {
+  return {
+    callId: `call-${jobId}`,
+    toolName: "batch_search_walmart_products",
+    arguments: {
+      mode: "recipe_manifest",
+      jobId,
+      manifestId: "manifest-wedding",
+      requirementIds: requests.map((request) => request.requestId),
+      requests: requests.map((request) => ({
+        ...request,
+        manifestId: "manifest-wedding",
+        requirementId: request.requestId,
+      })),
+      refresh: false,
+      internalProgress: {
+        overallTotalRequirements: 63,
+        overallCompletedRequirements: 5,
+        totalBatchCount: 3,
+        currentBatchIndex: 1,
+        currentBatchSize: requests.length,
+        currentBatchCompleted: 0,
+      },
+    },
     turnId: "00000000-0000-4000-8000-000000000099",
     openAIResponseId: `response-${jobId}`,
   };

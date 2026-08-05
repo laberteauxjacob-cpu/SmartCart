@@ -18,6 +18,7 @@ import {
   evaluateManifestCartCoverage,
   requestWithManifestCartCoverage,
 } from "./manifestCartCoverage.js";
+import { WALMART_HUMAN_VERIFICATION_DIAGNOSTIC } from "./walmartHumanVerification.js";
 
 export type BatchSearchTabResultStatus = "complete" | "no_results" | "failed" | "challenge";
 
@@ -148,7 +149,10 @@ export async function executeWalmartBatchSearch(
     );
     for (const { request, result } of waveResults) {
       resultsByRequestId.set(request.requestId, result);
-      if (result.diagnosticCode === "WALMART_CHALLENGE_OR_LOGIN") {
+      if (
+        result.diagnosticCode === WALMART_HUMAN_VERIFICATION_DIAGNOSTIC ||
+        result.diagnosticCode === "WALMART_CHALLENGE_OR_LOGIN"
+      ) {
         challengeDetected = true;
       }
       if (result.status === "complete" || result.status === "no_results") {
@@ -323,7 +327,7 @@ export async function runSingleBatchRequest(
       if (search.status === "challenge") {
         return {
           request,
-          result: makeFailedResult(request, "WALMART_CHALLENGE_OR_LOGIN", retryCount),
+          result: makeFailedResult(request, WALMART_HUMAN_VERIFICATION_DIAGNOSTIC, retryCount),
           searchAttempts,
         };
       }

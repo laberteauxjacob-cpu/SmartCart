@@ -21,6 +21,14 @@ describe("SmartCart conversational system prompt", () => {
     expect(SMARTCART_SYSTEM_PROMPT).toContain("Recommend one sensible default");
   });
 
+  it("keeps challenge, retry, and recipe-audit diagnostics behind a customer-facing firewall", () => {
+    expect(SMARTCART_SYSTEM_PROMPT).toContain("Do not show raw diagnostic codes");
+    expect(SMARTCART_SYSTEM_PROMPT).toContain("Translate tool failures into short, customer-safe messages");
+    expect(SMARTCART_SYSTEM_PROMPT).toContain("Do not paste the full internal audit prose");
+    expect(SMARTCART_SYSTEM_PROMPT).toContain("Do not suggest CAPTCHA bypass");
+    expect(SMARTCART_SYSTEM_PROMPT).toContain("worker-tab diagnostic codes");
+  });
+
   it("requires progressive disclosure for complex planning", () => {
     expect(SMARTCART_SYSTEM_PROMPT).toContain("progressive disclosure");
     expect(SMARTCART_SYSTEM_PROMPT).toContain("What I already know");

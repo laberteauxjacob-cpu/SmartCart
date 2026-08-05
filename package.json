@@ -16,6 +16,7 @@
     "smoke:tool-loop": "pnpm --filter @smartcart/server exec tsx src/openai/toolLoopSmoke.ts",
     "benchmark:batch-cart": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-batch-cart.ts",
     "benchmark:recipe-core": "pnpm --filter @smartcart/recipe-core exec tsx ../../scripts/benchmark-recipe-core.ts",
+    "benchmark:shopping-resilience": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-shopping-resilience.ts",
     "build:metadata": "node scripts/generate-build-metadata.mjs production",
     "build": "pnpm build:metadata && pnpm --filter @smartcart/recipe-core build && pnpm --filter @smartcart/contracts build && pnpm --filter @smartcart/retailer-core build && pnpm --filter @smartcart/test-fixtures build && pnpm --filter @smartcart/server build && pnpm --filter @smartcart/extension build",
     "typecheck": "tsc -b packages/recipe-core packages/contracts packages/retailer-core packages/test-fixtures apps/server --pretty false && pnpm --filter @smartcart/extension typecheck && tsc -p tsconfig.json --noEmit --pretty false",

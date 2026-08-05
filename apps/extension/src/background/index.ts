@@ -80,6 +80,10 @@ import {
   type BatchJobStorage,
   type WalmartBatchJobDeps,
 } from "./walmartBatchJob.js";
+import {
+  WALMART_HUMAN_VERIFICATION_DIAGNOSTIC,
+  detectWalmartHumanVerification,
+} from "./walmartHumanVerification.js";
 
 const BACKGROUND_TURN_ID = "00000000-0000-4000-8000-000000000000";
 const BACKGROUND_RESPONSE_ID = "background";
@@ -949,12 +953,13 @@ async function executeBatchSearchRequestInTab(
     startingDocumentNonce: null,
     timeoutMs: 14000,
   });
-  if (
-    landing.challengeDetected ||
-    landing.pageType === "challenge" ||
-    landing.pageType === "login"
-  ) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+  const landingVerification = detectWalmartHumanVerification({
+    challengeDetected: landing.challengeDetected,
+    pageType: landing.pageType,
+    url: landing.url,
+  });
+  if (landingVerification.detected) {
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   if (!isUsableSearchLanding(landing, request.query)) {
     return {
@@ -969,8 +974,14 @@ async function executeBatchSearchRequestInTab(
   }
 
   const observedContext = await tryGetFreshWalmartContext(tabId, parentToolCall);
-  if (observedContext?.challengeDetected) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+  const contextVerification = detectWalmartHumanVerification({
+    challengeDetected: observedContext?.challengeDetected ?? false,
+    pageType: observedContext?.pageType ?? null,
+    url: observedContext?.currentUrl ?? null,
+    documentNonce: observedContext?.documentNonce ?? null,
+  });
+  if (contextVerification.detected) {
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   if (expectedContext?.storeContext && observedContext) {
     const verification = compareStoreContextToExpected(
@@ -992,7 +1003,7 @@ async function executeBatchSearchRequestInTab(
 
   const ready = await waitForContentReady(tabId, 8000);
   if (ready?.challengeDetected) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   const pageType =
     ready?.pageType ?? inferWalmartPageTypeFromUrl((await chrome.tabs.get(tabId)).url);
@@ -1009,7 +1020,7 @@ async function executeBatchSearchRequestInTab(
     toolCall: makeBatchCandidateToolCall(parentToolCall, request, attempt),
   });
   if (output.challengeDetected) {
-    return { status: "challenge", candidates: [], diagnosticCode: "WALMART_CHALLENGE_OR_LOGIN" };
+    return { status: "challenge", candidates: [], diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC };
   }
   if (output.candidates.length === 0 && output.diagnostic) {
     return { status: "failed", candidates: [], diagnosticCode: output.diagnostic };

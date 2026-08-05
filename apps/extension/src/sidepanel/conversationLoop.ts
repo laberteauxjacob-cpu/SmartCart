@@ -23,6 +23,20 @@ export interface ShoppingProgressUpdate {
   lastProgressAt?: string;
   stalled?: boolean;
   diagnosticCode?: string | null;
+  recoverableFailedCount?: number;
+  terminalFailedCount?: number;
+  challengedRequestCount?: number;
+  retryingCount?: number;
+  pausedReason?: "human_verification" | "degraded_recovery" | null;
+  nextActionDelayMs?: number;
+  concurrencyMode?: "direct" | "recipe_conservative" | "challenge_recovery" | "degraded_recovery";
+  overallTotalRequirements?: number | null;
+  overallCompletedRequirements?: number | null;
+  totalBatchCount?: number | null;
+  currentBatchIndex?: number | null;
+  currentBatchSize?: number | null;
+  currentBatchCompleted?: number | null;
+  customerMessage?: string | null;
 }
 
 export interface SmartCartConversationLoopOptions {
@@ -166,7 +180,10 @@ function countBatchRequests(toolCall: ToolCall): number {
   if (toolCall.toolName !== "batch_search_walmart_products") {
     return 0;
   }
-  return Array.isArray(toolCall.arguments.requests) ? toolCall.arguments.requests.length : 0;
+  if (Array.isArray(toolCall.arguments.requests) && toolCall.arguments.requests.length > 0) {
+    return toolCall.arguments.requests.length;
+  }
+  return Array.isArray(toolCall.arguments.requirementIds) ? toolCall.arguments.requirementIds.length : 0;
 }
 
 function progressFromBatchOutput(output: unknown, fallbackTotal: number): ShoppingProgressUpdate {
