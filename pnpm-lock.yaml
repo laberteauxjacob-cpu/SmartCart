@@ -38,6 +38,9 @@ importers:
       '@smartcart/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@smartcart/platform-core':
+        specifier: workspace:*
+        version: link:../../packages/platform-core
       '@smartcart/recipe-core':
         specifier: workspace:*
         version: link:../../packages/recipe-core
@@ -78,6 +81,9 @@ importers:
       '@fastify/cors':
         specifier: ^11.1.0
         version: 11.3.0
+      '@smartcart/catalog-core':
+        specifier: workspace:*
+        version: link:../../packages/catalog-core
       '@smartcart/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
@@ -101,11 +107,26 @@ importers:
         specifier: ^4.20.4
         version: 4.23.1
 
+  packages/catalog-core:
+    dependencies:
+      zod:
+        specifier: ^4.0.17
+        version: 4.4.3
+
   packages/contracts:
     dependencies:
       '@smartcart/recipe-core':
         specifier: workspace:*
         version: link:../recipe-core
+      zod:
+        specifier: ^4.0.17
+        version: 4.4.3
+
+  packages/platform-core:
+    dependencies:
+      '@smartcart/catalog-core':
+        specifier: workspace:*
+        version: link:../catalog-core
       zod:
         specifier: ^4.0.17
         version: 4.4.3

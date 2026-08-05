@@ -11,6 +11,8 @@
   "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"],
   "references": [
     { "path": "../../packages/recipe-core" },
+    { "path": "../../packages/catalog-core" },
+    { "path": "../../packages/platform-core" },
     { "path": "../../packages/contracts" },
     { "path": "../../packages/retailer-core" }
   ]

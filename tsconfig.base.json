@@ -17,6 +17,8 @@
     "baseUrl": ".",
     "paths": {
       "@smartcart/recipe-core": ["packages/recipe-core/src/index.ts"],
+      "@smartcart/catalog-core": ["packages/catalog-core/src/index.ts"],
+      "@smartcart/platform-core": ["packages/platform-core/src/index.ts"],
       "@smartcart/contracts": ["packages/contracts/src/index.ts"],
       "@smartcart/retailer-core": ["packages/retailer-core/src/index.ts"],
       "@smartcart/retailer-core/walmart-cart-extraction": [
