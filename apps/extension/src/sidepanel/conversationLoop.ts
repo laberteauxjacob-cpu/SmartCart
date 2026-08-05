@@ -27,6 +27,8 @@ export interface ShoppingProgressUpdate {
   terminalFailedCount?: number;
   challengedRequestCount?: number;
   retryingCount?: number;
+  retryQueueSize?: number | undefined;
+  recoveredRetryCount?: number | undefined;
   pausedReason?: "human_verification" | "degraded_recovery" | null;
   nextActionDelayMs?: number;
   concurrencyMode?: "direct" | "recipe_conservative" | "challenge_recovery" | "degraded_recovery";
@@ -37,6 +39,12 @@ export interface ShoppingProgressUpdate {
   currentBatchSize?: number | null;
   currentBatchCompleted?: number | null;
   customerMessage?: string | null;
+  customerPhase?: "first_pass" | "retrying" | "cooling_down" | "paused" | "optimizing" | undefined;
+  currentItemLabel?: string | null | undefined;
+  remainingCount?: number | undefined;
+  cooldownRemainingMs?: number | undefined;
+  approxEtaMs?: number | null | undefined;
+  searchPass?: "first_pass" | "retry_pass" | undefined;
 }
 
 export interface SmartCartConversationLoopOptions {
@@ -147,9 +155,10 @@ export async function runSmartCartConversationLoop(
             phase: "BATCH_SEARCHING",
             completed: 0,
             total,
-            currentWave: 1,
+            currentWave: null,
             elapsedMs: 0,
             failed: 0,
+            customerPhase: "first_pass",
           });
           const output = await (options.executeBatchTool
             ? options.executeBatchTool(

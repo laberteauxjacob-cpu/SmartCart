@@ -437,7 +437,6 @@ export function App() {
         appendMessage("status", customerMessageForBatchSnapshot(snapshot));
         return;
       }
-      appendMessage("status", "Resuming the saved Walmart batch search.");
       busyRef.current = true;
       setBusy(true);
       const terminalSnapshot = snapshot.terminalOutput
@@ -588,7 +587,6 @@ export function App() {
         appendMessage("status", customerMessageForBatchSnapshot(snapshot));
         return;
       }
-      appendMessage("status", "Resuming the saved Walmart batch search.");
       snapshot = await continueBatchJob(snapshot, setShoppingProgress, () => cancelRequestedRef.current);
       if (!snapshot.terminalOutput) {
         appendMessage("status", customerMessageForBatchSnapshot(snapshot));
@@ -1056,20 +1054,30 @@ export function App() {
         {shoppingProgress ? (
           <section className="shopping-progress-card" aria-label="Shopping job progress">
             <div>
-              <span className="progress-phase">{formatShoppingPhase(shoppingProgress.phase)}</span>
+              <span className="progress-phase">{formatShoppingPhase(shoppingProgress)}</span>
               <strong>{formatShoppingProgressSummary(shoppingProgress)}</strong>
             </div>
             <div className="progress-meta">
-              {shoppingProgress.currentWave ? (
-                <span>Wave {shoppingProgress.currentWave}</span>
-              ) : null}
               {formatCurrentRecipeBatchProgress(shoppingProgress) ? (
                 <span>{formatCurrentRecipeBatchProgress(shoppingProgress)}</span>
               ) : null}
+              {shoppingProgress.currentItemLabel ? (
+                <span>{shoppingProgress.currentItemLabel}</span>
+              ) : null}
+              {typeof shoppingProgress.remainingCount === "number" &&
+              shoppingProgress.remainingCount > 0 ? (
+                <span>{shoppingProgress.remainingCount} remaining</span>
+              ) : null}
               <span>{formatElapsedMs(shoppingProgress.elapsedMs)}</span>
+              {formatApproxEta(shoppingProgress) ? (
+                <span>{formatApproxEta(shoppingProgress)}</span>
+              ) : null}
               {shoppingProgress.failed > 0 ? <span>{shoppingProgress.failed} failed</span> : null}
-              {shoppingProgress.retryingCount ? (
-                <span>{shoppingProgress.retryingCount} retrying</span>
+              {shoppingProgress.retryQueueSize ? (
+                <span>{shoppingProgress.retryQueueSize} will be retried</span>
+              ) : null}
+              {shoppingProgress.recoveredRetryCount ? (
+                <span>{shoppingProgress.recoveredRetryCount} recovered</span>
               ) : null}
               {shoppingProgress.stalled ? <span className="warning-text">No new progress</span> : null}
               {shoppingProgress.customerMessage ? (
@@ -1577,7 +1585,23 @@ function formatStoreVerificationStatus(status: string): string {
     .replace(/^\w/, (letter) => letter.toUpperCase());
 }
 
-function formatShoppingPhase(phase: ShoppingProgressUpdate["phase"]): string {
+function formatShoppingPhase(progress: ShoppingProgressUpdate): string {
+  if (progress.customerPhase === "first_pass") {
+    return "First pass";
+  }
+  if (progress.customerPhase === "retrying") {
+    return "Retrying ingredients";
+  }
+  if (progress.customerPhase === "cooling_down") {
+    return "Cooling down";
+  }
+  if (progress.customerPhase === "paused") {
+    return "Paused";
+  }
+  if (progress.customerPhase === "optimizing") {
+    return "Optimizing proposal";
+  }
+  const phase = progress.phase;
   if (phase === "HUMAN_VERIFICATION_REQUIRED") {
     return "Human verification required";
   }
@@ -1621,6 +1645,18 @@ function formatElapsedMs(value: number): string {
   return seconds < 60
     ? `${seconds}s elapsed`
     : `${Math.floor(seconds / 60)}m ${seconds % 60}s elapsed`;
+}
+
+function formatApproxEta(progress: ShoppingProgressUpdate): string | null {
+  if (typeof progress.approxEtaMs !== "number" || progress.approxEtaMs <= 0) {
+    return null;
+  }
+  const seconds = Math.max(1, Math.round(progress.approxEtaMs / 1000));
+  const text =
+    seconds < 60
+      ? `${seconds}s`
+      : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return `About ${text} remaining`;
 }
 
 function normalizeBatchJobSnapshot(value: unknown): BatchJobSnapshot | null {
@@ -1672,6 +1708,8 @@ function progressFromBatchSnapshot(snapshot: BatchJobSnapshot): ShoppingProgress
     terminalFailedCount: snapshot.terminalFailedCount,
     challengedRequestCount: snapshot.challengedRequestCount,
     retryingCount: snapshot.retryingCount,
+    retryQueueSize: snapshot.retryQueueSize,
+    recoveredRetryCount: snapshot.recoveredRetryCount,
     pausedReason: snapshot.pausedReason,
     nextActionDelayMs: snapshot.nextActionDelayMs,
     concurrencyMode: snapshot.concurrencyMode,
@@ -1682,6 +1720,12 @@ function progressFromBatchSnapshot(snapshot: BatchJobSnapshot): ShoppingProgress
     currentBatchSize: snapshot.currentBatchSize,
     currentBatchCompleted: snapshot.currentBatchCompleted,
     customerMessage: snapshot.customerMessage,
+    customerPhase: snapshot.customerPhase,
+    currentItemLabel: snapshot.currentItemLabel,
+    remainingCount: snapshot.remainingCount,
+    cooldownRemainingMs: snapshot.cooldownRemainingMs,
+    approxEtaMs: snapshot.approxEtaMs,
+    searchPass: snapshot.searchPass,
   };
 }
 
@@ -1751,6 +1795,8 @@ function makeBatchDiagnosticsPayload(snapshot: BatchJobSnapshot | null) {
           terminalFailedCount: snapshot.terminalFailedCount,
           challengedRequestCount: snapshot.challengedRequestCount,
           retryingCount: snapshot.retryingCount,
+          retryQueueSize: snapshot.retryQueueSize,
+          recoveredRetryCount: snapshot.recoveredRetryCount,
           resumeCount: snapshot.resumeCount,
           pausedReason: snapshot.pausedReason,
           nextActionDelayMs: snapshot.nextActionDelayMs,
@@ -1762,6 +1808,19 @@ function makeBatchDiagnosticsPayload(snapshot: BatchJobSnapshot | null) {
           currentBatchSize: snapshot.currentBatchSize,
           currentBatchCompleted: snapshot.currentBatchCompleted,
           customerMessage: snapshot.customerMessage,
+          customerPhase: snapshot.customerPhase,
+          currentItemLabel: snapshot.currentItemLabel
+            ? sanitizeDiagnosticsField(snapshot.currentItemLabel)
+            : null,
+          remainingCount: snapshot.remainingCount,
+          cooldownRemainingMs: snapshot.cooldownRemainingMs,
+          approxEtaMs: snapshot.approxEtaMs,
+          searchPass: snapshot.searchPass,
+          circuitEpoch: snapshot.circuitEpoch,
+          automaticCooldownCount: snapshot.automaticCooldownCount,
+          manualResumeCount: snapshot.manualResumeCount,
+          concurrencyPromotions: snapshot.concurrencyPromotions,
+          concurrencyDemotions: snapshot.concurrencyDemotions,
           humanVerification: snapshot.humanVerification,
           cancellationRequested: snapshot.cancellationRequested,
           outputDelivered: snapshot.outputDelivered,

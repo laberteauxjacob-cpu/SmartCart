@@ -41,14 +41,26 @@ const JOB_SCHEMA_VERSION = 1;
 const DEFAULT_SETUP_TIMEOUT_MS = 20000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 45000;
 const DEFAULT_WAVE_TIMEOUT_MS = 75000;
-const DEFAULT_RECIPE_SEARCH_DELAY_MS = 2500;
+const DEFAULT_HEALTHY_RECIPE_SEARCH_DELAY_MS = 900;
+const DEFAULT_SLOW_RECIPE_SEARCH_DELAY_MS = 2250;
+const DEFAULT_RETRY_RECIPE_SEARCH_DELAY_MS = 4500;
+const DEFAULT_RESUME_RECIPE_SEARCH_DELAY_MS = 2500;
+const DEFAULT_DEGRADED_COOLDOWN_MS = 45000;
+const DEFAULT_HEALTHY_REQUEST_LATENCY_MS = 8000;
 const DEFAULT_RECOVERABLE_RETRY_BACKOFF_MS = 5000;
 const MAX_TOTAL_SEARCH_ATTEMPTS = 3;
 const MAX_FRESH_TAB_RETRIES = 2;
 const POISONED_TAB_CIRCUIT_THRESHOLD = 2;
-const RECOVERABLE_FAILURE_WINDOW_SIZE = 5;
-const RECOVERABLE_FAILURE_CIRCUIT_THRESHOLD = 3;
+const RECENT_ATTEMPT_OUTCOME_WINDOW_SIZE = 6;
+const RECOVERABLE_FAILURE_WINDOW_SIZE = 12;
+const RECOVERABLE_FAILURE_CIRCUIT_THRESHOLD = 4;
 const WAVE_TIMEOUT_CIRCUIT_THRESHOLD = 2;
+const HEALTHY_FIRST_PASS_PROMOTION_COUNT = 4;
+const MAX_RECIPE_SEARCH_CONCURRENCY = 2;
+const MIN_MANUAL_RESUME_ATTEMPTS_BEFORE_CIRCUIT = 3;
+const ETA_SAMPLE_COUNT = 4;
+const MAX_RECENT_SUCCESS_DURATIONS = 12;
+const MAX_ATTEMPT_TIMING_RECORDS = 160;
 
 export type BatchJobErrorCode =
   | "BATCH_JOB_ID_MISMATCH"
@@ -62,6 +74,7 @@ export type BatchJobErrorCode =
 
 export type BatchJobStatus =
   | "running"
+  | "cooling_down"
   | "canceling"
   | "human_verification_required"
   | "degraded_pause"
@@ -75,6 +88,20 @@ export interface BatchJobStorage {
   get: () => Promise<PersistedBatchJob | null>;
   set: (job: PersistedBatchJob) => Promise<void>;
   clear: () => Promise<void>;
+}
+
+export interface BatchSearchSessionCacheKey {
+  query: string;
+  store: WalmartStoreSnapshot | null;
+  fulfillmentMode: RetailerContext["fulfillmentMode"] | "unknown";
+  preferredPackageText: string;
+  schemaVersion: string;
+}
+
+export interface BatchSearchSessionCache<T> {
+  get: (key: BatchSearchSessionCacheKey) => Promise<T | null>;
+  set: (key: BatchSearchSessionCacheKey, value: T) => Promise<void>;
+  invalidateForStoreChange?: (store: WalmartStoreSnapshot | null) => Promise<void>;
 }
 
 export interface BatchJobIdentity {
@@ -112,11 +139,59 @@ export interface WalmartBatchJobDeps {
   readCurrentCart: () => Promise<CartSnapshot>;
   readCurrentContext: () => Promise<RetailerContext | null>;
   cache?: BatchSearchCache<BatchSearchResult>;
+  persistentCache?: BatchSearchSessionCache<BatchSearchResult>;
   setupTimeoutMs?: number;
   requestTimeoutMs?: number;
   waveTimeoutMs?: number;
   recipeSearchDelayMs?: number;
+  healthyRecipeSearchDelayMs?: number;
+  slowRecipeSearchDelayMs?: number;
+  retryRecipeSearchDelayMs?: number;
+  resumeRecipeSearchDelayMs?: number;
+  degradedCooldownMs?: number;
+  healthyRequestLatencyMs?: number;
   recoverableRetryBackoffMs?: number;
+}
+
+export type BatchSearchPass = "first_pass" | "retry_pass";
+
+export type BatchAttemptOutcome =
+  | "success"
+  | "no_results"
+  | "recoverable_failure"
+  | "terminal_failure"
+  | "challenge";
+
+export interface BatchCircuitEpoch {
+  circuitEpoch: number;
+  epochStartedAt: string;
+  recentAttemptOutcomes: BatchAttemptOutcome[];
+  consecutiveRecoverableFailures: number;
+  consecutiveTimeouts: number;
+  recentPoisonedWorkerCount: number;
+  successfulAttemptsSinceFailure: number;
+  automaticCooldownCount: number;
+  manualResumeCount: number;
+  attemptsSinceEpochStart: number;
+  consecutiveHealthyFirstPassSuccesses: number;
+  recentSuccessfulDurationsMs: number[];
+  cooldownUntil: string | null;
+  concurrencyPromotions: number;
+  concurrencyDemotions: number;
+}
+
+export interface BatchAttemptTiming {
+  requestId: string;
+  attempt: number;
+  tabIdSuffix: string | null;
+  searchPass: BatchSearchPass;
+  startedAt: string;
+  completedAt: string;
+  navigationMs: number | null;
+  candidateParsingMs: number | null;
+  totalMs: number;
+  diagnosticCode: string | null;
+  outcome: BatchAttemptOutcome;
 }
 
 export interface ActiveBatchRequest {
@@ -127,6 +202,7 @@ export interface ActiveBatchRequest {
   tabId: number;
   slot: number;
   attempt: number;
+  searchPass?: BatchSearchPass;
   startedAt: string;
 }
 
@@ -182,10 +258,14 @@ export interface PersistedBatchJob {
   manifestCartCoverageByRequestId?: Record<string, ManifestCartCoverage>;
   results: BatchSearchResult[];
   pendingRequestIds: string[];
+  retryRequestIds: string[];
+  searchPass: BatchSearchPass;
   activeRequests: ActiveBatchRequest[];
   workerTabIds: number[];
   poisonedWorkerTabIds: number[];
   requestAttempts: Record<string, BatchRequestAttemptState>;
+  attemptTimings: BatchAttemptTiming[];
+  circuit: BatchCircuitEpoch;
   recoverableFailedRequestIds: string[];
   terminalFailedRequestIds: string[];
   challengedRequestIds: string[];
@@ -214,6 +294,7 @@ export interface BatchJobSnapshot {
   activeWaveGeneration: number | null;
   phase:
     | "BATCH_SEARCHING"
+    | "COOLING_DOWN"
     | "HUMAN_VERIFICATION_REQUIRED"
     | "DEGRADED_PAUSE"
     | "OPTIMIZING_CART"
@@ -241,6 +322,8 @@ export interface BatchJobSnapshot {
   terminalFailedCount: number;
   challengedRequestCount: number;
   retryingCount: number;
+  retryQueueSize?: number | undefined;
+  recoveredRetryCount?: number | undefined;
   resumeCount: number;
   pausedReason: PersistedBatchJob["pausedReason"];
   nextActionDelayMs: number;
@@ -252,6 +335,17 @@ export interface BatchJobSnapshot {
   currentBatchSize: number | null;
   currentBatchCompleted: number | null;
   customerMessage: string | null;
+  customerPhase?: "first_pass" | "retrying" | "cooling_down" | "paused" | "optimizing" | undefined;
+  currentItemLabel?: string | null | undefined;
+  remainingCount?: number | undefined;
+  cooldownRemainingMs?: number | undefined;
+  approxEtaMs?: number | null | undefined;
+  searchPass?: BatchSearchPass | undefined;
+  circuitEpoch?: number | undefined;
+  automaticCooldownCount?: number | undefined;
+  manualResumeCount?: number | undefined;
+  concurrencyPromotions?: number | undefined;
+  concurrencyDemotions?: number | undefined;
   humanVerification: WalmartHumanVerificationDiagnostic | null;
   cancellationRequested: boolean;
   outputDelivered: boolean;
@@ -273,6 +367,7 @@ interface SingleRequestRunResult {
   searchAttempts: number;
   activeRequest: ActiveBatchRequest;
   poisonedTabId: number | null;
+  timing: BatchAttemptTiming;
 }
 
 interface WaveSettlement {
@@ -393,6 +488,7 @@ export async function startWalmartBatchJob(
     const store = context?.storeContext ?? null;
     const fulfillmentMode = context?.fulfillmentMode ?? "unknown";
     deps.cache?.invalidateForStoreChange(store);
+    await deps.persistentCache?.invalidateForStoreChange?.(store).catch(() => undefined);
     const cart = await withTimeout(
       deps.readCurrentCart(),
       deps.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS,
@@ -452,15 +548,11 @@ export async function startWalmartBatchJob(
       }
       effectiveRequests.push(effectiveRequest);
 
-      const cached = input.refresh
-        ? null
-        : (deps.cache?.get({
-            query: effectiveRequest.query,
-            store,
-            fulfillmentMode,
-            preferredPackageText: effectiveRequest.preferredPackageText,
-            schemaVersion: deps.schemaVersion,
-          }) ?? null);
+      const cacheKey = makeCacheKey(effectiveRequest, store, fulfillmentMode, deps.schemaVersion);
+      let cached = input.refresh ? null : (deps.cache?.get(cacheKey) ?? null);
+      if (!cached && !input.refresh && deps.persistentCache) {
+        cached = await deps.persistentCache.get(cacheKey).catch(() => null);
+      }
       if (cached) {
         results.push({
           ...cached,
@@ -509,10 +601,14 @@ export async function startWalmartBatchJob(
       manifestCartCoverageByRequestId,
       results,
       pendingRequestIds,
+      retryRequestIds: [],
+      searchPass: "first_pass",
       activeRequests: [],
       workerTabIds: [],
       poisonedWorkerTabIds: [],
       requestAttempts: makeInitialRequestAttempts(effectiveRequests),
+      attemptTimings: [],
+      circuit: makeInitialCircuit(startedAt),
       recoverableFailedRequestIds: [],
       terminalFailedRequestIds: [],
       challengedRequestIds: [],
@@ -644,6 +740,9 @@ export async function resumeWalmartBatchJob(
       activeWaveGeneration: null,
       activeRequests: [],
       workerTabIds: [],
+      retryRequestIds: normalizedRetryRequestIds(staleChecked),
+      searchPass: passForNextClaim(staleChecked),
+      circuit: startNewCircuitEpoch(staleChecked, deps, "manual_resume"),
       pausedReason: null,
       humanVerification: null,
       resumeCount: staleChecked.resumeCount + 1,
@@ -820,6 +919,23 @@ async function claimNextWave(
   if (isPausedStatus(job.status)) {
     return { response: toSnapshot(job, deps), tabsToClose: [] };
   }
+  if (job.status === "cooling_down") {
+    const cooldownDelay = cooldownRemainingMs(job, deps);
+    if (cooldownDelay > 0) {
+      return { response: toSnapshot(job, deps), tabsToClose: [] };
+    }
+    job = {
+      ...job,
+      status: "running",
+      circuit: startNewCircuitEpoch(job, deps, "automatic_cooldown"),
+      searchConcurrency: 1,
+      concurrencyMode: "degraded_recovery",
+      nextWaveEligibleAt: isoFromMs(nowMs(deps) + slowRecipeSearchDelayMs(deps)),
+      diagnosticCode: "BATCH_COOLDOWN_RESUMED",
+      updatedAt: isoFromMs(nowMs(deps)),
+    };
+    await deps.storage.set(job);
+  }
   if (job.cancellationRequested || job.status === "canceling") {
     const tabsToClose = [...new Set(job.workerTabIds)];
     const canceled = terminalizeJob(job, deps, "canceled", "BATCH_JOB_CANCELED");
@@ -850,7 +966,8 @@ async function claimNextWave(
     return { response: generationError, tabsToClose: [] };
   }
 
-  if (job.pendingRequestIds.length === 0) {
+  job = normalizeQueuesForClaim(job);
+  if (job.pendingRequestIds.length === 0 && normalizedRetryRequestIds(job).length === 0) {
     const terminal = terminalizeJob(job, deps, statusFromResults(job.results, false), job.diagnosticCode);
     const tabsToClose = [...new Set(job.workerTabIds)];
     activeWaveLeaseKeys.delete(leaseKey(job));
@@ -870,10 +987,19 @@ async function claimNextWave(
   }
 
   reconstructCacheFromJob(job, deps);
-  const eligiblePending = eligiblePendingRequestIds(job, deps);
-  const waveRequestIds = eligiblePending.slice(0, job.searchConcurrency);
+  const activeSearchPass = passForNextClaim(job);
+  const eligiblePending = eligibleRequestIdsForPass(job, activeSearchPass, deps);
+  const effectiveConcurrency = activeSearchPass === "retry_pass" ? 1 : job.searchConcurrency;
+  const waveRequestIds = eligiblePending.slice(0, effectiveConcurrency);
   const waveIdSet = new Set(waveRequestIds);
-  const remainingPending = job.pendingRequestIds.filter((requestId) => !waveIdSet.has(requestId));
+  const remainingPending =
+    activeSearchPass === "first_pass"
+      ? job.pendingRequestIds.filter((requestId) => !waveIdSet.has(requestId))
+      : job.pendingRequestIds;
+  const remainingRetry =
+    activeSearchPass === "retry_pass"
+      ? normalizedRetryRequestIds(job).filter((requestId) => !waveIdSet.has(requestId))
+      : normalizedRetryRequestIds(job);
   const currentWave = job.currentWave + 1;
   const waveLeaseId = makeOpaqueId("wave");
   const waveGeneration = job.generation + 1;
@@ -892,6 +1018,7 @@ async function claimNextWave(
       tabId: tab.id,
       slot: index,
       attempt: requestAttemptState(job, request.requestId).totalAttempts,
+      searchPass: activeSearchPass,
       startedAt: waveStartedAt,
     });
   }
@@ -905,6 +1032,8 @@ async function claimNextWave(
     activeWaveGeneration: waveGeneration,
     currentWave,
     pendingRequestIds: remainingPending,
+    retryRequestIds: remainingRetry,
+    searchPass: activeSearchPass,
     activeRequests,
     workerTabIds,
     updatedAt: waveStartedAt,
@@ -950,7 +1079,8 @@ async function commitWaveSettlement(
   const tabsToClose = new Set<number>();
   const closedWorkerTabIds = new Set<number>();
   const retryRequestIds: string[] = [];
-  const humanPausedRequestIds: string[] = [];
+  const humanPausedFirstPassRequestIds: string[] = [];
+  const humanPausedRetryRequestIds: string[] = [];
   const terminalFailedRequestIds = new Set(authoritative.terminalFailedRequestIds);
   const recoverableFailedRequestIds = new Set(authoritative.recoverableFailedRequestIds);
   const challengedRequestIds = new Set(authoritative.challengedRequestIds);
@@ -962,6 +1092,7 @@ async function commitWaveSettlement(
   let additionalRetries = 0;
   let diagnosticCode = authoritative.diagnosticCode;
   const updatedAt = isoFromMs(nowMs(deps));
+  const attemptOutcomes: BatchAttemptTiming[] = [];
 
   for (let index = 0; index < claim.activeRequests.length; index += 1) {
     const active = claim.activeRequests[index]!;
@@ -989,24 +1120,32 @@ async function commitWaveSettlement(
     );
     const result = withAttemptRetryCount(run.result, attemptState);
     const diagnostic = result.diagnosticCode;
+    let outcome: BatchAttemptOutcome = "terminal_failure";
 
     if (isHumanVerificationDiagnostic(diagnostic)) {
+      outcome = "challenge";
       humanVerification = detectWalmartHumanVerification({
         challengeDetected: true,
         pageType: "challenge",
         documentNonce: authoritative.expectedContext?.documentNonce ?? null,
         observedAt: updatedAt,
       });
-      humanPausedRequestIds.push(request.requestId);
+      if ((active.searchPass ?? "first_pass") === "retry_pass") {
+        humanPausedRetryRequestIds.push(request.requestId);
+      } else {
+        humanPausedFirstPassRequestIds.push(request.requestId);
+      }
       challengedRequestIds.add(request.requestId);
       recoverableFailedRequestIds.delete(request.requestId);
       terminalFailedRequestIds.delete(request.requestId);
       nextResults.delete(request.requestId);
       diagnosticCode = WALMART_HUMAN_VERIFICATION_DIAGNOSTIC;
+      attemptOutcomes.push({ ...run.timing, diagnosticCode: diagnostic, outcome });
       continue;
     }
 
     if (result.status === "failed" && isRecoverableSearchDiagnostic(diagnostic) && canRetryRequest(attemptState)) {
+      outcome = "recoverable_failure";
       additionalRetries += 1;
       scheduleFreshRetry(attemptState, diagnostic, deps);
       retryRequestIds.push(request.requestId);
@@ -1023,13 +1162,16 @@ async function commitWaveSettlement(
         waveTimeoutFailure = true;
       }
       diagnosticCode = diagnostic ?? "BATCH_RECOVERABLE_SEARCH_FAILED";
+      attemptOutcomes.push({ ...run.timing, diagnosticCode: diagnostic, outcome });
       continue;
     }
 
     if (result.status === "failed") {
+      outcome = "terminal_failure";
       terminalFailedRequestIds.add(request.requestId);
       recoverableFailedRequestIds.delete(request.requestId);
     } else {
+      outcome = result.status === "no_results" ? "no_results" : "success";
       terminalFailedRequestIds.delete(request.requestId);
       recoverableFailedRequestIds.delete(request.requestId);
       challengedRequestIds.delete(request.requestId);
@@ -1037,25 +1179,31 @@ async function commitWaveSettlement(
     nextResults.set(request.requestId, result);
     if (result.status === "complete" || result.status === "no_results") {
       successfulSearchInWave = true;
-      deps.cache?.set(
-        {
-          query: request.query,
-          store: authoritative.expectedStore,
-          fulfillmentMode: authoritative.fulfillmentMode,
-          preferredPackageText: request.preferredPackageText,
-          schemaVersion: authoritative.batchSchemaVersion,
-        },
-        result,
+      const cacheKey = makeCacheKey(
+        request,
+        authoritative.expectedStore,
+        authoritative.fulfillmentMode,
+        authoritative.batchSchemaVersion,
       );
+      deps.cache?.set(cacheKey, result);
+      if (result.status === "complete") {
+        await deps.persistentCache?.set(cacheKey, result).catch(() => undefined);
+      }
     }
+    attemptOutcomes.push({ ...run.timing, diagnosticCode: diagnostic, outcome });
   }
 
   const closedOrPoisonedTabs = new Set([...closedWorkerTabIds, ...poisonedTabIds]);
   const nextPendingRequestIds = uniqueRequestIds([
-    ...humanPausedRequestIds,
-    ...retryRequestIds,
+    ...humanPausedFirstPassRequestIds,
     ...authoritative.pendingRequestIds,
   ]);
+  const nextRetryRequestIds = uniqueRequestIds([
+    ...humanPausedRetryRequestIds,
+    ...normalizedRetryRequestIds(authoritative),
+    ...retryRequestIds,
+  ]);
+  const nextCircuit = updateCircuitAfterAttempts(authoritative, attemptOutcomes, deps);
   let job: PersistedBatchJob = {
     ...authoritative,
     generation: authoritative.generation + 1,
@@ -1066,6 +1214,8 @@ async function commitWaveSettlement(
     workerTabIds: authoritative.workerTabIds.filter((tabId) => !closedOrPoisonedTabs.has(tabId)),
     poisonedWorkerTabIds: [...poisonedTabIds],
     requestAttempts,
+    attemptTimings: appendAttemptTimings(authoritative, attemptOutcomes),
+    circuit: nextCircuit,
     recoverableFailedRequestIds: [...recoverableFailedRequestIds],
     terminalFailedRequestIds: [...terminalFailedRequestIds],
     challengedRequestIds: [...challengedRequestIds],
@@ -1078,6 +1228,8 @@ async function commitWaveSettlement(
       .map((request) => nextResults.get(request.requestId))
       .filter((result): result is BatchSearchResult => Boolean(result)),
     pendingRequestIds: nextPendingRequestIds,
+    retryRequestIds: nextRetryRequestIds,
+    searchPass: nextPendingRequestIds.length > 0 ? "first_pass" : "retry_pass",
     internalSearchCount: authoritative.internalSearchCount + additionalSearches,
     retryCount: authoritative.retryCount + additionalRetries,
     candidateCount: countCandidates(Array.from(nextResults.values())),
@@ -1085,6 +1237,7 @@ async function commitWaveSettlement(
     updatedAt,
     lastProgressAt: updatedAt,
   };
+  job = adaptRecipeConcurrency(job, attemptOutcomes, deps);
   activeWaveLeaseKeys.delete(leaseKey(authoritative));
 
   if (humanVerification) {
@@ -1104,32 +1257,36 @@ async function commitWaveSettlement(
       diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC,
       updatedAt,
     };
-  } else if (shouldPauseForDegradedRecovery(job)) {
-    tabsToCloseForJob(job).forEach((tabId) => tabsToClose.add(tabId));
-    job = {
-      ...job,
-      status: "degraded_pause",
-      activeWaveLeaseId: null,
-      activeWaveStartedAt: null,
-      activeWaveGeneration: null,
-      activeRequests: [],
-      workerTabIds: [],
-      pausedReason: "degraded_recovery",
-      searchConcurrency: 1,
-      concurrencyMode: "degraded_recovery",
-      diagnosticCode: "BATCH_DEGRADED_RETRY_PAUSE",
-      updatedAt,
-    };
-  } else if (job.pendingRequestIds.length === 0) {
-    tabsToCloseForJob(job).forEach((tabId) => tabsToClose.add(tabId));
-    job = terminalizeJob(job, deps, statusFromResults(job.results, false), job.diagnosticCode);
-  } else if (job.input.mode === "recipe_manifest" && successfulSearchInWave) {
-    job = {
-      ...job,
-      nextWaveEligibleAt: isoFromMs(
-        nowMs(deps) + (deps.recipeSearchDelayMs ?? DEFAULT_RECIPE_SEARCH_DELAY_MS),
-      ),
-    };
+  } else {
+    const degradedDecision = degradedCircuitDecision(job);
+    if (degradedDecision !== "none") {
+      tabsToCloseForJob(job).forEach((tabId) => tabsToClose.add(tabId));
+      job =
+        degradedDecision === "cooldown"
+          ? enterTimedCooldown(job, deps, updatedAt)
+          : {
+              ...job,
+              status: "degraded_pause",
+              activeWaveLeaseId: null,
+              activeWaveStartedAt: null,
+              activeWaveGeneration: null,
+              activeRequests: [],
+              workerTabIds: [],
+              pausedReason: "degraded_recovery",
+              searchConcurrency: 1,
+              concurrencyMode: "degraded_recovery",
+              diagnosticCode: "BATCH_DEGRADED_RETRY_PAUSE",
+              updatedAt,
+            };
+    } else if (job.pendingRequestIds.length === 0 && normalizedRetryRequestIds(job).length === 0) {
+      tabsToCloseForJob(job).forEach((tabId) => tabsToClose.add(tabId));
+      job = terminalizeJob(job, deps, statusFromResults(job.results, false), job.diagnosticCode);
+    } else if (job.input.mode === "recipe_manifest" && successfulSearchInWave) {
+      job = {
+        ...job,
+        nextWaveEligibleAt: isoFromMs(nowMs(deps) + recipePacingDelayMs(job, deps)),
+      };
+    }
   }
 
   await deps.storage.set(job);
@@ -1144,12 +1301,38 @@ async function runSingleJobRequest(
   parentToolCall: ToolCall,
 ): Promise<SingleRequestRunResult> {
   const retryCount = activeRequest.attempt;
+  const startedAtMs = nowMs(deps);
+  const startedAt = isoFromMs(startedAtMs);
+  let navigationMs: number | null = null;
+  let candidateParsingMs: number | null = null;
+  const makeTiming = (
+    diagnosticCode: string | null,
+    outcome: BatchAttemptOutcome,
+  ): BatchAttemptTiming => {
+    const completedAtMs = nowMs(deps);
+    return {
+      requestId: request.requestId,
+      attempt: activeRequest.attempt,
+      tabIdSuffix: String(activeRequest.tabId).slice(-6),
+      searchPass: activeRequest.searchPass ?? "first_pass",
+      startedAt,
+      completedAt: isoFromMs(completedAtMs),
+      navigationMs,
+      candidateParsingMs,
+      totalMs: Math.max(0, completedAtMs - startedAtMs),
+      diagnosticCode,
+      outcome,
+    };
+  };
   try {
+    const navigationStartedAt = nowMs(deps);
     await withTimeout(
       deps.navigateSearchTab(activeRequest.tabId, deps.buildSearchUrl(request.query)),
       deps.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       "BATCH_NAVIGATION_TIMEOUT",
     );
+    navigationMs = Math.max(0, nowMs(deps) - navigationStartedAt);
+    const parsingStartedAt = nowMs(deps);
     const search = await withTimeout(
       deps.searchRequestInTab(
         activeRequest.tabId,
@@ -1161,6 +1344,7 @@ async function runSingleJobRequest(
       deps.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       "BATCH_REQUEST_TIMEOUT",
     );
+    candidateParsingMs = Math.max(0, nowMs(deps) - parsingStartedAt);
     if (search.status === "challenge") {
       return {
         request,
@@ -1168,6 +1352,7 @@ async function runSingleJobRequest(
         searchAttempts: 1,
         activeRequest,
         poisonedTabId: null,
+        timing: makeTiming(WALMART_HUMAN_VERIFICATION_DIAGNOSTIC, "challenge"),
       };
     }
     if (search.status === "complete") {
@@ -1177,6 +1362,7 @@ async function runSingleJobRequest(
         searchAttempts: 1,
         activeRequest,
         poisonedTabId: null,
+        timing: makeTiming(null, "success"),
       };
     }
     if (search.status === "no_results") {
@@ -1194,14 +1380,17 @@ async function runSingleJobRequest(
         searchAttempts: 1,
         activeRequest,
         poisonedTabId: null,
+        timing: makeTiming(search.diagnosticCode ?? "NO_RESULTS", "no_results"),
       };
     }
+    const diagnostic = search.diagnosticCode ?? "BATCH_SEARCH_FAILED";
     return {
       request,
-      result: makeFailedResult(request, search.diagnosticCode ?? "BATCH_SEARCH_FAILED", retryCount),
+      result: makeFailedResult(request, diagnostic, retryCount),
       searchAttempts: 1,
       activeRequest,
       poisonedTabId: null,
+      timing: makeTiming(diagnostic, "recoverable_failure"),
     };
   } catch (error) {
     const diagnostic =
@@ -1216,6 +1405,7 @@ async function runSingleJobRequest(
       searchAttempts: 0,
       activeRequest,
       poisonedTabId: error instanceof BatchJobTimeoutError ? activeRequest.tabId : null,
+      timing: makeTiming(diagnostic, "recoverable_failure"),
     };
   }
 }
@@ -1278,6 +1468,19 @@ function normalizeSettledRun(
     searchAttempts: 0,
     activeRequest,
     poisonedTabId: activeRequest.tabId,
+    timing: {
+      requestId: request.requestId,
+      attempt: activeRequest.attempt,
+      tabIdSuffix: String(activeRequest.tabId).slice(-6),
+      searchPass: activeRequest.searchPass ?? "first_pass",
+      startedAt: activeRequest.startedAt,
+      completedAt: isoFromMs(nowMs({})),
+      navigationMs: null,
+      candidateParsingMs: null,
+      totalMs: 0,
+      diagnosticCode: diagnostic,
+      outcome: "recoverable_failure",
+    },
   };
 }
 
@@ -1341,7 +1544,12 @@ function repairInterruptedActiveRequests(
   job: PersistedBatchJob,
   deps: WalmartBatchJobDeps,
 ): { job: PersistedBatchJob; tabsToClose: number[] } {
-  const activeIds = job.activeRequests.map((request) => request.requestId);
+  const activeFirstPassIds = job.activeRequests
+    .filter((request) => request.searchPass !== "retry_pass")
+    .map((request) => request.requestId);
+  const activeRetryIds = job.activeRequests
+    .filter((request) => request.searchPass === "retry_pass")
+    .map((request) => request.requestId);
   const tabsToClose = [...new Set(job.workerTabIds)];
   return {
     tabsToClose,
@@ -1351,7 +1559,9 @@ function repairInterruptedActiveRequests(
       activeWaveLeaseId: null,
       activeWaveStartedAt: null,
       activeWaveGeneration: null,
-      pendingRequestIds: uniqueRequestIds([...activeIds, ...job.pendingRequestIds]),
+      pendingRequestIds: uniqueRequestIds([...activeFirstPassIds, ...job.pendingRequestIds]),
+      retryRequestIds: uniqueRequestIds([...activeRetryIds, ...normalizedRetryRequestIds(job)]),
+      circuit: startNewCircuitEpoch(job, deps, "automatic_cooldown"),
       activeRequests: [],
       workerTabIds: [],
       searchConcurrency: Math.min(job.searchConcurrency, 1),
@@ -1379,6 +1589,7 @@ function terminalizeJob(
       status,
       results,
       pendingRequestIds: [],
+      retryRequestIds: [],
       activeRequests: [],
       diagnosticCode: diagnosticCode ? sanitizeDiagnosticCode(diagnosticCode) : job.diagnosticCode,
       updatedAt,
@@ -1395,6 +1606,7 @@ function terminalizeJob(
     generation: job.generation + 1,
     results,
     pendingRequestIds: [],
+    retryRequestIds: [],
     activeWaveLeaseId: null,
     activeWaveStartedAt: null,
     activeWaveGeneration: null,
@@ -1729,45 +1941,356 @@ function appendRecoverableFailure(history: string[], diagnosticCode: string): st
   return [...history, diagnosticCode].slice(-RECOVERABLE_FAILURE_WINDOW_SIZE);
 }
 
-function shouldPauseForDegradedRecovery(job: PersistedBatchJob): boolean {
-  if (job.pendingRequestIds.length === 0) {
-    return false;
+function makeInitialCircuit(startedAt: string): BatchCircuitEpoch {
+  return {
+    circuitEpoch: 1,
+    epochStartedAt: startedAt,
+    recentAttemptOutcomes: [],
+    consecutiveRecoverableFailures: 0,
+    consecutiveTimeouts: 0,
+    recentPoisonedWorkerCount: 0,
+    successfulAttemptsSinceFailure: 0,
+    automaticCooldownCount: 0,
+    manualResumeCount: 0,
+    attemptsSinceEpochStart: 0,
+    consecutiveHealthyFirstPassSuccesses: 0,
+    recentSuccessfulDurationsMs: [],
+    cooldownUntil: null,
+    concurrencyPromotions: 0,
+    concurrencyDemotions: 0,
+  };
+}
+
+function normalizeCircuit(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchCircuitEpoch {
+  const existing = (job as Partial<PersistedBatchJob>).circuit;
+  if (!existing) {
+    return makeInitialCircuit(job.startedAt ?? isoFromMs(nowMs(deps)));
   }
-  const recentRecoverableFailures = job.recoverableFailureWindow.length;
-  return (
-    job.poisonedWorkerTabIds.length >= POISONED_TAB_CIRCUIT_THRESHOLD ||
-    recentRecoverableFailures >= RECOVERABLE_FAILURE_CIRCUIT_THRESHOLD ||
-    job.consecutiveWaveTimeoutCount >= WAVE_TIMEOUT_CIRCUIT_THRESHOLD
+  return {
+    ...makeInitialCircuit(existing.epochStartedAt ?? job.startedAt),
+    ...existing,
+    recentAttemptOutcomes: [...(existing.recentAttemptOutcomes ?? [])].slice(
+      -RECENT_ATTEMPT_OUTCOME_WINDOW_SIZE,
+    ),
+    recentSuccessfulDurationsMs: [...(existing.recentSuccessfulDurationsMs ?? [])].slice(
+      -MAX_RECENT_SUCCESS_DURATIONS,
+    ),
+  };
+}
+
+function startNewCircuitEpoch(
+  job: PersistedBatchJob,
+  deps: WalmartBatchJobDeps,
+  reason: "manual_resume" | "automatic_cooldown",
+): BatchCircuitEpoch {
+  const previous = normalizeCircuit(job, deps);
+  const startedAt = isoFromMs(nowMs(deps));
+  return {
+    ...makeInitialCircuit(startedAt),
+    circuitEpoch: previous.circuitEpoch + 1,
+    automaticCooldownCount: previous.automaticCooldownCount,
+    manualResumeCount:
+      previous.manualResumeCount + (reason === "manual_resume" ? 1 : 0),
+    concurrencyPromotions: previous.concurrencyPromotions,
+    concurrencyDemotions: previous.concurrencyDemotions,
+  };
+}
+
+function updateCircuitAfterAttempts(
+  job: PersistedBatchJob,
+  attempts: BatchAttemptTiming[],
+  deps: WalmartBatchJobDeps,
+): BatchCircuitEpoch {
+  let circuit = normalizeCircuit(job, deps);
+  for (const attempt of attempts) {
+    const timeout = isTimeoutDiagnostic(attempt.diagnosticCode);
+    const healthy =
+      (attempt.outcome === "success" || attempt.outcome === "no_results") && !timeout;
+    const recoverable = attempt.outcome === "recoverable_failure";
+    const poisoned = Boolean(attempt.tabIdSuffix) && recoverable && timeout;
+    circuit = {
+      ...circuit,
+      recentAttemptOutcomes: [...circuit.recentAttemptOutcomes, attempt.outcome].slice(
+        -RECENT_ATTEMPT_OUTCOME_WINDOW_SIZE,
+      ),
+      attemptsSinceEpochStart: circuit.attemptsSinceEpochStart + 1,
+      consecutiveRecoverableFailures: recoverable
+        ? circuit.consecutiveRecoverableFailures + 1
+        : healthy
+          ? 0
+          : circuit.consecutiveRecoverableFailures,
+      consecutiveTimeouts: timeout ? circuit.consecutiveTimeouts + 1 : healthy ? 0 : circuit.consecutiveTimeouts,
+      recentPoisonedWorkerCount: poisoned
+        ? circuit.recentPoisonedWorkerCount + 1
+        : circuit.recentPoisonedWorkerCount,
+      successfulAttemptsSinceFailure: healthy ? circuit.successfulAttemptsSinceFailure + 1 : 0,
+      consecutiveHealthyFirstPassSuccesses:
+        attempt.searchPass === "first_pass" && healthy && attempt.totalMs <= healthyLatencyMs(deps)
+          ? circuit.consecutiveHealthyFirstPassSuccesses + 1
+          : recoverable || attempt.outcome === "challenge"
+            ? 0
+            : circuit.consecutiveHealthyFirstPassSuccesses,
+      recentSuccessfulDurationsMs: healthy
+        ? [...circuit.recentSuccessfulDurationsMs, attempt.totalMs].slice(
+            -MAX_RECENT_SUCCESS_DURATIONS,
+          )
+        : circuit.recentSuccessfulDurationsMs,
+    };
+  }
+  return circuit;
+}
+
+function appendAttemptTimings(
+  job: PersistedBatchJob,
+  attempts: BatchAttemptTiming[],
+): BatchAttemptTiming[] {
+  const existing = (job as Partial<PersistedBatchJob>).attemptTimings ?? [];
+  return [...existing, ...attempts].slice(-MAX_ATTEMPT_TIMING_RECORDS);
+}
+
+function adaptRecipeConcurrency(
+  job: PersistedBatchJob,
+  attempts: BatchAttemptTiming[],
+  deps: WalmartBatchJobDeps,
+): PersistedBatchJob {
+  if ((job.input.mode ?? "direct") !== "recipe_manifest") {
+    return job;
+  }
+  const hasFailure = attempts.some(
+    (attempt) => attempt.outcome === "recoverable_failure" || attempt.outcome === "challenge",
   );
+  const retryPass = job.searchPass === "retry_pass" || attempts.some((attempt) => attempt.searchPass === "retry_pass");
+  let nextConcurrency = Math.max(1, Math.min(job.searchConcurrency, MAX_RECIPE_SEARCH_CONCURRENCY));
+  let circuit = normalizeCircuit(job, deps);
+  let concurrencyMode: PersistedBatchJob["concurrencyMode"] = job.concurrencyMode;
+
+  if (hasFailure || retryPass || job.concurrencyMode === "degraded_recovery" || job.concurrencyMode === "challenge_recovery") {
+    if (nextConcurrency > 1) {
+      circuit = { ...circuit, concurrencyDemotions: circuit.concurrencyDemotions + 1 };
+    }
+    nextConcurrency = 1;
+    concurrencyMode = retryPass ? "degraded_recovery" : job.concurrencyMode;
+  } else if (
+    job.searchPass === "first_pass" &&
+    circuit.consecutiveHealthyFirstPassSuccesses >= HEALTHY_FIRST_PASS_PROMOTION_COUNT &&
+    median(circuit.recentSuccessfulDurationsMs) <= healthyLatencyMs(deps)
+  ) {
+    if (nextConcurrency < MAX_RECIPE_SEARCH_CONCURRENCY) {
+      circuit = { ...circuit, concurrencyPromotions: circuit.concurrencyPromotions + 1 };
+    }
+    nextConcurrency = MAX_RECIPE_SEARCH_CONCURRENCY;
+    concurrencyMode = "recipe_conservative";
+  }
+
+  return {
+    ...job,
+    circuit,
+    searchConcurrency: nextConcurrency,
+    concurrencyMode,
+  };
+}
+
+function degradedCircuitDecision(job: PersistedBatchJob): "none" | "cooldown" | "manual_pause" {
+  if (job.pendingRequestIds.length === 0 && normalizedRetryRequestIds(job).length === 0) {
+    return "none";
+  }
+  const circuit = job.circuit;
+  if (
+    circuit.manualResumeCount > 0 &&
+    circuit.attemptsSinceEpochStart < MIN_MANUAL_RESUME_ATTEMPTS_BEFORE_CIRCUIT
+  ) {
+    return "none";
+  }
+  const recentRecoverableFailures = circuit.recentAttemptOutcomes.filter(
+    (outcome) => outcome === "recoverable_failure",
+  ).length;
+  const tripped =
+    recentRecoverableFailures >= RECOVERABLE_FAILURE_CIRCUIT_THRESHOLD ||
+    circuit.consecutiveTimeouts >= WAVE_TIMEOUT_CIRCUIT_THRESHOLD ||
+    circuit.recentPoisonedWorkerCount >= POISONED_TAB_CIRCUIT_THRESHOLD;
+  if (!tripped) {
+    return "none";
+  }
+  return circuit.automaticCooldownCount <= 0 ? "cooldown" : "manual_pause";
+}
+
+function enterTimedCooldown(
+  job: PersistedBatchJob,
+  deps: WalmartBatchJobDeps,
+  updatedAt: string,
+): PersistedBatchJob {
+  const circuit = normalizeCircuit(job, deps);
+  return {
+    ...job,
+    status: "cooling_down",
+    activeWaveLeaseId: null,
+    activeWaveStartedAt: null,
+    activeWaveGeneration: null,
+    activeRequests: [],
+    workerTabIds: [],
+    pausedReason: null,
+    searchConcurrency: 1,
+    concurrencyMode: "degraded_recovery",
+    nextWaveEligibleAt: null,
+    circuit: {
+      ...circuit,
+      automaticCooldownCount: circuit.automaticCooldownCount + 1,
+      cooldownUntil: isoFromMs(nowMs(deps) + (deps.degradedCooldownMs ?? DEFAULT_DEGRADED_COOLDOWN_MS)),
+    },
+    diagnosticCode: "BATCH_DEGRADED_COOLDOWN",
+    updatedAt,
+  };
+}
+
+function normalizeQueuesForClaim(job: PersistedBatchJob): PersistedBatchJob {
+  const retryRequestIds = normalizedRetryRequestIds(job);
+  const retryIdSet = new Set(retryRequestIds);
+  const pendingRequestIds = job.pendingRequestIds.filter((requestId) => !retryIdSet.has(requestId));
+  return {
+    ...job,
+    retryRequestIds,
+    pendingRequestIds,
+    searchPass: pendingRequestIds.length > 0 ? "first_pass" : "retry_pass",
+    circuit: (job as Partial<PersistedBatchJob>).circuit ?? makeInitialCircuit(job.startedAt),
+    attemptTimings: (job as Partial<PersistedBatchJob>).attemptTimings ?? [],
+  };
+}
+
+function normalizedRetryRequestIds(job: PersistedBatchJob): string[] {
+  return uniqueRequestIds((job as Partial<PersistedBatchJob>).retryRequestIds ?? []);
+}
+
+function passForNextClaim(job: PersistedBatchJob): BatchSearchPass {
+  return job.pendingRequestIds.length > 0 ? "first_pass" : "retry_pass";
+}
+
+function eligibleRequestIdsForPass(
+  job: PersistedBatchJob,
+  searchPass: BatchSearchPass,
+  deps: WalmartBatchJobDeps,
+): string[] {
+  const requestIds = searchPass === "first_pass" ? job.pendingRequestIds : normalizedRetryRequestIds(job);
+  if (searchPass === "first_pass") {
+    return requestIds;
+  }
+  const now = nowMs(deps);
+  return requestIds.filter((requestId) => {
+    const eligibleAt = Date.parse(requestAttemptState(job, requestId).nextEligibleAt ?? "");
+    return !Number.isFinite(eligibleAt) || eligibleAt <= now;
+  });
+}
+
+function makeCacheKey(
+  request: BatchSearchWalmartRequest,
+  store: WalmartStoreSnapshot | null,
+  fulfillmentMode: RetailerContext["fulfillmentMode"] | "unknown",
+  schemaVersion: string,
+): BatchSearchSessionCacheKey {
+  return {
+    query: request.query,
+    store,
+    fulfillmentMode,
+    preferredPackageText: request.preferredPackageText ?? "",
+    schemaVersion,
+  };
+}
+
+function isTimeoutDiagnostic(diagnosticCode: string | null): boolean {
+  return Boolean(diagnosticCode && /TIMEOUT/i.test(diagnosticCode));
+}
+
+function healthyLatencyMs(deps: WalmartBatchJobDeps): number {
+  return deps.healthyRequestLatencyMs ?? DEFAULT_HEALTHY_REQUEST_LATENCY_MS;
+}
+
+function slowRecipeSearchDelayMs(deps: WalmartBatchJobDeps): number {
+  return deps.slowRecipeSearchDelayMs ?? deps.recipeSearchDelayMs ?? DEFAULT_SLOW_RECIPE_SEARCH_DELAY_MS;
+}
+
+function recipePacingDelayMs(job: PersistedBatchJob, deps: WalmartBatchJobDeps): number {
+  if ((job.input.mode ?? "direct") !== "recipe_manifest") {
+    return 0;
+  }
+  if (job.searchPass === "retry_pass" || normalizedRetryRequestIds(job).length > 0 && job.pendingRequestIds.length === 0) {
+    return deps.retryRecipeSearchDelayMs ?? DEFAULT_RETRY_RECIPE_SEARCH_DELAY_MS;
+  }
+  const circuit = normalizeCircuit(job, deps);
+  if (
+    job.concurrencyMode === "degraded_recovery" &&
+    circuit.attemptsSinceEpochStart <= 2
+  ) {
+    return deps.resumeRecipeSearchDelayMs ?? DEFAULT_RESUME_RECIPE_SEARCH_DELAY_MS;
+  }
+  if (job.searchConcurrency > 1 && circuit.consecutiveHealthyFirstPassSuccesses >= HEALTHY_FIRST_PASS_PROMOTION_COUNT) {
+    return deps.healthyRecipeSearchDelayMs ?? DEFAULT_HEALTHY_RECIPE_SEARCH_DELAY_MS;
+  }
+  return slowRecipeSearchDelayMs(deps);
+}
+
+function cooldownRemainingMs(job: PersistedBatchJob, deps: WalmartBatchJobDeps): number {
+  if (job.status !== "cooling_down") {
+    return 0;
+  }
+  const cooldownUntil = Date.parse(job.circuit?.cooldownUntil ?? "");
+  return Number.isFinite(cooldownUntil) ? Math.max(0, cooldownUntil - nowMs(deps)) : 0;
+}
+
+function approxEtaMs(job: PersistedBatchJob): number | null {
+  const circuit = (job as Partial<PersistedBatchJob>).circuit;
+  const samples = circuit?.recentSuccessfulDurationsMs ?? [];
+  if (samples.length < ETA_SAMPLE_COUNT) {
+    return null;
+  }
+  const remaining = job.pendingRequestIds.length + normalizedRetryRequestIds(job).length;
+  if (remaining <= 0) {
+    return null;
+  }
+  const medianMs = median(samples);
+  const concurrency = Math.max(1, job.searchPass === "retry_pass" ? 1 : job.searchConcurrency);
+  return Math.max(0, Math.ceil((remaining * medianMs) / concurrency));
+}
+
+function median(values: number[]): number {
+  const finite = values.filter((value) => Number.isFinite(value)).sort((left, right) => left - right);
+  if (finite.length === 0) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const middle = Math.floor(finite.length / 2);
+  return finite.length % 2 === 0
+    ? ((finite[middle - 1] ?? 0) + (finite[middle] ?? 0)) / 2
+    : finite[middle] ?? 0;
 }
 
 function uniqueRequestIds(requestIds: string[]): string[] {
   return requestIds.filter((requestId, index, all) => all.indexOf(requestId) === index);
 }
 
-function eligiblePendingRequestIds(job: PersistedBatchJob, deps: WalmartBatchJobDeps): string[] {
-  const now = nowMs(deps);
-  return job.pendingRequestIds.filter((requestId) => {
-    const eligibleAt = Date.parse(requestAttemptState(job, requestId).nextEligibleAt ?? "");
-    return !Number.isFinite(eligibleAt) || eligibleAt <= now;
-  });
-}
-
 function nextActionDelayMsForJob(job: PersistedBatchJob, deps: WalmartBatchJobDeps): number {
-  if (isTerminalStatus(job.status) || isPausedStatus(job.status) || job.pendingRequestIds.length === 0) {
+  if (isTerminalStatus(job.status) || isPausedStatus(job.status)) {
+    return 0;
+  }
+  if (job.status === "cooling_down") {
+    return cooldownRemainingMs(job, deps);
+  }
+  const hasAnyQueued = job.pendingRequestIds.length > 0 || normalizedRetryRequestIds(job).length > 0;
+  if (!hasAnyQueued) {
     return 0;
   }
   const now = nowMs(deps);
   const globalEligibleAt = Date.parse(job.nextWaveEligibleAt ?? "");
   const globalDelay = Number.isFinite(globalEligibleAt) ? Math.max(0, globalEligibleAt - now) : 0;
-  const hasEligiblePending = eligiblePendingRequestIds(
-    { ...job, nextWaveEligibleAt: null },
-    deps,
-  ).length > 0;
-  if (hasEligiblePending) {
+  const activeSearchPass = passForNextClaim(job);
+  if (activeSearchPass === "first_pass") {
+    return globalDelay;
+  }
+  const hasEligibleRetry = eligibleRequestIdsForPass(job, "retry_pass", deps).length > 0;
+  if (hasEligibleRetry) {
     return globalDelay;
   }
   const nextRequestEligibleAt = job.pendingRequestIds
+    .length > 0
+    ? null
+    : normalizedRetryRequestIds(job)
     .map((requestId) => Date.parse(requestAttemptState(job, requestId).nextEligibleAt ?? ""))
     .filter(Number.isFinite)
     .sort((left, right) => left - right)[0];
@@ -1779,9 +2302,7 @@ function nextActionDelayMsForJob(job: PersistedBatchJob, deps: WalmartBatchJobDe
 }
 
 function retryingCount(job: PersistedBatchJob): number {
-  return job.pendingRequestIds.filter(
-    (requestId) => requestAttemptState(job, requestId).totalAttempts > 0,
-  ).length;
+  return normalizedRetryRequestIds(job).length;
 }
 
 function resumeContextMatchesExpectedStore(
@@ -1808,13 +2329,54 @@ function customerMessageForJob(job: PersistedBatchJob): string | null {
   if (job.status === "human_verification_required") {
     return "Walmart is asking for a quick human verification. Finish it in the Walmart tab, then use Resume after verification. No cart changes were made.";
   }
+  if (job.status === "cooling_down") {
+    return "Walmart pages are loading slowly. SmartCart saved your progress and will continue carefully soon.";
+  }
   if (job.status === "degraded_pause") {
-    return "Walmart search slowed down, so SmartCart paused before retrying. You can resume the saved search after a short break. No cart changes were made.";
+    return "Walmart is still having trouble loading repeated searches. Your completed ingredients are saved. Resume later or cancel. Nothing was changed.";
   }
   if (job.diagnosticCode === "BATCH_RETRY_BACKOFF_PENDING") {
-    return "SmartCart is waiting a moment before retrying Walmart search in a fresh tab.";
+    return "SmartCart is waiting a moment before retrying a few ingredients.";
   }
   return null;
+}
+
+function customerPhaseForJob(job: PersistedBatchJob): BatchJobSnapshot["customerPhase"] {
+  if (job.status === "cooling_down") {
+    return "cooling_down";
+  }
+  if (job.status === "human_verification_required" || job.status === "degraded_pause") {
+    return "paused";
+  }
+  if (isTerminalStatus(job.status)) {
+    return "optimizing";
+  }
+  return passForNextClaim(job) === "retry_pass" ? "retrying" : "first_pass";
+}
+
+function currentItemLabel(job: PersistedBatchJob): string | null {
+  const activeRequest = job.activeRequests[0];
+  const requestId =
+    activeRequest?.requestId ??
+    job.pendingRequestIds[0] ??
+    normalizedRetryRequestIds(job)[0] ??
+    null;
+  if (!requestId) {
+    return null;
+  }
+  try {
+    const request = requestById(job, requestId);
+    return request.ingredient || request.query || null;
+  } catch {
+    return null;
+  }
+}
+
+function recoveredRetryCount(job: PersistedBatchJob): number {
+  return job.results.filter((result) => {
+    const attempt = requestAttemptState(job, result.requestId);
+    return attempt.totalAttempts > 1 && isCompletedResult(result);
+  }).length;
 }
 
 async function readContextOrNull(deps: WalmartBatchJobDeps): Promise<RetailerContext | null> {
@@ -1901,6 +2463,8 @@ function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJob
     ? ordered.length - completed
     : job.results.filter((result) => !isCompletedResult(result)).length;
   const progress = deriveBatchProgress(job);
+  const retryQueueSize = retryingCount(job);
+  const circuit = normalizeCircuit(job, deps);
   return {
     ok: true,
     jobId: job.jobId,
@@ -1930,7 +2494,9 @@ function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJob
     recoverableFailedCount: job.recoverableFailedRequestIds.length,
     terminalFailedCount: job.terminalFailedRequestIds.length,
     challengedRequestCount: job.challengedRequestIds.length,
-    retryingCount: retryingCount(job),
+    retryingCount: retryQueueSize,
+    retryQueueSize,
+    recoveredRetryCount: recoveredRetryCount(job),
     resumeCount: job.resumeCount,
     pausedReason: job.pausedReason,
     nextActionDelayMs: nextActionDelayMsForJob(job, deps),
@@ -1942,6 +2508,17 @@ function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJob
     currentBatchSize: progress.currentBatchSize,
     currentBatchCompleted: progress.currentBatchCompleted,
     customerMessage: customerMessageForJob(job),
+    customerPhase: customerPhaseForJob(job),
+    currentItemLabel: currentItemLabel(job),
+    remainingCount: Math.max(0, job.pendingRequestIds.length + retryQueueSize),
+    cooldownRemainingMs: cooldownRemainingMs(job, deps),
+    approxEtaMs: approxEtaMs(job),
+    searchPass: job.searchPass ?? passForNextClaim(job),
+    circuitEpoch: circuit.circuitEpoch,
+    automaticCooldownCount: circuit.automaticCooldownCount,
+    manualResumeCount: circuit.manualResumeCount,
+    concurrencyPromotions: circuit.concurrencyPromotions,
+    concurrencyDemotions: circuit.concurrencyDemotions,
     humanVerification: job.humanVerification,
     cancellationRequested: job.cancellationRequested,
     outputDelivered: job.outputDelivered,
@@ -1955,6 +2532,8 @@ function toSnapshot(job: PersistedBatchJob, deps: WalmartBatchJobDeps): BatchJob
 
 function phaseForStatus(status: BatchJobStatus): BatchJobSnapshot["phase"] {
   switch (status) {
+    case "cooling_down":
+      return "COOLING_DOWN";
     case "complete":
       return "OPTIMIZING_CART";
     case "partial":
@@ -1983,7 +2562,7 @@ function requestById(job: PersistedBatchJob, requestId: string): BatchSearchWalm
 }
 
 function isActiveStatus(status: BatchJobStatus): boolean {
-  return status === "running" || status === "canceling";
+  return status === "running" || status === "cooling_down" || status === "canceling";
 }
 
 function isPausedStatus(status: BatchJobStatus): boolean {

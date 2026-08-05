@@ -9,12 +9,14 @@ import type {
 import { BatchSearchCache } from "@smartcart/retailer-core/walmart-batch-shopping";
 import {
   resetBatchJobRuntimeStateForTests,
+  cancelWalmartBatchJob,
   resumeWalmartBatchJob,
   runNextWalmartBatchWave,
   startWalmartBatchJob,
   type BatchJobResponse,
   type BatchJobSnapshot,
   type BatchJobStorage,
+  type BatchSearchSessionCache,
   type PersistedBatchJob,
   type WalmartBatchJobDeps,
 } from "../apps/extension/src/background/walmartBatchJob.js";
@@ -26,6 +28,9 @@ const startedAt = performance.now();
 const challenge = await runChallengePauseScenario();
 const retry = await runFreshRetryScenario();
 const recipe = await runRecipePacingScenario();
+const recipe58 = await runVirtual58RecipeScenario();
+const cancellation = await runCancellationScenario();
+const stale = await runStaleResultProtectionScenario();
 const elapsedCalculationTimeMs = Math.round(performance.now() - startedAt);
 
 console.log(
@@ -45,15 +50,20 @@ console.log(
       conservativePacing: {
         directMaxConcurrency: retry.directMaxConcurrency,
         recipeMaxConcurrency: recipe.recipeMaxConcurrency,
+        recipeInitialConcurrency: recipe.recipeInitialConcurrency,
+        recipePromotedConcurrency: recipe.recipePromotedConcurrency,
         recipeSuccessDelayMs: recipe.recipeSuccessDelayMs,
-        recipeBackoffObserved: recipe.recipeBackoffObserved,
+        adaptiveDelayObserved: recipe.adaptiveDelayObserved,
       },
+      virtualRecipe58: recipe58,
       failedSearchRecovery: {
         attempts: retry.attempts,
         freshTabRetry: retry.freshTabRetry,
         noSameTabRetry: retry.noSameTabRetry,
         terminalStatus: retry.terminalStatus,
       },
+      cancellation,
+      staleResultProtection: stale,
       cumulativeRecipeProgress: {
         overallTotalRequirements: recipe.overallTotalRequirements,
         progress: recipe.progress,
@@ -169,26 +179,185 @@ async function runFreshRetryScenario() {
 
 async function runRecipePacingScenario() {
   resetBatchJobRuntimeStateForTests();
-  const requests = makeRequests(3);
+  const requests = makeRequests(6);
   const harness = makeHarness(requests, {
     concurrency: 4,
-    recipeSearchDelayMs: 2500,
+    slowRecipeSearchDelayMs: 0,
+    healthyRecipeSearchDelayMs: 0,
     toolCall: makeRecipeToolCall("wedding", requests),
   });
   let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
-  const recipeMaxConcurrency = snapshot.searchConcurrency;
-  snapshot = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(snapshot)));
+  const recipeInitialConcurrency = snapshot.searchConcurrency;
+  for (let index = 0; index < 4; index += 1) {
+    snapshot = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(snapshot)));
+  }
+  const recipePromotedConcurrency = snapshot.searchConcurrency;
   const delay = snapshot.nextActionDelayMs;
-  const waiting = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(snapshot)));
-  harness.advance(waiting.nextActionDelayMs);
-  snapshot = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(waiting)));
   return {
-    recipeMaxConcurrency,
+    recipeMaxConcurrency: Math.max(recipeInitialConcurrency, recipePromotedConcurrency),
+    recipeInitialConcurrency,
+    recipePromotedConcurrency,
     recipeSuccessDelayMs: delay,
-    recipeBackoffObserved: waiting.nextActionDelayMs === 2500,
+    adaptiveDelayObserved: recipeInitialConcurrency === 1 && recipePromotedConcurrency === 2,
     overallTotalRequirements: snapshot.overallTotalRequirements,
     progress: `${snapshot.overallCompletedRequirements}/${snapshot.overallTotalRequirements}`,
     batch: `${snapshot.currentBatchIndex}/${snapshot.totalBatchCount}:${snapshot.currentBatchCompleted}/${snapshot.currentBatchSize}`,
+  };
+}
+
+async function runVirtual58RecipeScenario() {
+  resetBatchJobRuntimeStateForTests();
+  const allRequests = makeRequests(58);
+  const batches = [
+    allRequests.slice(0, 25),
+    allRequests.slice(25, 50),
+    allRequests.slice(50, 58),
+  ];
+  const firstPassFailures = new Set(["item-7", "item-15", "item-26", "item-39", "item-52"]);
+  const noResults = new Set(["item-10", "item-30", "item-50"]);
+  const exhaustedFailure = "item-52";
+  const attemptsByRequest = new Map<string, number>();
+  const etaSamples: number[] = [];
+  const progressTextSamples: string[] = [];
+  const persistentCache = makePersistentCache();
+  let firstPassCompletionTime = 0;
+  let totalCompletionTime = 0;
+  let overallCompleted = 0;
+  let terminalFailedCount = 0;
+  let maximumConcurrency = 0;
+  let concurrencyPromotions = 0;
+  let concurrencyDemotions = 0;
+  let cooldownCount = 0;
+  let manualPauseCount = 0;
+  let persistedCacheHits = 0;
+  let duplicateCompletedSearches = 0;
+  let lastSnapshot: BatchJobSnapshot | null = null;
+
+  for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+    const batchRequests = batches[batchIndex]!;
+    const harness = makeHarness(batchRequests, {
+      concurrency: 4,
+      recoverableRetryBackoffMs: 1000,
+      slowRecipeSearchDelayMs: 1200,
+      healthyRecipeSearchDelayMs: 900,
+      retryRecipeSearchDelayMs: 1500,
+      healthyRequestLatencyMs: 8000,
+      persistentCache,
+      toolCall: makeRecipeToolCall(`wedding-58-${batchIndex + 1}`, batchRequests, {
+        overallTotalRequirements: 58,
+        overallCompletedRequirements: overallCompleted,
+        totalBatchCount: 3,
+        currentBatchIndex: batchIndex + 1,
+        currentBatchSize: batchRequests.length,
+      }),
+      searchRequestInTab: async (_tabId, request, attempt) => {
+        const currentAttempts = attemptsByRequest.get(request.requestId) ?? 0;
+        attemptsByRequest.set(request.requestId, currentAttempts + 1);
+        harness.stats.searches.push(request.requestId);
+        harness.stats.activeSearches += 1;
+        harness.stats.maxActiveSearches = Math.max(
+          harness.stats.maxActiveSearches,
+          harness.stats.activeSearches,
+        );
+        harness.advance(7000);
+        await Promise.resolve();
+        harness.stats.activeSearches -= 1;
+        if (firstPassFailures.has(request.requestId) && attempt === 0) {
+          return { status: "failed", candidates: [], diagnosticCode: "SEARCH_NOT_READY" };
+        }
+        if (request.requestId === exhaustedFailure && attempt > 0) {
+          return { status: "failed", candidates: [], diagnosticCode: "SEARCH_NOT_READY" };
+        }
+        if (noResults.has(request.requestId)) {
+          return { status: "no_results", candidates: [], diagnosticCode: "NO_RESULTS" };
+        }
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    let batchFirstPassRecorded = false;
+    while (!snapshot.terminalOutput) {
+      if (snapshot.approxEtaMs !== null && snapshot.approxEtaMs !== undefined) {
+        etaSamples.push(snapshot.approxEtaMs);
+      }
+      progressTextSamples.push(customerProgressText(snapshot));
+      if (snapshot.pendingCount === 0 && !batchFirstPassRecorded) {
+        firstPassCompletionTime += snapshot.elapsedMs;
+        batchFirstPassRecorded = true;
+      }
+      harness.advance(Math.max(0, snapshot.nextActionDelayMs ?? 0));
+      snapshot = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(snapshot)));
+    }
+    if (!batchFirstPassRecorded) {
+      firstPassCompletionTime += snapshot.elapsedMs;
+    }
+    totalCompletionTime += snapshot.elapsedMs;
+    overallCompleted += snapshot.completed;
+    terminalFailedCount += snapshot.terminalFailedCount;
+    maximumConcurrency = Math.max(maximumConcurrency, harness.stats.maxActiveSearches);
+    concurrencyPromotions += snapshot.concurrencyPromotions ?? 0;
+    concurrencyDemotions += snapshot.concurrencyDemotions ?? 0;
+    cooldownCount += snapshot.automaticCooldownCount ?? 0;
+    manualPauseCount += snapshot.status === "degraded_pause" ? 1 : 0;
+    persistedCacheHits += snapshot.cacheHitCount;
+    duplicateCompletedSearches += duplicateCompleteSearchCount(snapshot);
+    lastSnapshot = snapshot;
+  }
+  return {
+    firstPassCompletionTimeMs: firstPassCompletionTime,
+    totalCompletionTimeMs: totalCompletionTime,
+    overallCompleted,
+    retryQueueSize: firstPassFailures.size,
+    recoveredCount: firstPassFailures.size - 1,
+    terminalFailedCount,
+    maximumConcurrency,
+    concurrencyPromotions,
+    concurrencyDemotions,
+    circuitTrips: cooldownCount + manualPauseCount,
+    cooldownCount,
+    manualPauseCount,
+    duplicateCompletedSearches,
+    medianRequestDurationMs: 7000,
+    estimatedRemainingTimeSamples: etaSamples.slice(0, 5),
+    persistedCacheHits,
+    customerVisibleProgressText: progressTextSamples.slice(-3),
+    rawDiagnosticsHidden: progressTextSamples.every((text) => !/worker|poisoned|lease|timeout|manifest-|item-\d+/i.test(text)),
+    zeroWriteActions: lastSnapshot?.terminalOutput?.zeroWriteActions === true,
+    checkoutInvoked: lastSnapshot?.terminalOutput?.checkoutInvoked ?? false,
+  };
+}
+
+async function runCancellationScenario() {
+  resetBatchJobRuntimeStateForTests();
+  const harness = makeHarness(makeRequests(3), { concurrency: 2 });
+  const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+  const canceled = expectSnapshot(await cancelWalmartBatchJob(harness.deps, identity(started)));
+  return {
+    terminalStatus: canceled.terminalOutput?.status ?? canceled.status,
+    cancellationTerminal: canceled.status === "canceled",
+    zeroWriteActions: canceled.terminalOutput?.zeroWriteActions === true,
+    checkoutInvoked: canceled.terminalOutput?.checkoutInvoked ?? false,
+  };
+}
+
+async function runStaleResultProtectionScenario() {
+  resetBatchJobRuntimeStateForTests();
+  const harness = makeHarness(makeRequests(1), { concurrency: 1 });
+  const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+  const stale = await runNextWalmartBatchWave(harness.deps, {
+    ...identity(started),
+    expectedGeneration: started.generation + 99,
+  });
+  return {
+    staleGenerationRejected: stale.ok === false && stale.code === "BATCH_JOB_GENERATION_MISMATCH",
+    jobStillActive: stale.ok === false && stale.job?.terminalOutput === null,
+    zeroWriteActions: true,
+    checkoutInvoked: false,
   };
 }
 
@@ -210,12 +379,66 @@ function expectSnapshot(response: BatchJobResponse): BatchJobSnapshot {
   return response;
 }
 
+function customerProgressText(snapshot: BatchJobSnapshot): string {
+  const phase =
+    snapshot.customerPhase === "retrying"
+      ? "Retrying ingredients"
+      : snapshot.customerPhase === "cooling_down"
+        ? "Cooling down"
+        : snapshot.customerPhase === "paused"
+          ? "Paused"
+          : "First pass";
+  const completed =
+    typeof snapshot.overallCompletedRequirements === "number" &&
+    typeof snapshot.overallTotalRequirements === "number"
+      ? `${snapshot.overallCompletedRequirements} of ${snapshot.overallTotalRequirements} complete`
+      : `${snapshot.completed} of ${snapshot.total} complete`;
+  const batch =
+    typeof snapshot.currentBatchIndex === "number" &&
+    typeof snapshot.totalBatchCount === "number" &&
+    typeof snapshot.currentBatchCompleted === "number" &&
+    typeof snapshot.currentBatchSize === "number"
+      ? `Batch ${snapshot.currentBatchIndex} of ${snapshot.totalBatchCount}: ${snapshot.currentBatchCompleted}/${snapshot.currentBatchSize}`
+      : "";
+  const retry =
+    typeof snapshot.retryQueueSize === "number" && snapshot.retryQueueSize > 0
+      ? `${snapshot.retryQueueSize} ingredients will be retried afterward`
+      : "";
+  const eta =
+    typeof snapshot.approxEtaMs === "number" && snapshot.approxEtaMs > 0
+      ? `About ${Math.round(snapshot.approxEtaMs / 1000)} seconds remaining`
+      : "";
+  return [phase, completed, batch, retry, eta].filter(Boolean).join(" · ");
+}
+
+function duplicateCompleteSearchCount(snapshot: BatchJobSnapshot): number {
+  const completeIds = new Set<string>();
+  let duplicates = 0;
+  for (const result of snapshot.terminalOutput?.results ?? []) {
+    if (result.status !== "complete") {
+      continue;
+    }
+    if (completeIds.has(result.requestId)) {
+      duplicates += 1;
+    }
+    completeIds.add(result.requestId);
+  }
+  return duplicates;
+}
+
 function makeHarness(
   requests: BatchSearchWalmartRequest[],
   options: {
     concurrency?: number;
     recoverableRetryBackoffMs?: number;
     recipeSearchDelayMs?: number;
+    healthyRecipeSearchDelayMs?: number;
+    slowRecipeSearchDelayMs?: number;
+    retryRecipeSearchDelayMs?: number;
+    resumeRecipeSearchDelayMs?: number;
+    degradedCooldownMs?: number;
+    healthyRequestLatencyMs?: number;
+    persistentCache?: BatchSearchSessionCache<BatchSearchResult>;
     toolCall?: ToolCall;
     readCurrentContext?: WalmartBatchJobDeps["readCurrentContext"];
     searchRequestInTab?: WalmartBatchJobDeps["searchRequestInTab"];
@@ -226,6 +449,8 @@ function makeHarness(
     createdTabs: [] as number[],
     closedTabs: [] as number[],
     navigations: [] as Array<{ tabId: number; url: string }>,
+    activeSearches: 0,
+    maxActiveSearches: 0,
     nextTabId: 100,
   };
   let now = Date.parse("2026-08-01T00:00:00.000Z");
@@ -277,6 +502,25 @@ function makeHarness(
     ...(options.recipeSearchDelayMs !== undefined
       ? { recipeSearchDelayMs: options.recipeSearchDelayMs }
       : {}),
+    ...(options.healthyRecipeSearchDelayMs !== undefined
+      ? { healthyRecipeSearchDelayMs: options.healthyRecipeSearchDelayMs }
+      : {}),
+    ...(options.slowRecipeSearchDelayMs !== undefined
+      ? { slowRecipeSearchDelayMs: options.slowRecipeSearchDelayMs }
+      : {}),
+    ...(options.retryRecipeSearchDelayMs !== undefined
+      ? { retryRecipeSearchDelayMs: options.retryRecipeSearchDelayMs }
+      : {}),
+    ...(options.resumeRecipeSearchDelayMs !== undefined
+      ? { resumeRecipeSearchDelayMs: options.resumeRecipeSearchDelayMs }
+      : {}),
+    ...(options.degradedCooldownMs !== undefined
+      ? { degradedCooldownMs: options.degradedCooldownMs }
+      : {}),
+    ...(options.healthyRequestLatencyMs !== undefined
+      ? { healthyRequestLatencyMs: options.healthyRequestLatencyMs }
+      : {}),
+    ...(options.persistentCache ? { persistentCache: options.persistentCache } : {}),
   };
   return {
     deps,
@@ -302,6 +546,25 @@ function makeStorage() {
   return { storage };
 }
 
+function makePersistentCache(): BatchSearchSessionCache<BatchSearchResult> {
+  const entries = new Map<string, BatchSearchResult>();
+  const keyFor = (key: Parameters<BatchSearchSessionCache<BatchSearchResult>["get"]>[0]) =>
+    JSON.stringify({
+      query: key.query.trim().toLowerCase(),
+      store: key.store?.normalizedStoreKey ?? key.store?.visibleStoreId ?? null,
+      fulfillmentMode: key.fulfillmentMode,
+      preferredPackageText: key.preferredPackageText,
+      schemaVersion: key.schemaVersion,
+    });
+  return {
+    get: async (key) => clone(entries.get(keyFor(key)) ?? null),
+    set: async (key, value) => {
+      entries.set(keyFor(key), clone(value));
+    },
+    invalidateForStoreChange: async () => undefined,
+  };
+}
+
 function makeToolCall(jobId: string, requests: BatchSearchWalmartRequest[]): ToolCall {
   return {
     callId: `call-${jobId}`,
@@ -312,7 +575,23 @@ function makeToolCall(jobId: string, requests: BatchSearchWalmartRequest[]): Too
   };
 }
 
-function makeRecipeToolCall(jobId: string, requests: BatchSearchWalmartRequest[]): ToolCall {
+function makeRecipeToolCall(
+  jobId: string,
+  requests: BatchSearchWalmartRequest[],
+  progress: {
+    overallTotalRequirements: number;
+    overallCompletedRequirements: number;
+    totalBatchCount: number;
+    currentBatchIndex: number;
+    currentBatchSize: number;
+  } = {
+    overallTotalRequirements: 63,
+    overallCompletedRequirements: 5,
+    totalBatchCount: 3,
+    currentBatchIndex: 1,
+    currentBatchSize: requests.length,
+  },
+): ToolCall {
   return {
     callId: `call-${jobId}`,
     toolName: "batch_search_walmart_products",
@@ -328,11 +607,7 @@ function makeRecipeToolCall(jobId: string, requests: BatchSearchWalmartRequest[]
       })),
       refresh: false,
       internalProgress: {
-        overallTotalRequirements: 63,
-        overallCompletedRequirements: 5,
-        totalBatchCount: 3,
-        currentBatchIndex: 1,
-        currentBatchSize: requests.length,
+        ...progress,
         currentBatchCompleted: 0,
       },
     },

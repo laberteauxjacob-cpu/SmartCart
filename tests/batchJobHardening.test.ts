@@ -26,6 +26,7 @@ import {
   type BatchJobResponse,
   type BatchJobSnapshot,
   type BatchJobStorage,
+  type BatchSearchSessionCache,
   type PersistedBatchJob,
   type WalmartBatchJobDeps,
 } from "../apps/extension/src/background/walmartBatchJob.js";
@@ -124,7 +125,7 @@ describe("persistent Walmart batch job runner", () => {
     expect(expectStored(harness.storage.peek()).status).toBe("canceled");
   });
 
-  it("closes timed-out tabs and pauses degraded recovery before reusing them", async () => {
+  it("closes timed-out tabs, defers retry, and cools down only after current instability", async () => {
     const never = new Promise<BatchSearchTabResult>(() => undefined);
     const harness = makeHarness(makeRequests(2), {
       concurrency: 1,
@@ -147,7 +148,8 @@ describe("persistent Walmart batch job runner", () => {
     const poisonedTab = harness.stats.createdTabs[0];
     expect(snapshot.poisonedWorkerTabCount).toBe(1);
     expect(harness.stats.closedTabs).toContain(poisonedTab);
-    expect(snapshot.pendingCount).toBe(2);
+    expect(snapshot.pendingCount).toBe(1);
+    expect(snapshot.retryQueueSize).toBe(1);
     expect(snapshot.terminalOutput).toBeNull();
 
     snapshot = await runWave(harness, snapshot);
@@ -155,8 +157,13 @@ describe("persistent Walmart batch job runner", () => {
     expect(harness.stats.navigations.some((nav) => nav.tabId === poisonedTab && nav.url.includes("item%201"))).toBe(
       false,
     );
-    expect(snapshot.status).toBe("degraded_pause");
-    expect(snapshot.phase).toBe("DEGRADED_PAUSE");
+    expect(snapshot.status).toBe("running");
+    expect(snapshot.pendingCount).toBe(0);
+    expect(snapshot.retryQueueSize).toBe(1);
+
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.status).toBe("cooling_down");
+    expect(snapshot.phase).toBe("COOLING_DOWN");
     expect(snapshot.terminalOutput).toBeNull();
   });
 
@@ -182,7 +189,8 @@ describe("persistent Walmart batch job runner", () => {
 
     expect(snapshot.terminalOutput).toBeNull();
     expect(snapshot.completed).toBe(1);
-    expect(snapshot.pendingCount).toBe(2);
+    expect(snapshot.pendingCount).toBe(1);
+    expect(snapshot.retryQueueSize).toBe(1);
     expect(harness.stats.closedTabs).toEqual([harness.stats.createdTabs[1]]);
 
     deferred.forEach((entry, index) =>
@@ -450,13 +458,15 @@ describe("persistent Walmart batch job runner", () => {
 
     expect(snapshot.completed).toBe(1);
     expect(snapshot.retryingCount).toBe(1);
-    expect(snapshot.pendingCount).toBe(1);
+    expect(snapshot.pendingCount).toBe(0);
+    expect(snapshot.retryQueueSize).toBe(1);
     expect(snapshot.nextActionDelayMs).toBe(5000);
     const firstTab = attempts.find((attempt) => attempt.requestId === "item-0")?.tabId;
 
     harness.advance(4999);
     const waiting = expectSnapshot(await runNextWalmartBatchWave(harness.deps, identity(snapshot)));
-    expect(waiting.pendingCount).toBe(1);
+    expect(waiting.pendingCount).toBe(0);
+    expect(waiting.retryQueueSize).toBe(1);
     expect(waiting.nextActionDelayMs).toBe(1);
     expect(attempts.filter((attempt) => attempt.requestId === "item-0")).toHaveLength(1);
 
@@ -522,6 +532,258 @@ describe("persistent Walmart batch job runner", () => {
     expect(snapshot.overallCompletedRequirements).toBe(7);
     expect(harness.stats.maxActiveSearches).toBeLessThanOrEqual(1);
   });
+
+  it("starts recipe search conservatively, promotes after four healthy first-pass searches, and never exceeds two", async () => {
+    const requests = makeRequests(7);
+    const harness = makeHarness(requests, {
+      concurrency: 4,
+      slowRecipeSearchDelayMs: 0,
+      healthyRecipeSearchDelayMs: 0,
+      toolCall: makeRecipeToolCall("wedding", requests),
+      searchRequestInTab: async (_tabId, request) => {
+        harness.stats.searches.push(request.requestId);
+        harness.stats.activeSearches += 1;
+        harness.stats.maxActiveSearches = Math.max(
+          harness.stats.maxActiveSearches,
+          harness.stats.activeSearches,
+        );
+        await delay(1);
+        harness.stats.activeSearches -= 1;
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    expect(snapshot.searchConcurrency).toBe(1);
+    expect(snapshot.customerPhase).toBe("first_pass");
+
+    for (let index = 0; index < 4; index += 1) {
+      snapshot = await runWave(harness, snapshot);
+    }
+    expect(snapshot.searchConcurrency).toBe(2);
+    expect(snapshot.concurrencyPromotions).toBe(1);
+
+    snapshot = await runWave(harness, snapshot);
+    expect(harness.stats.maxActiveSearches).toBe(2);
+    expect(snapshot.searchConcurrency).toBeLessThanOrEqual(2);
+  });
+
+  it("drops recipe concurrency to one after a timeout and keeps retry pass at one", async () => {
+    const requests = makeRequests(7);
+    const harness = makeHarness(requests, {
+      concurrency: 4,
+      recoverableRetryBackoffMs: 0,
+      slowRecipeSearchDelayMs: 0,
+      healthyRecipeSearchDelayMs: 0,
+      retryRecipeSearchDelayMs: 0,
+      toolCall: makeRecipeToolCall("wedding-timeout", requests),
+      searchRequestInTab: async (_tabId, request) => {
+        harness.stats.searches.push(request.requestId);
+        if (request.requestId === "item-4") {
+          return { status: "failed", candidates: [], diagnosticCode: "BATCH_REQUEST_TIMEOUT" };
+        }
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    for (let index = 0; index < 4; index += 1) {
+      snapshot = await runWave(harness, snapshot);
+    }
+    expect(snapshot.searchConcurrency).toBe(2);
+
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.searchConcurrency).toBe(1);
+    expect(snapshot.concurrencyDemotions).toBe(1);
+    expect(snapshot.retryQueueSize).toBe(1);
+
+    while (snapshot.pendingCount > 0) {
+      snapshot = await runWave(harness, snapshot);
+      if (snapshot.pendingCount > 0) {
+        expect(snapshot.searchPass).toBe("first_pass");
+      }
+    }
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.searchPass).toBe("retry_pass");
+    expect(snapshot.searchConcurrency).toBe(1);
+  });
+
+  it("defers first-pass failures into the retry queue and continues later requirements first", async () => {
+    const attempts: string[] = [];
+    const harness = makeHarness(makeRequests(4), {
+      concurrency: 1,
+      recoverableRetryBackoffMs: 0,
+      searchRequestInTab: async (_tabId, request, attempt) => {
+        attempts.push(`${request.requestId}:${attempt}`);
+        harness.stats.searches.push(request.requestId);
+        if (request.requestId === "item-0" && attempt === 0) {
+          return { status: "failed", candidates: [], diagnosticCode: "SEARCH_NOT_READY" };
+        }
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.pendingCount).toBe(3);
+    expect(snapshot.retryQueueSize).toBe(1);
+
+    snapshot = await runWave(harness, snapshot);
+    expect(attempts).toEqual(["item-0:0", "item-1:0"]);
+
+    snapshot = await runWave(harness, snapshot);
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.pendingCount).toBe(0);
+    expect(snapshot.retryQueueSize).toBe(1);
+
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.terminalOutput?.status).toBe("complete");
+    expect(attempts).toEqual(["item-0:0", "item-1:0", "item-2:0", "item-3:0", "item-0:1"]);
+  });
+
+  it("uses rolling health with successes so sparse failures do not trip the breaker", async () => {
+    const failing = new Set(["item-0", "item-4", "item-8"]);
+    const harness = makeHarness(makeRequests(10), {
+      concurrency: 1,
+      recoverableRetryBackoffMs: 0,
+      searchRequestInTab: async (_tabId, request, attempt) => {
+        harness.stats.searches.push(request.requestId);
+        if (attempt === 0 && failing.has(request.requestId)) {
+          return { status: "failed", candidates: [], diagnosticCode: "SEARCH_NOT_READY" };
+        }
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    for (let index = 0; index < 10; index += 1) {
+      snapshot = await runWave(harness, snapshot);
+      expect(snapshot.status).not.toBe("degraded_pause");
+      expect(snapshot.status).not.toBe("cooling_down");
+    }
+    expect(snapshot.retryQueueSize).toBe(3);
+  });
+
+  it("enters timed cooldown on a current burst, then requires manual pause on a second burst", async () => {
+    const harness = makeHarness(makeRequests(8), {
+      concurrency: 1,
+      recoverableRetryBackoffMs: 0,
+      degradedCooldownMs: 10,
+      slowRecipeSearchDelayMs: 0,
+      searchRequestInTab: async (_tabId, request) => {
+        harness.stats.searches.push(request.requestId);
+        return request.requestId.startsWith("item-")
+          ? { status: "failed", candidates: [], diagnosticCode: "BATCH_REQUEST_TIMEOUT" }
+          : {
+              status: "complete",
+              candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+              diagnosticCode: null,
+            };
+      },
+    });
+    let snapshot = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    snapshot = await runWave(harness, snapshot);
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.status).toBe("cooling_down");
+    expect(snapshot.customerPhase).toBe("cooling_down");
+    expect(snapshot.cooldownRemainingMs).toBeGreaterThan(0);
+
+    harness.advance(10);
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.status).toBe("running");
+    expect(snapshot.searchConcurrency).toBe(1);
+
+    snapshot = await runWave(harness, snapshot);
+    snapshot = await runWave(harness, snapshot);
+    expect(snapshot.status).toBe("degraded_pause");
+    expect(snapshot.customerMessage).not.toMatch(/wave|worker|poisoned|lease|timeout/i);
+  });
+
+  it("manual degraded resume resets active health while preserving progress and retry budgets", async () => {
+    const harness = makeHarness(makeRequests(3), {
+      concurrency: 1,
+      searchRequestInTab: async (_tabId, request) => {
+        harness.stats.searches.push(request.requestId);
+        return {
+          status: "complete",
+          candidates: [candidate(`candidate-${request.requestId}`, `${request.query} product`)],
+          diagnosticCode: null,
+        };
+      },
+    });
+    const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    const stored = expectStored(harness.storage.peek());
+    harness.storage.replace({
+      ...stored,
+      status: "degraded_pause",
+      pendingRequestIds: ["item-0", "item-1", "item-2"],
+      retryRequestIds: ["item-2"],
+      pausedReason: "degraded_recovery",
+      poisonedWorkerTabIds: [101, 102],
+      circuit: {
+        circuitEpoch: 3,
+        epochStartedAt: stored.startedAt,
+        recentAttemptOutcomes: ["recoverable_failure", "recoverable_failure"],
+        consecutiveRecoverableFailures: 2,
+        consecutiveTimeouts: 2,
+        recentPoisonedWorkerCount: 2,
+        successfulAttemptsSinceFailure: 0,
+        automaticCooldownCount: 1,
+        manualResumeCount: 0,
+        attemptsSinceEpochStart: 2,
+        consecutiveHealthyFirstPassSuccesses: 0,
+        recentSuccessfulDurationsMs: [],
+        cooldownUntil: null,
+        concurrencyPromotions: 0,
+        concurrencyDemotions: 0,
+      },
+    });
+
+    const resumed = expectSnapshot(await resumeWalmartBatchJob(harness.deps, identity(started)));
+    expect(resumed.status).toBe("running");
+    expect(resumed.circuitEpoch).toBe(4);
+    expect(resumed.manualResumeCount).toBe(1);
+    expect(resumed.retryQueueSize).toBe(1);
+    expect(resumed.poisonedWorkerTabCount).toBe(2);
+
+    const afterSuccess = await runWave(harness, resumed);
+    expect(afterSuccess.status).toBe("running");
+    expect(afterSuccess.completed).toBe(1);
+    expect(afterSuccess.retryQueueSize).toBe(1);
+  });
+
+  it("uses session cache across a simulated service-worker restart without searching twice", async () => {
+    const persistentCache = makePersistentCache();
+    const requests = makeRequests(1);
+    const firstHarness = makeHarness(requests, {
+      persistentCache,
+    });
+    let snapshot = await startWalmartBatchJob(firstHarness.toolCall, "conversation-a", firstHarness.deps);
+    snapshot = await runWave(firstHarness, snapshot);
+    expect(snapshot.terminalOutput?.status).toBe("complete");
+    expect(firstHarness.stats.searches).toEqual(["item-0"]);
+
+    resetBatchJobRuntimeStateForTests();
+    const secondHarness = makeHarness(requests, {
+      persistentCache,
+    });
+    const cached = await startWalmartBatchJob(secondHarness.toolCall, "conversation-b", secondHarness.deps);
+    expect(cached.terminalOutput?.status).toBe("complete");
+    expect(cached.cacheHitCount).toBe(1);
+    expect(secondHarness.stats.searches).toEqual([]);
+  });
 });
 
 function identity(snapshot: BatchJobSnapshot | PersistedBatchJob) {
@@ -571,6 +833,13 @@ function makeHarness(
     waveTimeoutMs?: number;
     recoverableRetryBackoffMs?: number;
     recipeSearchDelayMs?: number;
+    healthyRecipeSearchDelayMs?: number;
+    slowRecipeSearchDelayMs?: number;
+    retryRecipeSearchDelayMs?: number;
+    resumeRecipeSearchDelayMs?: number;
+    degradedCooldownMs?: number;
+    healthyRequestLatencyMs?: number;
+    persistentCache?: BatchSearchSessionCache<BatchSearchResult>;
     toolCall?: ToolCall;
     readCurrentContext?: WalmartBatchJobDeps["readCurrentContext"];
     searchRequestInTab?: WalmartBatchJobDeps["searchRequestInTab"];
@@ -636,6 +905,25 @@ function makeHarness(
     ...(options.recipeSearchDelayMs !== undefined
       ? { recipeSearchDelayMs: options.recipeSearchDelayMs }
       : {}),
+    ...(options.healthyRecipeSearchDelayMs !== undefined
+      ? { healthyRecipeSearchDelayMs: options.healthyRecipeSearchDelayMs }
+      : {}),
+    ...(options.slowRecipeSearchDelayMs !== undefined
+      ? { slowRecipeSearchDelayMs: options.slowRecipeSearchDelayMs }
+      : {}),
+    ...(options.retryRecipeSearchDelayMs !== undefined
+      ? { retryRecipeSearchDelayMs: options.retryRecipeSearchDelayMs }
+      : {}),
+    ...(options.resumeRecipeSearchDelayMs !== undefined
+      ? { resumeRecipeSearchDelayMs: options.resumeRecipeSearchDelayMs }
+      : {}),
+    ...(options.degradedCooldownMs !== undefined
+      ? { degradedCooldownMs: options.degradedCooldownMs }
+      : {}),
+    ...(options.healthyRequestLatencyMs !== undefined
+      ? { healthyRequestLatencyMs: options.healthyRequestLatencyMs }
+      : {}),
+    ...(options.persistentCache ? { persistentCache: options.persistentCache } : {}),
   };
   return {
     deps,
@@ -665,6 +953,25 @@ function makeStorage() {
     replace: (job: PersistedBatchJob | null) => {
       stored = clone(job);
     },
+  };
+}
+
+function makePersistentCache(): BatchSearchSessionCache<BatchSearchResult> {
+  const entries = new Map<string, BatchSearchResult>();
+  const keyFor = (key: Parameters<BatchSearchSessionCache<BatchSearchResult>["get"]>[0]) =>
+    JSON.stringify({
+      query: key.query.trim().toLowerCase(),
+      store: key.store?.normalizedStoreKey ?? key.store?.visibleStoreId ?? null,
+      fulfillmentMode: key.fulfillmentMode,
+      preferredPackageText: key.preferredPackageText,
+      schemaVersion: key.schemaVersion,
+    });
+  return {
+    get: async (key) => clone(entries.get(keyFor(key)) ?? null),
+    set: async (key, value) => {
+      entries.set(keyFor(key), clone(value));
+    },
+    invalidateForStoreChange: async () => undefined,
   };
 }
 
