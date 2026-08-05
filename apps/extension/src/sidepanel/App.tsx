@@ -14,7 +14,7 @@ import type { BatchJobSnapshot } from "../background/walmartBatchJob.js";
 import type { WalmartCartParserDiagnostics } from "@smartcart/retailer-core/walmart-cart-extraction";
 import type { WalmartSearchParserDiagnostics } from "@smartcart/retailer-core/walmart-search-extraction";
 import { createSanitizedSessionReport, type CartJobStatus } from "@smartcart/platform-core";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { EXTENSION_BUILD_IDENTITY, type SmartCartBuildIdentity } from "../buildIdentity.js";
 import {
   clearStoredConversationId,
@@ -39,16 +39,27 @@ import {
   formatBuildLabel,
   makeBuildDiagnosticsPayload,
 } from "./buildDiagnostics.js";
+import { calculateComposerTextareaSizing } from "./composerLayout.js";
+import {
+  coveragePresentationForItem,
+  proposalDiscoverySummary,
+  proposalReviewSummary,
+} from "./proposalPresentation.js";
+import {
+  scrollStateAfterJumpToLatest,
+  scrollStateAfterTimelineActivity,
+  scrollStateAfterUserScroll,
+} from "./scrollToLatest.js";
+import {
+  createTimelineState,
+  selectTimelineEntries,
+  timelineReducer,
+  type TimelineMessageRole,
+} from "./timeline.js";
 
 const SERVER_URL = import.meta.env.VITE_SMARTCART_SERVER_URL ?? "http://127.0.0.1:4317";
 
-type MessageRole = "user" | "assistant" | "status" | "error";
-
-interface ChatMessage {
-  id: string;
-  role: MessageRole;
-  text: string;
-}
+type MessageRole = TimelineMessageRole;
 
 interface WalmartStatus {
   ok: boolean;
@@ -151,10 +162,6 @@ interface StoreContinuityPreflightAnalysis {
   generatedAt: string;
 }
 
-function messageId(): string {
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
 async function postJson<TResponse>(path: string, body: unknown): Promise<TResponse> {
   const response = await fetch(`${SERVER_URL}${path}`, {
     method: "POST",
@@ -168,7 +175,7 @@ async function postJson<TResponse>(path: string, body: unknown): Promise<TRespon
 }
 
 export function App() {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [timeline, dispatchTimeline] = useReducer(timelineReducer, undefined, createTimelineState);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [backendHealth, setBackendHealth] = useState<BackendHealth>({
@@ -200,27 +207,27 @@ export function App() {
   const [storeContinuityAnalysis, setStoreContinuityAnalysis] =
     useState<StoreContinuityPreflightAnalysis | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const timelineSentinelRef = useRef<HTMLDivElement | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   const cancelRequestedRef = useRef(false);
   const resumeAttemptedRef = useRef(false);
   const activeBatchSnapshotRef = useRef<BatchJobSnapshot | null>(null);
+  const proposalRef = useRef<CartProposal | null>(null);
+  const executionReportRef = useRef<CartExecutionReport | null>(null);
+  const shoppingProgressRef = useRef<ShoppingProgressUpdate | null>(null);
+  const shouldFollowLatestRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
-  const subtotalDelta = useMemo(() => {
-    if (!proposal?.budget || proposal.estimatedSubtotal === null) {
-      return null;
-    }
-    return Math.round((proposal.budget - proposal.estimatedSubtotal) * 100) / 100;
-  }, [proposal]);
-
-  const proposalBlockedForCurrentWriter = useMemo(
+  const timelineEntries = useMemo(() => selectTimelineEntries(timeline), [timeline]);
+  const timelineActivityKey = useMemo(
     () =>
-      proposal
-        ? proposal.approvalEligible === false ||
-          proposal.quantityAwareWriteRequired === true ||
-          proposal.items.some((item) => item.currentWriterSupported === false)
-        : false,
-    [proposal],
+      timelineEntries
+        .map((entry) => `${entry.entryId}:${entry.sequence}:${entry.updatedAt}`)
+        .join("|"),
+    [timelineEntries],
   );
 
   const connectorBuildMismatch = useMemo(() => {
@@ -259,16 +266,42 @@ export function App() {
     void refreshWalmartStatus();
   }, []);
 
+  useLayoutEffect(() => {
+    const nextState = scrollStateAfterTimelineActivity({
+      shouldFollowLatest: shouldFollowLatestRef.current,
+      showJumpToLatest,
+    });
+    shouldFollowLatestRef.current = nextState.shouldFollowLatest;
+    setShowJumpToLatest(nextState.showJumpToLatest);
+    if (nextState.shouldFollowLatest) {
+      scrollToLatest("auto");
+    }
+  }, [timelineActivityKey]);
+
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
-  }, [messages, proposal, executionReport, shoppingProgress]);
+    const container = scrollRef.current;
+    if (!container || typeof ResizeObserver === "undefined") {
+      return undefined;
+    }
+    const observer = new ResizeObserver(() => {
+      if (shouldFollowLatestRef.current) {
+        scrollToLatest("auto");
+      }
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    syncComposerTextareaHeight();
+  }, [input]);
 
   useEffect(() => {
     if (!shoppingProgress?.startedAt || isTerminalShoppingPhase(shoppingProgress.phase)) {
       return undefined;
     }
     const interval = window.setInterval(() => {
-      setShoppingProgress((current) => {
+      commitShoppingProgress((current) => {
         if (!current?.startedAt || isTerminalShoppingPhase(current.phase)) {
           return current;
         }
@@ -334,8 +367,111 @@ export function App() {
     }
   }
 
+  function nowIso(): string {
+    return new Date().toISOString();
+  }
+
   function appendMessage(role: MessageRole, text: string) {
-    setMessages((current) => [...current, { id: messageId(), role, text }]);
+    dispatchTimeline({ type: "append_message", role, text, now: nowIso() });
+  }
+
+  function commitShoppingProgress(
+    update:
+      | ShoppingProgressUpdate
+      | null
+      | ((current: ShoppingProgressUpdate | null) => ShoppingProgressUpdate | null),
+  ) {
+    const next = typeof update === "function" ? update(shoppingProgressRef.current) : update;
+    shoppingProgressRef.current = next;
+    setShoppingProgress(next);
+    if (next) {
+      dispatchTimeline({ type: "upsert_progress", progress: next, now: nowIso() });
+    } else {
+      dispatchTimeline({ type: "remove_progress" });
+    }
+  }
+
+  function commitProposal(
+    update: CartProposal | null | ((current: CartProposal | null) => CartProposal | null),
+  ) {
+    const next = typeof update === "function" ? update(proposalRef.current) : update;
+    proposalRef.current = next;
+    setProposal(next);
+    setApprovedPlan(null);
+    if (next) {
+      dispatchTimeline({ type: "upsert_proposal", proposal: next, now: nowIso() });
+    } else {
+      dispatchTimeline({ type: "remove_proposal" });
+    }
+  }
+
+  function commitExecutionReport(report: CartExecutionReport | null) {
+    executionReportRef.current = report;
+    setExecutionReport(report);
+    if (report) {
+      dispatchTimeline({ type: "upsert_execution_report", report, now: nowIso() });
+    } else {
+      dispatchTimeline({ type: "remove_execution_report" });
+    }
+  }
+
+  function clearReviewTimeline() {
+    proposalRef.current = null;
+    executionReportRef.current = null;
+    shoppingProgressRef.current = null;
+    setProposal(null);
+    setApprovedPlan(null);
+    setExecutionReport(null);
+    setShoppingProgress(null);
+    dispatchTimeline({ type: "clear_review_entries" });
+  }
+
+  function scrollToLatest(behavior: ScrollBehavior) {
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+    }
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      timelineSentinelRef.current?.scrollIntoView({ block: "end", behavior });
+      scrollRafRef.current = null;
+    });
+  }
+
+  function handleConversationScroll() {
+    const container = scrollRef.current;
+    if (!container) {
+      return;
+    }
+    const nextState = scrollStateAfterUserScroll({
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+    }, {
+      shouldFollowLatest: shouldFollowLatestRef.current,
+      showJumpToLatest,
+    });
+    shouldFollowLatestRef.current = nextState.shouldFollowLatest;
+    setShowJumpToLatest(nextState.showJumpToLatest);
+  }
+
+  function jumpToLatest() {
+    const nextState = scrollStateAfterJumpToLatest();
+    shouldFollowLatestRef.current = nextState.shouldFollowLatest;
+    setShowJumpToLatest(nextState.showJumpToLatest);
+    scrollToLatest("smooth");
+  }
+
+  function syncComposerTextareaHeight() {
+    const textarea = composerTextareaRef.current;
+    if (!textarea) {
+      return;
+    }
+    textarea.style.height = "auto";
+    const sizing = calculateComposerTextareaSizing({
+      value: input,
+      scrollHeight: textarea.scrollHeight,
+    });
+    textarea.style.height = `${sizing.heightPx}px`;
+    textarea.style.overflowY = sizing.overflowY;
   }
 
   async function sendMessage(text: string) {
@@ -344,10 +480,7 @@ export function App() {
       return;
     }
     setInput("");
-    setProposal(null);
-    setApprovedPlan(null);
-    setExecutionReport(null);
-    setShoppingProgress(null);
+    clearReviewTimeline();
     cancelRequestedRef.current = false;
     appendMessage("user", trimmed);
     await runConversation({ message: trimmed });
@@ -428,7 +561,7 @@ export function App() {
         );
         return;
       }
-      setShoppingProgress(progressFromBatchSnapshot(snapshot));
+      commitShoppingProgress(progressFromBatchSnapshot(snapshot));
       activeBatchSnapshotRef.current = snapshot;
       if (snapshot.conversationId) {
         conversationIdRef.current = snapshot.conversationId;
@@ -442,7 +575,7 @@ export function App() {
       setBusy(true);
       const terminalSnapshot = snapshot.terminalOutput
         ? snapshot
-        : await continueBatchJob(snapshot, setShoppingProgress, () => cancelRequestedRef.current);
+        : await continueBatchJob(snapshot, commitShoppingProgress, () => cancelRequestedRef.current);
       if (!terminalSnapshot.terminalOutput) {
         throw new Error("The saved batch search did not produce a terminal output.");
       }
@@ -501,15 +634,14 @@ export function App() {
         },
         onAssistantText: (text) => appendMessage("assistant", text),
         onStatus: (text) => appendMessage("status", text),
-        onShoppingProgress: setShoppingProgress,
+        onShoppingProgress: commitShoppingProgress,
         isCanceled: () => cancelRequestedRef.current,
         onProposalReady: (response) => {
-          setProposal(response.cartProposal);
-          setApprovedPlan(response.approvedPlan ?? null);
-          setShoppingProgress((current) =>
+          commitShoppingProgress((current) =>
             current ? { ...current, phase: "PROPOSAL_READY" } : current,
           );
-          appendMessage("status", "Your cart is ready to review.");
+          commitProposal(response.cartProposal);
+          setApprovedPlan(response.approvedPlan ?? null);
         },
         onError: (message) => {
           conversationLoopError = true;
@@ -537,7 +669,11 @@ export function App() {
 
   async function startNewConversation() {
     conversationIdRef.current = null;
-    setMessages([]);
+    setInput("");
+    dispatchTimeline({ type: "reset" });
+    proposalRef.current = null;
+    shoppingProgressRef.current = null;
+    executionReportRef.current = null;
     setProposal(null);
     setApprovedPlan(null);
     setExecutionReport(null);
@@ -549,7 +685,7 @@ export function App() {
 
   async function cancelShoppingJob() {
     cancelRequestedRef.current = true;
-    setShoppingProgress((current) => (current ? { ...current, phase: "CANCELED" } : current));
+    commitShoppingProgress((current) => (current ? { ...current, phase: "CANCELED" } : current));
     try {
       const currentBatch = activeBatchSnapshotRef.current;
       const response = await chrome.runtime.sendMessage({
@@ -560,7 +696,7 @@ export function App() {
       const snapshot = normalizeBatchJobSnapshot(response);
       if (snapshot) {
         activeBatchSnapshotRef.current = snapshot;
-        setShoppingProgress(progressFromBatchSnapshot(snapshot));
+        commitShoppingProgress(progressFromBatchSnapshot(snapshot));
       }
       appendMessage("status", "Canceled the Walmart batch search. No cart changes were made.");
     } catch {
@@ -583,12 +719,12 @@ export function App() {
       });
       let snapshot = requireBatchJobSnapshot(response, "SmartCart could not resume the batch search.");
       activeBatchSnapshotRef.current = snapshot;
-      setShoppingProgress(progressFromBatchSnapshot(snapshot));
+      commitShoppingProgress(progressFromBatchSnapshot(snapshot));
       if (isPausedBatchSnapshot(snapshot)) {
         appendMessage("status", customerMessageForBatchSnapshot(snapshot));
         return;
       }
-      snapshot = await continueBatchJob(snapshot, setShoppingProgress, () => cancelRequestedRef.current);
+      snapshot = await continueBatchJob(snapshot, commitShoppingProgress, () => cancelRequestedRef.current);
       if (!snapshot.terminalOutput) {
         appendMessage("status", customerMessageForBatchSnapshot(snapshot));
         return;
@@ -606,11 +742,10 @@ export function App() {
   }
 
   function updateProposalItem(requestId: string, update: Partial<CartProposalItem>) {
-    setProposal((current) => {
+    commitProposal((current) => {
       if (!current) {
         return current;
       }
-      setApprovedPlan(null);
       const items = current.items.map((item) => {
         if (item.requestId !== requestId) {
           return item;
@@ -636,11 +771,10 @@ export function App() {
   }
 
   function removeProposalItem(requestId: string) {
-    setProposal((current) => {
+    commitProposal((current) => {
       if (!current) {
         return current;
       }
-      setApprovedPlan(null);
       const items = current.items.filter((item) => item.requestId !== requestId);
       if (items.length === 0) {
         return null;
@@ -674,7 +808,7 @@ export function App() {
       return;
     }
     setBusy(true);
-    setExecutionReport(null);
+    commitExecutionReport(null);
     try {
       appendMessage("status", "Locking the reviewed plan for approval...");
       const approved =
@@ -697,7 +831,7 @@ export function App() {
         approvedPlan: approved,
         serverUrl: SERVER_URL,
       })) as CartExecutionReport;
-      setExecutionReport(report);
+      commitExecutionReport(report);
       await postJson("/api/catalog/cart-execution-report", {
         conversationId: conversationIdRef.current ?? null,
         approvedPlan: approved,
@@ -1016,6 +1150,301 @@ export function App() {
     }
   }
 
+  function renderProgressCard(progress: ShoppingProgressUpdate) {
+    return (
+      <section className="shopping-progress-card" aria-label="Shopping job progress">
+        <div>
+          <span className="progress-phase">{formatShoppingPhase(progress)}</span>
+          <strong>{formatShoppingProgressSummary(progress)}</strong>
+        </div>
+        <div className="progress-meta">
+          {formatCurrentRecipeBatchProgress(progress) ? (
+            <span>{formatCurrentRecipeBatchProgress(progress)}</span>
+          ) : null}
+          {progress.currentItemLabel ? <span>{progress.currentItemLabel}</span> : null}
+          {typeof progress.remainingCount === "number" && progress.remainingCount > 0 ? (
+            <span>{progress.remainingCount} remaining</span>
+          ) : null}
+          <span>{formatElapsedMs(progress.elapsedMs)}</span>
+          {formatApproxEta(progress) ? <span>{formatApproxEta(progress)}</span> : null}
+          {progress.failed > 0 ? <span>{progress.failed} failed</span> : null}
+          {progress.retryQueueSize ? <span>{progress.retryQueueSize} will be retried</span> : null}
+          {progress.recoveredRetryCount ? (
+            <span>{progress.recoveredRetryCount} recovered</span>
+          ) : null}
+          {progress.stalled ? <span className="warning-text">No new progress</span> : null}
+          {progress.customerMessage ? (
+            <span className="warning-text">{progress.customerMessage}</span>
+          ) : null}
+        </div>
+        <div className="progress-actions">
+          {isPausedShoppingPhase(progress.phase) ? (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={busy}
+              onClick={() => void resumePausedShoppingJob()}
+            >
+              {progress.phase === "HUMAN_VERIFICATION_REQUIRED"
+                ? "Resume after verification"
+                : "Resume search"}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={isTerminalShoppingPhase(progress.phase)}
+            onClick={() => void cancelShoppingJob()}
+          >
+            Cancel
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  function renderProposalCard(displayProposal: CartProposal) {
+    const displaySubtotalDelta =
+      displayProposal.budget && displayProposal.estimatedSubtotal !== null
+        ? Math.round((displayProposal.budget - displayProposal.estimatedSubtotal) * 100) / 100
+        : null;
+    const blockedForCurrentWriter = proposalBlockedForWriter(displayProposal);
+    const reviewSummary = proposalReviewSummary(displayProposal, backendHealth.liveWritesEnabled);
+    const discoverySummary = proposalDiscoverySummary(displayProposal);
+    const visibleWarnings = displayProposal.warnings.filter(
+      (warning) => !/^Package contents could not be resolved conservatively\.?$/i.test(warning),
+    );
+
+    return (
+      <section className="proposal">
+        <div className="proposal-header">
+          <div>
+            <h2>Cart Preview</h2>
+            <p>{displayProposal.summary}</p>
+            {displayProposal.expectedStore ? (
+              <p className="store-context-line">
+                Expected store: {displayProposal.expectedStore.selectedStoreText} (
+                {displayProposal.expectedStore.fulfillmentMode})
+              </p>
+            ) : null}
+          </div>
+          <div className="proposal-total">
+            <span>Estimated</span>
+            <strong>{reviewSummary.subtotalText}</strong>
+            {displaySubtotalDelta !== null ? (
+              <small>
+                {displaySubtotalDelta >= 0
+                  ? `$${displaySubtotalDelta.toFixed(2)} left`
+                  : `$${Math.abs(displaySubtotalDelta).toFixed(2)} over`}
+              </small>
+            ) : null}
+          </div>
+        </div>
+
+        {displayProposal.recipePlanSummary ? (
+          <div className="recipe-plan-summary">
+            <span>{displayProposal.recipePlanSummary.guestEquivalents} guest equivalents</span>
+            <span>{displayProposal.recipePlanSummary.dishCount} dishes</span>
+            <span>{displayProposal.recipePlanSummary.recipeCount} recipes</span>
+            <span>{displayProposal.recipePlanSummary.uniqueIngredientCount} ingredients</span>
+            <span>{displayProposal.recipePlanSummary.auditStatus}</span>
+            <span>
+              batches {displayProposal.recipePlanSummary.requiredSearchBatchSizes.join(", ")}
+            </span>
+          </div>
+        ) : null}
+        {discoverySummary ? <div className="proposal-discovery-summary">{discoverySummary}</div> : null}
+
+        <div className="proposal-items">
+          {displayProposal.items.map((item) => {
+            const coverage = coveragePresentationForItem(item);
+            return (
+              <article key={item.requestId} className="proposal-item">
+                <div className="item-main">
+                  <span className="requested">{item.requestedItem}</span>
+                  <h3>{item.title}</h3>
+                  <p>{item.reason}</p>
+                  <div className="item-meta">
+                    <span>{item.sizeText ?? "Size unknown"}</span>
+                    <span>{item.availability ?? "Availability unknown"}</span>
+                    <span>{item.confidence} confidence</span>
+                  </div>
+                  {item.manifestId ? (
+                    <div className="coverage-summary">
+                      <span>Required: {item.requiredQuantityDisplay ?? "unknown"}</span>
+                      {item.existingCoverageDisplay ? (
+                        <span>Already in cart: {item.existingCoverageDisplay}</span>
+                      ) : null}
+                      {item.remainingQuantityAfterExistingDisplay ? (
+                        <span>Still needed: {item.remainingQuantityAfterExistingDisplay}</span>
+                      ) : null}
+                      <span>Quantity: {item.calculatedPackageCount ?? item.quantity}</span>
+                      <span>Purchased: {coverage.purchasedText}</span>
+                      {item.finalCoverageDisplay ? (
+                        <span>Final coverage: {item.finalCoverageDisplay}</span>
+                      ) : null}
+                      <span>Coverage: {coverage.coverageText}</span>
+                      {coverage.explanation ? (
+                        <span className="warning-text">{coverage.explanation}</span>
+                      ) : null}
+                      {item.contributionSummary ? (
+                        <span>Used in: {item.contributionSummary}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="item-controls">
+                  <label>
+                    Qty
+                    <input
+                      type="number"
+                      min="1"
+                      max="99"
+                      value={item.quantity}
+                      disabled={Boolean(item.manifestId)}
+                      onChange={(event) =>
+                        updateProposalItem(item.requestId, {
+                          quantity: Math.max(1, Number(event.currentTarget.value) || 1),
+                        })
+                      }
+                    />
+                  </label>
+                  <strong>
+                    {item.estimatedLineTotal === null
+                      ? "Price unknown"
+                      : `$${item.estimatedLineTotal.toFixed(2)}`}
+                  </strong>
+                  {item.alternatives.length > 0 ? (
+                    <select
+                      aria-label={`Alternatives for ${item.requestedItem}`}
+                      onChange={(event) => {
+                        const alternative = item.alternatives.find(
+                          (entry) => entry.candidateId === event.currentTarget.value,
+                        );
+                        if (alternative) {
+                          chooseAlternative(item, alternative);
+                        }
+                      }}
+                      defaultValue=""
+                    >
+                      <option value="" disabled>
+                        Alternatives
+                      </option>
+                      {item.alternatives.map((alternative) => (
+                        <option key={alternative.candidateId} value={alternative.candidateId}>
+                          {alternative.title}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                  <button type="button" onClick={() => removeProposalItem(item.requestId)}>
+                    Remove
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      sendMessage(`Find a cheaper replacement for ${item.requestedItem}.`)
+                    }
+                  >
+                    Find cheaper
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+
+        {displayProposal.estimatedSavingsNotes.length > 0 || visibleWarnings.length > 0 ? (
+          <div className="proposal-notes">
+            {displayProposal.estimatedSavingsNotes.map((note) => (
+              <p key={note}>{note}</p>
+            ))}
+            {visibleWarnings.map((warning) => (
+              <p key={warning} className="warning-text">
+                {warning}
+              </p>
+            ))}
+          </div>
+        ) : null}
+
+        {blockedForCurrentWriter ? (
+          <div className="proposal-blocker">
+            Quantity-aware recipe proposals can be reviewed here, but Build Walmart Cart is
+            disabled until the quantity-aware writer milestone is complete.
+          </div>
+        ) : null}
+
+        <div className="proposal-review-footer" aria-label="Proposal review summary">
+          <div className="review-total">
+            <span>Estimated subtotal</span>
+            <strong>{reviewSummary.subtotalText}</strong>
+          </div>
+          <div className="review-meta">
+            <span>{reviewSummary.itemCount} items</span>
+            <span>{reviewSummary.reviewRequiredItemCount} need review</span>
+            <span>{reviewSummary.blockedItemCount} blocked</span>
+            <span>{reviewSummary.storeText}</span>
+            <span>{reviewSummary.fulfillmentMode}</span>
+            <span>{reviewSummary.modeText}</span>
+            {reviewSummary.priceWarning ? (
+              <span className="warning-text">{reviewSummary.priceWarning}</span>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="approval-row">
+          <button type="button" className="secondary-button" onClick={() => commitProposal(null)}>
+            Cancel proposal
+          </button>
+          <button
+            type="button"
+            className="primary-button"
+            disabled={busy || blockedForCurrentWriter}
+            onClick={buildWalmartCart}
+          >
+            {backendHealth.liveWritesEnabled ? "Build Walmart Cart" : "Verify Approved Items"}
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  function renderExecutionReport(report: CartExecutionReport) {
+    return (
+      <section className="execution-report">
+        <div className="report-header">
+          <h2>Cart Report</h2>
+          <button type="button" onClick={openWalmartCart}>
+            Open Walmart Cart
+          </button>
+        </div>
+        {report.results.map((result) => (
+          <div key={`${result.requestId}-${result.itemId}`} className={`report-line ${result.status}`}>
+            <strong>{result.title}</strong>
+            <span>
+              {result.status}: {result.message}
+            </span>
+          </div>
+        ))}
+        {report.warnings.map((warning) => (
+          <div key={warning} className="report-warning">
+            {warning}
+          </div>
+        ))}
+        {report.storeVerification?.length ? (
+          <div className="store-verification-report">
+            {report.storeVerification.map((verification, index) => (
+              <StoreVerificationLine
+                key={`${verification.status}-${verification.checkedAt}-${index}`}
+                verification={verification}
+              />
+            ))}
+          </div>
+        ) : null}
+      </section>
+    );
+  }
+
   return (
     <main className="app-shell">
       <header className="app-header">
@@ -1098,287 +1527,39 @@ export function App() {
         ) : null}
       </section>
 
-      <section className="conversation" ref={scrollRef}>
-        {messages.length === 0 ? (
+      <section className="conversation" ref={scrollRef} onScroll={handleConversationScroll}>
+        {timelineEntries.length === 0 ? (
           <div className="empty-state">
             Tell SmartCart what groceries or household products you need.
           </div>
         ) : null}
-        {messages.map((message) => (
-          <div key={message.id} className={messageClassName(message.role)}>
-            {message.role === "assistant" ? (
-              <AssistantMessageContent text={message.text} />
-            ) : (
-              message.text
-            )}
-          </div>
-        ))}
-
-        {shoppingProgress ? (
-          <section className="shopping-progress-card" aria-label="Shopping job progress">
-            <div>
-              <span className="progress-phase">{formatShoppingPhase(shoppingProgress)}</span>
-              <strong>{formatShoppingProgressSummary(shoppingProgress)}</strong>
-            </div>
-            <div className="progress-meta">
-              {formatCurrentRecipeBatchProgress(shoppingProgress) ? (
-                <span>{formatCurrentRecipeBatchProgress(shoppingProgress)}</span>
-              ) : null}
-              {shoppingProgress.currentItemLabel ? (
-                <span>{shoppingProgress.currentItemLabel}</span>
-              ) : null}
-              {typeof shoppingProgress.remainingCount === "number" &&
-              shoppingProgress.remainingCount > 0 ? (
-                <span>{shoppingProgress.remainingCount} remaining</span>
-              ) : null}
-              <span>{formatElapsedMs(shoppingProgress.elapsedMs)}</span>
-              {formatApproxEta(shoppingProgress) ? (
-                <span>{formatApproxEta(shoppingProgress)}</span>
-              ) : null}
-              {shoppingProgress.failed > 0 ? <span>{shoppingProgress.failed} failed</span> : null}
-              {shoppingProgress.retryQueueSize ? (
-                <span>{shoppingProgress.retryQueueSize} will be retried</span>
-              ) : null}
-              {shoppingProgress.recoveredRetryCount ? (
-                <span>{shoppingProgress.recoveredRetryCount} recovered</span>
-              ) : null}
-              {shoppingProgress.stalled ? <span className="warning-text">No new progress</span> : null}
-              {shoppingProgress.customerMessage ? (
-                <span className="warning-text">{shoppingProgress.customerMessage}</span>
-              ) : null}
-            </div>
-            <div className="progress-actions">
-              {isPausedShoppingPhase(shoppingProgress.phase) ? (
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={busy}
-                  onClick={() => void resumePausedShoppingJob()}
-                >
-                  {shoppingProgress.phase === "HUMAN_VERIFICATION_REQUIRED"
-                    ? "Resume after verification"
-                    : "Resume search"}
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={isTerminalShoppingPhase(shoppingProgress.phase)}
-                onClick={() => void cancelShoppingJob()}
-              >
-                Cancel
-              </button>
-            </div>
-          </section>
-        ) : null}
-
-        {proposal ? (
-          <section className="proposal">
-            <div className="proposal-header">
-              <div>
-                <h2>Cart Preview</h2>
-                <p>{proposal.summary}</p>
-                {proposal.expectedStore ? (
-                  <p className="store-context-line">
-                    Expected store: {proposal.expectedStore.selectedStoreText} (
-                    {proposal.expectedStore.fulfillmentMode})
-                  </p>
-                ) : null}
+        {timelineEntries.map((entry) => {
+          if (entry.kind === "message") {
+            return (
+              <div key={entry.entryId} className={messageClassName(entry.payload.role)}>
+                {entry.payload.role === "assistant" ? (
+                  <AssistantMessageContent text={entry.payload.text} />
+                ) : (
+                  entry.payload.text
+                )}
               </div>
-              <div className="proposal-total">
-                <span>Estimated</span>
-                <strong>${proposal.estimatedSubtotal?.toFixed(2) ?? "?"}</strong>
-                {subtotalDelta !== null ? (
-                  <small>
-                    {subtotalDelta >= 0
-                      ? `$${subtotalDelta.toFixed(2)} left`
-                      : `$${Math.abs(subtotalDelta).toFixed(2)} over`}
-                  </small>
-                ) : null}
-              </div>
-            </div>
-
-            {proposal.recipePlanSummary ? (
-              <div className="recipe-plan-summary">
-                <span>{proposal.recipePlanSummary.guestEquivalents} guest equivalents</span>
-                <span>{proposal.recipePlanSummary.dishCount} dishes</span>
-                <span>{proposal.recipePlanSummary.recipeCount} recipes</span>
-                <span>{proposal.recipePlanSummary.uniqueIngredientCount} ingredients</span>
-                <span>{proposal.recipePlanSummary.auditStatus}</span>
-                <span>
-                  batches {proposal.recipePlanSummary.requiredSearchBatchSizes.join(", ")}
-                </span>
-              </div>
-            ) : null}
-
-            <div className="proposal-items">
-              {proposal.items.map((item) => (
-                <article key={item.requestId} className="proposal-item">
-                  <div className="item-main">
-                    <span className="requested">{item.requestedItem}</span>
-                    <h3>{item.title}</h3>
-                    <p>{item.reason}</p>
-                    <div className="item-meta">
-                      <span>{item.sizeText ?? "Size unknown"}</span>
-                      <span>{item.availability ?? "Availability unknown"}</span>
-                      <span>{item.confidence} confidence</span>
-                    </div>
-                    {item.manifestId ? (
-                      <div className="coverage-summary">
-                        <span>Required: {item.requiredQuantityDisplay ?? "unknown"}</span>
-                        {item.existingCoverageDisplay ? (
-                          <span>Already in cart: {item.existingCoverageDisplay}</span>
-                        ) : null}
-                        {item.remainingQuantityAfterExistingDisplay ? (
-                          <span>Still needed: {item.remainingQuantityAfterExistingDisplay}</span>
-                        ) : null}
-                        <span>Quantity: {item.calculatedPackageCount ?? item.quantity}</span>
-                        <span>
-                          Purchased: {item.totalPurchasedQuantityDisplay ?? "unresolved"}
-                        </span>
-                        {item.finalCoverageDisplay ? (
-                          <span>Final coverage: {item.finalCoverageDisplay}</span>
-                        ) : null}
-                        <span>Coverage: {item.coverageStatus ?? "unknown"}</span>
-                        {item.contributionSummary ? (
-                          <span>Used in: {item.contributionSummary}</span>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                  <div className="item-controls">
-                    <label>
-                      Qty
-                      <input
-                        type="number"
-                        min="1"
-                        max="99"
-                        value={item.quantity}
-                        disabled={Boolean(item.manifestId)}
-                        onChange={(event) =>
-                          updateProposalItem(item.requestId, {
-                            quantity: Math.max(1, Number(event.currentTarget.value) || 1),
-                          })
-                        }
-                      />
-                    </label>
-                    <strong>
-                      {item.estimatedLineTotal === null
-                        ? "Price unknown"
-                        : `$${item.estimatedLineTotal.toFixed(2)}`}
-                    </strong>
-                    {item.alternatives.length > 0 ? (
-                      <select
-                        aria-label={`Alternatives for ${item.requestedItem}`}
-                        onChange={(event) => {
-                          const alternative = item.alternatives.find(
-                            (entry) => entry.candidateId === event.currentTarget.value,
-                          );
-                          if (alternative) {
-                            chooseAlternative(item, alternative);
-                          }
-                        }}
-                        defaultValue=""
-                      >
-                        <option value="" disabled>
-                          Alternatives
-                        </option>
-                        {item.alternatives.map((alternative) => (
-                          <option key={alternative.candidateId} value={alternative.candidateId}>
-                            {alternative.title}
-                          </option>
-                        ))}
-                      </select>
-                    ) : null}
-                    <button type="button" onClick={() => removeProposalItem(item.requestId)}>
-                      Remove
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        sendMessage(`Find a cheaper replacement for ${item.requestedItem}.`)
-                      }
-                    >
-                      Find cheaper
-                    </button>
-                  </div>
-                </article>
-              ))}
-            </div>
-
-            {proposal.estimatedSavingsNotes.length > 0 || proposal.warnings.length > 0 ? (
-              <div className="proposal-notes">
-                {proposal.estimatedSavingsNotes.map((note) => (
-                  <p key={note}>{note}</p>
-                ))}
-                {proposal.warnings.map((warning) => (
-                  <p key={warning} className="warning-text">
-                    {warning}
-                  </p>
-                ))}
-              </div>
-            ) : null}
-
-            {proposalBlockedForCurrentWriter ? (
-              <div className="proposal-blocker">
-                Quantity-aware recipe proposals can be reviewed here, but Build Walmart Cart is
-                disabled until the quantity-aware writer milestone is complete.
-              </div>
-            ) : null}
-
-            <div className="approval-row">
-              <button type="button" className="secondary-button" onClick={() => setProposal(null)}>
-                Cancel proposal
-              </button>
-              <button
-                type="button"
-                className="primary-button"
-                disabled={busy || proposalBlockedForCurrentWriter}
-                onClick={buildWalmartCart}
-              >
-                {backendHealth.liveWritesEnabled ? "Build Walmart Cart" : "Verify Approved Items"}
-              </button>
-            </div>
-          </section>
-        ) : null}
-
-        {executionReport ? (
-          <section className="execution-report">
-            <div className="report-header">
-              <h2>Cart Report</h2>
-              <button type="button" onClick={openWalmartCart}>
-                Open Walmart Cart
-              </button>
-            </div>
-            {executionReport.results.map((result) => (
-              <div
-                key={`${result.requestId}-${result.itemId}`}
-                className={`report-line ${result.status}`}
-              >
-                <strong>{result.title}</strong>
-                <span>
-                  {result.status}: {result.message}
-                </span>
-              </div>
-            ))}
-            {executionReport.warnings.map((warning) => (
-              <div key={warning} className="report-warning">
-                {warning}
-              </div>
-            ))}
-            {executionReport.storeVerification?.length ? (
-              <div className="store-verification-report">
-                {executionReport.storeVerification.map((verification, index) => (
-                  <StoreVerificationLine
-                    key={`${verification.status}-${verification.checkedAt}-${index}`}
-                    verification={verification}
-                  />
-                ))}
-              </div>
-            ) : null}
-          </section>
-        ) : null}
+            );
+          }
+          if (entry.kind === "progress") {
+            return <div key={entry.entryId}>{renderProgressCard(entry.payload)}</div>;
+          }
+          if (entry.kind === "proposal") {
+            return <div key={entry.entryId}>{renderProposalCard(entry.payload)}</div>;
+          }
+          return <div key={entry.entryId}>{renderExecutionReport(entry.payload)}</div>;
+        })}
+        <div ref={timelineSentinelRef} className="timeline-sentinel" aria-hidden="true" />
       </section>
+      {showJumpToLatest ? (
+        <button type="button" className="jump-to-latest" onClick={jumpToLatest}>
+          Jump to latest
+        </button>
+      ) : null}
 
       <form
         className="composer"
@@ -1388,10 +1569,18 @@ export function App() {
         }}
       >
         <textarea
+          ref={composerTextareaRef}
+          aria-label="Message SmartCart"
           value={input}
           onChange={(event) => setInput(event.currentTarget.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              void sendMessage(input);
+            }
+          }}
           placeholder="Build a Walmart cart for two adults..."
-          rows={3}
+          rows={2}
         />
         <button type="submit" className="primary-button" disabled={busy || !input.trim()}>
           Send
@@ -1653,6 +1842,14 @@ function formatStoreVerificationStatus(status: string): string {
 
 function manifestIdFromApprovedPlan(plan: ApprovedCartPlan | null): string | null {
   return plan?.items.find((item) => item.manifestId)?.manifestId ?? null;
+}
+
+function proposalBlockedForWriter(proposal: CartProposal): boolean {
+  return (
+    proposal.approvalEligible === false ||
+    proposal.quantityAwareWriteRequired === true ||
+    proposal.items.some((item) => item.currentWriterSupported === false)
+  );
 }
 
 function sessionProposalStatus(
