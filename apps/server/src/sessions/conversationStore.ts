@@ -1,19 +1,34 @@
 import { createHash, randomUUID } from "node:crypto";
-import type {
-  BatchSearchWalmartProductsOutput,
-  ChatResponse,
-  ProductCandidate,
-  RetailerContext,
-  ShoppingJobPhase,
-  SmartCartToolName,
-  ToolCall,
-  WalmartStoreSnapshot,
+import {
+  parseBatchSearchExecutionInput,
+  type BatchSearchWalmartProductsInput,
+  type BatchSearchWalmartProductsExecutionInput,
+  type BatchSearchWalmartProductsOutput,
+  type BatchSearchWalmartRequest,
+  type ChatResponse,
+  type ModelRevalidateWalmartCandidatesInput,
+  type ProductCandidate,
+  type RevalidateWalmartCandidatesInput,
+  type RevalidateWalmartCandidatesOutput,
+  type RetailerContext,
+  type ShoppingJobPhase,
+  type SmartCartToolName,
+  type ToolCall,
+  type WalmartStoreSnapshot,
 } from "@smartcart/contracts";
 import type {
-  BatchSearchWalmartProductsInput,
-  BatchSearchWalmartRequest,
-} from "@smartcart/contracts";
+  CatalogFreshness,
+  CatalogResolution,
+  CatalogResolutionSummary,
+  CatalogSource,
+  RetailerOffer,
+  VerificationRequirement,
+} from "@smartcart/catalog-core";
 import type { RecipeManifestOutput } from "@smartcart/recipe-core";
+import type {
+  CatalogBrowserWorkItem,
+  RecipeCatalogResolutionResult,
+} from "../catalog/catalogResolutionService.js";
 
 export interface RegisteredCandidate {
   candidateId: string;
@@ -116,6 +131,28 @@ export interface ShoppingJobState {
   updatedAt: string;
 }
 
+export interface TerminalOutputAcceptanceState {
+  stage: "BATCH_TERMINAL_OUTPUT_ACCEPTANCE";
+  attempts: number;
+  toolName: string;
+  jobIdSuffix: string | null;
+  batchIdSuffix: string | null;
+  ingestionAttempted: boolean;
+  ingestionCompleted: boolean;
+  ingestedObservationCount: number;
+  catalogResolutionBeforeGeneration: number | null;
+  catalogResolutionAfterGeneration: number | null;
+  catalogHitsBefore: number | null;
+  catalogHitsAfter: number | null;
+  catalogResolutionReran: boolean;
+  terminalOutputRetryable: boolean;
+  terminalOutputDelivered: boolean;
+  lastError: string | null;
+  issueCodes: string[];
+  issuePaths: string[];
+  updatedAt: string;
+}
+
 export interface ConversationRecipeManifestState {
   manifestId: string;
   manifestGeneration: number;
@@ -130,6 +167,52 @@ export interface ConversationRecipeManifestState {
   candidateCoverageState: Record<string, RecipeCandidateCoverageRecord>;
 }
 
+export interface ConversationCatalogResolutionRecord {
+  requirementId: string;
+  providerSource: CatalogSource;
+  selectedOffer: RetailerOffer | null;
+  alternatives: CatalogResolution["alternatives"];
+  freshness: CatalogFreshness;
+  verificationRequirements: VerificationRequirement[];
+  liveVerificationRequired: boolean;
+  liveSearchRequired: boolean;
+  proposalState: CatalogResolution["proposalState"];
+  status: CatalogResolution["status"];
+  unresolvedReason: string | null;
+}
+
+export interface ConversationCatalogResolutionState {
+  manifestId: string;
+  manifestGeneration: number;
+  catalogGeneration: number;
+  resolutionStatus: "complete" | "complete_with_estimates" | "incomplete_review_required" | "blocked";
+  summary: CatalogResolutionSummary;
+  records: ConversationCatalogResolutionRecord[];
+  browserWorkItems: CatalogBrowserWorkItem[];
+  liveSearchBudget: number;
+  liveSearchBudgetUsed: number;
+  unresolvedRequirementIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ConversationCatalogLiveSearchBudgetState {
+  manifestId: string;
+  manifestGeneration: number;
+  broadLiveSearchBudget: number;
+  broadLiveSearchAttemptedRequirementIds: string[];
+  broadLiveSearchCompletedRequirementIds: string[];
+  broadLiveSearchFailedRequirementIds: string[];
+  targetedRevalidationAttemptedRequirementIds: string[];
+  targetedRevalidationSucceededRequirementIds: string[];
+  targetedRevalidationFailedRequirementIds: string[];
+  catalogExpansionAuthorizationCount: number;
+  catalogResolutionRerunCount: number;
+  lastResolutionDidNotResetBudget: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ConversationSession {
   id: string;
   activeTurnId: string | null;
@@ -142,9 +225,12 @@ export interface ConversationSession {
   candidates: Map<string, RegisteredCandidate>;
   recipeCandidateObservations?: Map<string, RecipeCandidateObservation>;
   recipeManifest?: ConversationRecipeManifestState | null;
+  catalogResolution?: ConversationCatalogResolutionState | null;
+  catalogLiveSearchBudget?: ConversationCatalogLiveSearchBudgetState | null;
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
+  terminalOutputAcceptance?: TerminalOutputAcceptanceState | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -177,9 +263,12 @@ export class ConversationStore {
       candidates: new Map(),
       recipeCandidateObservations: new Map(),
       recipeManifest: null,
+      catalogResolution: null,
+      catalogLiveSearchBudget: null,
       manifestRevisionState: null,
       latestConfirmedStore: null,
       shoppingJob: null,
+      terminalOutputAcceptance: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -449,7 +538,217 @@ export function recordRecipeManifestOutput(
     candidateCoverageState: sameGeneration ? existing.candidateCoverageState : {},
   };
   session.recipeManifest = state;
+  if (!sameGeneration) {
+    session.catalogResolution = null;
+    session.catalogLiveSearchBudget = null;
+  }
   return state;
+}
+
+export function recordCatalogResolutionState(
+  session: ConversationSession,
+  result: RecipeCatalogResolutionResult,
+  observedAt = new Date(),
+): ConversationCatalogResolutionState {
+  const manifest = session.recipeManifest;
+  if (!manifest || manifest.manifestId !== result.manifestId) {
+    throw new Error("RECIPE_MANIFEST_NOT_FOUND");
+  }
+  const existing =
+    session.catalogResolution?.manifestId === result.manifestId &&
+    session.catalogResolution.manifestGeneration === manifest.manifestGeneration
+      ? session.catalogResolution
+      : null;
+  const budgetState = ensureCatalogLiveSearchBudgetState(
+    session,
+    result.manifestId,
+    manifest.manifestGeneration,
+    result.broadLiveSearchBudget,
+    observedAt,
+  );
+  const priorRerunCount = budgetState.catalogResolutionRerunCount;
+  budgetState.catalogResolutionRerunCount += 1;
+  budgetState.lastResolutionDidNotResetBudget = priorRerunCount > 0;
+  budgetState.updatedAt = observedAt.toISOString();
+  const catalogGeneration = (existing?.catalogGeneration ?? 0) + 1;
+  const unresolved = new Set<string>([
+    ...result.browserWorkItems.map((item) => item.requirementId),
+    ...result.unresolvedRequirementIds,
+  ]);
+  const timestamp = observedAt.toISOString();
+  const summary: CatalogResolutionSummary = {
+    ...result.output.summary,
+    liveSearchBudget: budgetState.broadLiveSearchBudget,
+    liveSearchBudgetUsed: budgetState.broadLiveSearchAttemptedRequirementIds.length,
+  };
+  const state: ConversationCatalogResolutionState = {
+    manifestId: result.manifestId,
+    manifestGeneration: manifest.manifestGeneration,
+    catalogGeneration,
+    resolutionStatus:
+      unresolved.size > 0 && result.output.status === "complete_with_estimates"
+        ? "incomplete_review_required"
+        : result.output.status,
+    summary,
+    records: result.output.resolutions.map((resolution) => ({
+      requirementId: resolution.requirementId,
+      providerSource: resolution.source,
+      selectedOffer: resolution.selectedOffer,
+      alternatives: resolution.alternatives,
+      freshness: resolution.freshness,
+      verificationRequirements: resolution.alternatives[0]?.verificationRequired ?? [],
+      liveVerificationRequired: resolution.liveVerificationRequired,
+      liveSearchRequired: resolution.liveSearchRequired,
+      proposalState: resolution.proposalState,
+      status: resolution.status,
+      unresolvedReason: resolution.unresolvedReason,
+    })),
+    browserWorkItems: result.browserWorkItems,
+    liveSearchBudget: result.broadLiveSearchBudget,
+    liveSearchBudgetUsed: result.broadLiveSearchUsed,
+    unresolvedRequirementIds: [...unresolved].sort((left, right) => left.localeCompare(right)),
+    createdAt: existing?.createdAt ?? result.createdAt,
+    updatedAt: timestamp,
+  };
+  session.catalogResolution = state;
+  if (session.recipeManifest?.manifestId === result.manifestId) {
+    const required = session.recipeManifest.output.ingredientRequirements
+      .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+      .map((requirement) => requirement.requirementId);
+    const catalogReady = result.output.resolutions
+      .filter((resolution) => resolution.selectedOffer && !resolution.liveVerificationRequired)
+      .map((resolution) => resolution.requirementId);
+    const searched = new Set([...session.recipeManifest.searchedRequirementIds, ...catalogReady]);
+    session.recipeManifest.searchedRequirementIds = [...searched].sort((left, right) =>
+      left.localeCompare(right),
+    );
+    session.recipeManifest.unresolvedRequirementIds = required.filter(
+      (requirementId) => !searched.has(requirementId) || unresolved.has(requirementId),
+    );
+  }
+  return state;
+}
+
+export function recordCatalogCandidateCoverage(
+  session: ConversationSession,
+  options: {
+    manifestId: string;
+    requirementId: string;
+    candidateId: string;
+    source: CatalogSource;
+    observedAt?: Date;
+  },
+): void {
+  const manifest = getConversationRecipeManifest(session, options.manifestId);
+  const observedAt = (options.observedAt ?? new Date()).toISOString();
+  const existing = manifest.candidateCoverageState[options.requirementId];
+  manifest.candidateCoverageState[options.requirementId] = {
+    manifestId: manifest.manifestId,
+    manifestGeneration: manifest.manifestGeneration,
+    requirementId: options.requirementId,
+    batchId: `catalog:${options.source}`,
+    requestId: options.requirementId,
+    candidateIds: uniqueSorted([...(existing?.candidateIds ?? []), options.candidateId]),
+    observedAt,
+    resultStatus: "complete",
+    selectedCandidateId: existing?.selectedCandidateId ?? null,
+    manifestCartCoverage: existing?.manifestCartCoverage ?? null,
+  };
+  recordRecipeCandidateObservation(session, {
+    manifestId: manifest.manifestId,
+    manifestGeneration: manifest.manifestGeneration,
+    requirementId: options.requirementId,
+    candidateId: options.candidateId,
+    requestId: options.requirementId,
+    batchId: `catalog:${options.source}`,
+    storeKey: session.latestConfirmedStore?.normalizedStoreKey ?? "unknown-store",
+    fulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? "unknown",
+    extensionBuild: "catalog",
+    observedAt,
+    resultStatus: "complete",
+  });
+}
+
+export function ensureCatalogLiveSearchBudgetState(
+  session: ConversationSession,
+  manifestId: string,
+  manifestGeneration: number,
+  broadLiveSearchBudget: number,
+  observedAt = new Date(),
+): ConversationCatalogLiveSearchBudgetState {
+  const existing =
+    session.catalogLiveSearchBudget?.manifestId === manifestId &&
+    session.catalogLiveSearchBudget.manifestGeneration === manifestGeneration
+      ? session.catalogLiveSearchBudget
+      : null;
+  if (existing) {
+    existing.broadLiveSearchBudget = broadLiveSearchBudget;
+    existing.updatedAt = observedAt.toISOString();
+    return existing;
+  }
+  const timestamp = observedAt.toISOString();
+  const state: ConversationCatalogLiveSearchBudgetState = {
+    manifestId,
+    manifestGeneration,
+    broadLiveSearchBudget,
+    broadLiveSearchAttemptedRequirementIds: [],
+    broadLiveSearchCompletedRequirementIds: [],
+    broadLiveSearchFailedRequirementIds: [],
+    targetedRevalidationAttemptedRequirementIds: [],
+    targetedRevalidationSucceededRequirementIds: [],
+    targetedRevalidationFailedRequirementIds: [],
+    catalogExpansionAuthorizationCount: 0,
+    catalogResolutionRerunCount: 0,
+    lastResolutionDidNotResetBudget: false,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  session.catalogLiveSearchBudget = state;
+  return state;
+}
+
+export function recordBroadLiveSearchAttempt(
+  session: ConversationSession,
+  manifestId: string,
+  requirementIds: readonly string[],
+  observedAt = new Date(),
+): ConversationCatalogLiveSearchBudgetState {
+  const manifest = getConversationRecipeManifest(session, manifestId);
+  const budget = ensureCatalogLiveSearchBudgetState(
+    session,
+    manifest.manifestId,
+    manifest.manifestGeneration,
+    session.catalogLiveSearchBudget?.broadLiveSearchBudget ?? Math.max(10, Math.ceil(requirementIds.length * 0.2)),
+    observedAt,
+  );
+  budget.broadLiveSearchAttemptedRequirementIds = uniqueSorted([
+    ...budget.broadLiveSearchAttemptedRequirementIds,
+    ...requirementIds,
+  ]);
+  budget.updatedAt = observedAt.toISOString();
+  return budget;
+}
+
+export function recordTargetedRevalidationAttempt(
+  session: ConversationSession,
+  manifestId: string,
+  requirementIds: readonly string[],
+  observedAt = new Date(),
+): ConversationCatalogLiveSearchBudgetState {
+  const manifest = getConversationRecipeManifest(session, manifestId);
+  const budget = ensureCatalogLiveSearchBudgetState(
+    session,
+    manifest.manifestId,
+    manifest.manifestGeneration,
+    session.catalogLiveSearchBudget?.broadLiveSearchBudget ?? 0,
+    observedAt,
+  );
+  budget.targetedRevalidationAttemptedRequirementIds = uniqueSorted([
+    ...budget.targetedRevalidationAttemptedRequirementIds,
+    ...requirementIds,
+  ]);
+  budget.updatedAt = observedAt.toISOString();
+  return budget;
 }
 
 export function getConversationRecipeManifest(
@@ -472,25 +771,76 @@ export function getConversationRecipeManifest(
 export function expandRecipeManifestBatchSearchInput(
   session: ConversationSession,
   input: BatchSearchWalmartProductsInput,
-): BatchSearchWalmartProductsInput {
+): BatchSearchWalmartProductsExecutionInput {
   if ((input.mode ?? "direct") !== "recipe_manifest") {
-    return input;
+    return parseBatchSearchExecutionInput(input);
   }
   const manifest = getConversationRecipeManifest(session, input.manifestId);
   const byRequirementId = new Map(
     manifest.output.ingredientRequirements.map((requirement) => [requirement.requirementId, requirement]),
   );
-  const requests: BatchSearchWalmartRequest[] = (input.requirementIds ?? []).map((requirementId) => {
+  const catalogResolution =
+    session.catalogResolution?.manifestId === manifest.manifestId &&
+    session.catalogResolution.manifestGeneration === manifest.manifestGeneration
+      ? session.catalogResolution
+      : null;
+  const catalogWorkByRequirementId =
+    catalogResolution
+      ? new Map(
+          catalogResolution.browserWorkItems
+            .filter((item) => item.workType === "live_search")
+            .map((item) => [item.requirementId, item]),
+        )
+      : null;
+  const allowedRequirementIds = catalogWorkByRequirementId
+    ? new Set(catalogWorkByRequirementId.keys())
+    : null;
+  const requestedRequirementIds = uniqueSorted(input.requirementIds ?? []);
+  if (catalogResolution) {
+    const invalidRequirementIds = requestedRequirementIds.filter(
+      (requirementId) => !allowedRequirementIds?.has(requirementId),
+    );
+    if (invalidRequirementIds.length > 0) {
+      throw new Error("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
+    }
+    const budgetState = ensureCatalogLiveSearchBudgetState(
+      session,
+      manifest.manifestId,
+      manifest.manifestGeneration,
+      catalogResolution.liveSearchBudget,
+    );
+    const alreadyAttempted = new Set(budgetState.broadLiveSearchAttemptedRequirementIds);
+    const repeatedRequirementIds = requestedRequirementIds.filter((requirementId) =>
+      alreadyAttempted.has(requirementId),
+    );
+    if (repeatedRequirementIds.length > 0) {
+      throw new Error("RECIPE_MANIFEST_INCOMPLETE");
+    }
+    const remainingBudget =
+      budgetState.broadLiveSearchBudget - budgetState.broadLiveSearchAttemptedRequirementIds.length;
+    if (requestedRequirementIds.length > remainingBudget) {
+      throw new Error("RECIPE_MANIFEST_INCOMPLETE");
+    }
+  }
+  const filteredRequirementIds = allowedRequirementIds
+    ? requestedRequirementIds.filter((requirementId) => allowedRequirementIds.has(requirementId))
+    : requestedRequirementIds;
+  const effectiveRequirementIds =
+    filteredRequirementIds.length > 0 || !allowedRequirementIds
+      ? filteredRequirementIds
+      : [...allowedRequirementIds].slice(0, 25);
+  const requests: BatchSearchWalmartRequest[] = effectiveRequirementIds.map((requirementId) => {
     const requirement = byRequirementId.get(requirementId);
     if (!requirement) {
       throw new Error("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
     }
+    const catalogWork = catalogWorkByRequirementId?.get(requirementId) ?? null;
     return {
       requestId: requirement.requirementId.slice(0, 80),
-      query: requirement.preferredSearchQuery,
+      query: catalogWork?.query ?? requirement.preferredSearchQuery,
       ingredient: requirement.displayName,
       quantityNeededText: requirement.remainingQuantityDisplay,
-      preferredPackageText: requirement.preferredPackageText,
+      preferredPackageText: catalogWork?.preferredPackageText ?? requirement.preferredPackageText,
       maximumCandidates: 5,
       required: requirement.required,
       mealUses: requirement.usedBy.slice(0, 12),
@@ -501,6 +851,7 @@ export function expandRecipeManifestBatchSearchInput(
         requirementId: requirement.requirementId,
         ingredientId: requirement.ingredientId,
         displayName: requirement.displayName,
+        form: requirement.form,
         requiredQuantity: requirement.requiredQuantity,
         remainingQuantity: requirement.remainingQuantity,
         requiredQuantityDisplay: requirement.requiredQuantityDisplay,
@@ -509,14 +860,18 @@ export function expandRecipeManifestBatchSearchInput(
       },
     };
   });
+  if (catalogResolution && effectiveRequirementIds.length > 0) {
+    recordBroadLiveSearchAttempt(session, manifest.manifestId, effectiveRequirementIds);
+  }
   const requiredRequirementIds = manifest.output.ingredientRequirements
     .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
     .map((requirement) => requirement.requirementId);
   const batchIndex = manifest.output.internalSearchBatchPlan.findIndex((batch) =>
-    arraysEqual(batch.requirementIds, input.requirementIds ?? []),
+    arraysEqual(batch.requirementIds, effectiveRequirementIds),
   );
   const expanded = {
     ...input,
+    requirementIds: effectiveRequirementIds,
     requests,
     internalProgress: {
       overallTotalRequirements: requiredRequirementIds.length,
@@ -529,7 +884,72 @@ export function expandRecipeManifestBatchSearchInput(
       currentBatchCompleted: 0,
     },
   };
-  return expanded as unknown as BatchSearchWalmartProductsInput;
+  return parseBatchSearchExecutionInput(expanded);
+}
+
+export function expandRecipeManifestRevalidationInput(
+  session: ConversationSession,
+  input: ModelRevalidateWalmartCandidatesInput,
+): RevalidateWalmartCandidatesInput {
+  const manifest = getConversationRecipeManifest(session, input.manifestId);
+  const catalogResolution = session.catalogResolution;
+  if (
+    !catalogResolution ||
+    catalogResolution.manifestId !== manifest.manifestId ||
+    catalogResolution.manifestGeneration !== manifest.manifestGeneration
+  ) {
+    throw new Error("RECIPE_MANIFEST_STALE");
+  }
+  const requestedRequirementIds = uniqueSorted(input.requirementIds);
+  const workByRequirementId = new Map(
+    catalogResolution.browserWorkItems
+      .filter((item) => item.workType === "targeted_revalidation")
+      .map((item) => [item.requirementId, item]),
+  );
+  const recordsByRequirementId = new Map(
+    catalogResolution.records.map((record) => [record.requirementId, record]),
+  );
+  const requests = requestedRequirementIds.map((requirementId) => {
+    const work = workByRequirementId.get(requirementId);
+    const record = recordsByRequirementId.get(requirementId);
+    if (!work || !record) {
+      throw new Error("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
+    }
+    if (!record.selectedOffer || !work.selectedCandidateId || !work.itemId || !work.canonicalProductUrl) {
+      throw new Error("RECIPE_CANDIDATE_NOT_ALLOWED");
+    }
+    if (!record.liveVerificationRequired || record.verificationRequirements.length === 0) {
+      throw new Error("RECIPE_CANDIDATE_STALE");
+    }
+    const observation = record.alternatives[0]?.storeObservation ?? null;
+    return {
+      requestId: requirementId.slice(0, 80),
+      manifestId: manifest.manifestId,
+      requirementId,
+      candidate: {
+        candidateId: record.selectedOffer.offerId,
+        itemId: record.selectedOffer.retailerIdentity.itemId,
+        title: record.selectedOffer.title,
+        brand: record.selectedOffer.brand,
+        sizeText: record.selectedOffer.package.displayText,
+        currentPrice: observation?.price ?? null,
+        unitPriceText: null,
+        rating: null,
+        reviewCount: null,
+        sponsored: false,
+        inStock: observation?.availability !== "out_of_stock",
+        fulfillmentText: observation?.availability ?? null,
+        productUrl: record.selectedOffer.retailerIdentity.canonicalProductUrl,
+        addButtonVisible: false,
+      },
+    };
+  });
+  recordTargetedRevalidationAttempt(session, manifest.manifestId, requestedRequirementIds);
+  return {
+    jobId: input.jobId,
+    manifestId: manifest.manifestId,
+    requests,
+  };
 }
 
 export function recordRecipeManifestBatchSearch(
@@ -553,12 +973,28 @@ export function recordRecipeManifestBatchSearch(
   manifest.unresolvedRequirementIds = required.filter(
     (requirementId) => !searched.has(requirementId),
   );
+  const budgetState = ensureCatalogLiveSearchBudgetState(
+    session,
+    manifest.manifestId,
+    manifest.manifestGeneration,
+    session.catalogLiveSearchBudget?.broadLiveSearchBudget ??
+      session.catalogResolution?.liveSearchBudget ??
+      Math.max(10, Math.ceil(required.length * 0.2)),
+  );
+  const completedRequirementIds: string[] = [];
+  const failedRequirementIds: string[] = [];
   const observedAt = new Date().toISOString();
   for (const result of output.results) {
     const request = requestsById.get(result.requestId);
     const requirementId = request?.requirementId ?? result.requestId;
     if (!requirementId) {
       continue;
+    }
+    if (result.status === "complete" || result.status === "already_satisfied") {
+      completedRequirementIds.push(requirementId);
+    }
+    if (result.status === "failed" || result.status === "no_results" || result.status === "canceled") {
+      failedRequirementIds.push(requirementId);
     }
     manifest.candidateCoverageState[requirementId] = {
       manifestId: manifest.manifestId,
@@ -588,6 +1024,59 @@ export function recordRecipeManifestBatchSearch(
       });
     }
   }
+  budgetState.broadLiveSearchCompletedRequirementIds = uniqueSorted([
+    ...budgetState.broadLiveSearchCompletedRequirementIds,
+    ...completedRequirementIds,
+  ]);
+  budgetState.broadLiveSearchFailedRequirementIds = uniqueSorted([
+    ...budgetState.broadLiveSearchFailedRequirementIds,
+    ...failedRequirementIds,
+  ]);
+  budgetState.updatedAt = observedAt;
+}
+
+export function recordRecipeManifestRevalidation(
+  session: ConversationSession,
+  input: RevalidateWalmartCandidatesInput,
+  output: RevalidateWalmartCandidatesOutput,
+): void {
+  if (!input.manifestId) {
+    return;
+  }
+  const manifest = getConversationRecipeManifest(session, input.manifestId);
+  const requestById = new Map(input.requests.map((request) => [request.requestId, request]));
+  const attemptedRequirementIds = input.requests
+    .map((request) => request.requirementId)
+    .filter((value): value is string => Boolean(value));
+  const succeededRequirementIds: string[] = [];
+  const failedRequirementIds: string[] = [];
+  for (const result of output.results) {
+    const requirementId = result.requirementId ?? requestById.get(result.requestId)?.requirementId ?? null;
+    if (!requirementId) {
+      continue;
+    }
+    if (result.status === "complete") {
+      succeededRequirementIds.push(requirementId);
+      continue;
+    }
+    if (result.status === "unavailable" || result.status === "failed") {
+      failedRequirementIds.push(requirementId);
+    }
+  }
+  const budgetState = recordTargetedRevalidationAttempt(
+    session,
+    manifest.manifestId,
+    attemptedRequirementIds,
+  );
+  budgetState.targetedRevalidationSucceededRequirementIds = uniqueSorted([
+    ...budgetState.targetedRevalidationSucceededRequirementIds,
+    ...succeededRequirementIds,
+  ]);
+  budgetState.targetedRevalidationFailedRequirementIds = uniqueSorted([
+    ...budgetState.targetedRevalidationFailedRequirementIds,
+    ...failedRequirementIds,
+  ]);
+  budgetState.updatedAt = new Date().toISOString();
 }
 
 export function recordShoppingJobPhase(
@@ -723,4 +1212,8 @@ export function getFreshCandidate(
 
 function arraysEqual(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function uniqueSorted(values: readonly string[]): string[] {
+  return [...new Set(values)].sort((left, right) => left.localeCompare(right));
 }

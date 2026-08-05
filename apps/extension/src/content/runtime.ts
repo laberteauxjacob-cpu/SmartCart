@@ -3,12 +3,13 @@ import type {
   ApprovedCartPlanItem,
   ToolCall,
   WalmartStoreSnapshot,
+  RevalidateWalmartCandidateResult,
 } from "@smartcart/contracts";
 import { analyzeCurrentCartPage, getCurrentCartSnapshot } from "./walmart/walmartCartParser.js";
 import { reconcileCartQuantities } from "./walmart/walmartCartReconciler.js";
 import { detectChallenge } from "./walmart/walmartChallengeDetector.js";
 import { detectPageType, getWalmartContext } from "./walmart/walmartPageDetector.js";
-import { addApprovedItem } from "./walmart/walmartProductPage.js";
+import { addApprovedItem, parseCurrentProductIdentity } from "./walmart/walmartProductPage.js";
 import {
   analyzeCurrentSearchPage,
   detectNoResultsState,
@@ -39,6 +40,8 @@ async function executeTool(toolCall: ToolCall, documentId: string): Promise<unkn
       );
     case "get_current_cart_snapshot":
       return getCurrentCartSnapshot();
+    case "revalidate_walmart_candidates":
+      return revalidateCurrentProductPage(toolCall, documentId);
     case "search_walmart_products":
       return {
         query: String(toolCall.arguments.query ?? ""),
@@ -52,6 +55,73 @@ async function executeTool(toolCall: ToolCall, documentId: string): Promise<unkn
     case "present_cart_proposal":
       throw new Error("present_cart_proposal is handled by the SmartCart UI.");
   }
+}
+
+async function revalidateCurrentProductPage(
+  toolCall: ToolCall,
+  documentId: string,
+): Promise<RevalidateWalmartCandidateResult> {
+  const request = (toolCall.arguments.request ?? {}) as Record<string, unknown>;
+  const candidate = (request.candidate ?? {}) as Record<string, unknown>;
+  const observed = parseCurrentProductIdentity();
+  const context = await getWalmartContext(documentId);
+  const expectedItemId = typeof candidate.itemId === "string" ? candidate.itemId : null;
+  const observedItemId = observed.itemId;
+  const challengeDetected = context.challengeDetected || detectChallenge();
+  const itemMatches = Boolean(
+    expectedItemId && observedItemId && expectedItemId === observedItemId,
+  );
+  const requestId = typeof request.requestId === "string" ? request.requestId : "revalidate";
+  const manifestId = typeof request.manifestId === "string" ? request.manifestId : null;
+  const requirementId =
+    typeof request.requirementId === "string" ? request.requirementId : null;
+  if (challengeDetected) {
+    return {
+      requestId,
+      manifestId,
+      requirementId,
+      status: "challenge",
+      candidate: null,
+      challengeDetected: true,
+      diagnosticCode: "WALMART_HUMAN_VERIFICATION",
+    };
+  }
+  if (!itemMatches || !observed.canonicalProductUrl) {
+    return {
+      requestId,
+      manifestId,
+      requirementId,
+      status: "failed",
+      candidate: null,
+      challengeDetected: false,
+      diagnosticCode: "TARGETED_REVALIDATION_IDENTITY_MISMATCH",
+    };
+  }
+  return {
+    requestId,
+    manifestId,
+    requirementId,
+    status: observed.inStock ? "complete" : "unavailable",
+    candidate: {
+      candidateId:
+        typeof candidate.candidateId === "string" ? candidate.candidateId : requestId,
+      itemId: observed.itemId,
+      title: observed.title ?? String(candidate.title ?? "Walmart product"),
+      brand: typeof candidate.brand === "string" ? candidate.brand : null,
+      sizeText: observed.sizeText ?? (typeof candidate.sizeText === "string" ? candidate.sizeText : null),
+      currentPrice: observed.currentPrice,
+      unitPriceText: null,
+      rating: null,
+      reviewCount: null,
+      sponsored: false,
+      inStock: observed.inStock,
+      fulfillmentText: observed.availability,
+      productUrl: observed.canonicalProductUrl,
+      addButtonVisible: false,
+    },
+    challengeDetected: false,
+    diagnosticCode: null,
+  };
 }
 
 export async function getSmartCartContentReadyStatus(documentId: string): Promise<{

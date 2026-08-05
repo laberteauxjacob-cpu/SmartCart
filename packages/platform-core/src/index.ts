@@ -479,10 +479,104 @@ export const SessionReportInputSchema = z
         buildMode: z.string().min(1),
       })
       .strict(),
+    backendBuildIdentity: z
+      .object({
+        commit: z.string().min(1),
+        buildTime: z.string().min(1),
+        extensionVersion: z.string().min(1),
+        buildMode: z.string().min(1),
+      })
+      .strict()
+      .nullable()
+      .default(null),
     mode: z.string().min(1),
+    generatedAt: z.string().datetime().optional(),
+    requestSummary: z.string().max(240).nullable().default(null),
     conversationId: z.string().nullable().default(null),
     manifestId: z.string().nullable().default(null),
+    manifestSummary: z
+      .object({
+        title: z.string().max(180).nullable(),
+        requirementCount: z.number().int().nonnegative(),
+        dishCount: z.number().int().nonnegative(),
+        recipeCount: z.number().int().nonnegative(),
+        internalBatchSizes: z.array(z.number().int().nonnegative()).max(20),
+        unresolvedRequirementIds: z.array(z.string().max(120)).max(200),
+      })
+      .strict()
+      .nullable()
+      .default(null),
     catalogSummary: CatalogResolutionSummarySchema.nullable().default(null),
+    catalogBudget: z
+      .object({
+        manifestGeneration: z.number().int().nonnegative(),
+        catalogGeneration: z.number().int().nonnegative(),
+        totalBroadSearchBudget: z.number().int().nonnegative(),
+        cumulativeBroadSearchAttempted: z.number().int().nonnegative(),
+        remainingBroadSearchBudget: z.number().int().nonnegative(),
+        attemptedBroadSearchRequirementLabels: z.array(z.string().max(160)).max(200),
+        targetedRevalidationRequirementLabels: z.array(z.string().max(160)).max(200),
+        revalidationSuccessLabels: z.array(z.string().max(160)).max(200),
+        revalidationFailureLabels: z.array(z.string().max(160)).max(200),
+        catalogResolutionRerunCount: z.number().int().nonnegative(),
+        repeatedResolutionDidNotResetBudget: z.boolean(),
+      })
+      .strict()
+      .nullable()
+      .default(null),
+    browserTelemetry: z
+      .object({
+        overallRequirements: z.number().int().nonnegative(),
+        completedRequirements: z.number().int().nonnegative(),
+        terminalFailures: z.number().int().nonnegative(),
+        totalAttempts: z.number().int().nonnegative(),
+        poisonedAttempts: z.number().int().nonnegative(),
+        retryCount: z.number().int().nonnegative(),
+        challengeCount: z.number().int().nonnegative(),
+        cooldownCount: z.number().int().nonnegative(),
+        pauseCount: z.number().int().nonnegative(),
+        attemptedRequirements: z
+          .array(
+            z
+              .object({
+                requestId: z.string().max(80),
+                label: z.string().max(160),
+                status: z.string().max(80),
+                attemptCount: z.number().int().nonnegative(),
+                diagnostic: z.string().max(160).nullable(),
+                timingMs: z.number().nonnegative().nullable(),
+              })
+              .strict(),
+          )
+          .max(200),
+        failedRequirements: z
+          .array(
+            z
+              .object({
+                requestId: z.string().max(80),
+                label: z.string().max(160),
+                attemptCount: z.number().int().nonnegative(),
+                diagnostics: z.array(z.string().max(160)).max(12),
+              })
+              .strict(),
+          )
+          .max(100),
+        progressTimeline: z.array(z.string().max(200)).max(80),
+      })
+      .strict()
+      .nullable()
+      .default(null),
+    terminalOutputAcceptance: z
+      .object({
+        attempts: z.number().int().nonnegative(),
+        ingestedObservationCount: z.number().int().nonnegative(),
+        terminalOutputDelivered: z.boolean(),
+        terminalOutputRetryable: z.boolean(),
+        lastError: z.string().max(300).nullable(),
+      })
+      .strict()
+      .nullable()
+      .default(null),
     timing: z.record(z.string(), z.number()).default({}),
     proposalStatus: CatalogProposalStatusSchema.nullable().default(null),
     executionStatus: CartJobStatusSchema.nullable().default(null),
@@ -490,22 +584,39 @@ export const SessionReportInputSchema = z
     checkoutInvoked: z.boolean(),
   })
   .strict();
-export type SessionReportInput = z.infer<typeof SessionReportInputSchema>;
+type ParsedSessionReportInput = z.output<typeof SessionReportInputSchema>;
+export type SessionReportInput = z.input<typeof SessionReportInputSchema>;
 
 export interface SanitizedSessionReport {
   readableSummary: string;
   json: {
-    buildIdentity: SessionReportInput["buildIdentity"];
+    buildIdentity: ParsedSessionReportInput["buildIdentity"];
+    backendBuildIdentity: ParsedSessionReportInput["backendBuildIdentity"];
     mode: string;
+    generatedAt: string;
+    requestSummary: string | null;
     conversationId: string | null;
     manifestId: string | null;
+    manifestSummary: ParsedSessionReportInput["manifestSummary"];
     catalogResolution: CatalogResolutionSummary | null;
+    catalogBudget: ParsedSessionReportInput["catalogBudget"];
+    browserTelemetry: ParsedSessionReportInput["browserTelemetry"];
     providerSourceCounts: Record<string, number>;
     liveSearchBudget: number | null;
     cacheCatalogHits: number | null;
     revalidations: number | null;
     liveSearches: number | null;
     unresolvedRequirements: number | null;
+    browserBroadSearchAttempts: number | null;
+    catalogBackedRequirements: number | null;
+    estimatedRequirements: number | null;
+    manifestOutstandingRequirements: number | null;
+    catalogUnresolvedRequirements: number | null;
+    catalogResolutionRerunCount: number | null;
+    catalogIngestedObservationCount: number | null;
+    terminalOutputDelivered: boolean | null;
+    terminalOutputAcceptanceAttempts: number;
+    terminalOutputLastError: string | null;
     timing: Record<string, number>;
     proposalStatus: string | null;
     executionStatus: string | null;
@@ -517,29 +628,75 @@ export interface SanitizedSessionReport {
 export function createSanitizedSessionReport(input: SessionReportInput): SanitizedSessionReport {
   const parsed = SessionReportInputSchema.parse(input);
   const summary = parsed.catalogSummary;
+  const browser = parsed.browserTelemetry;
+  const terminalAcceptance = parsed.terminalOutputAcceptance;
+  const browserBroadSearchAttempts = browser?.totalAttempts ?? null;
+  const catalogBackedRequirements = summary?.catalogHits ?? null;
+  const estimatedRequirements =
+    summary?.proposalConfidenceDistribution.estimated_catalog_match ?? null;
+  const manifestOutstandingRequirements =
+    parsed.manifestSummary?.unresolvedRequirementIds.length ?? null;
+  const catalogUnresolvedRequirements = summary?.unresolved ?? null;
+  const catalogResolutionRerunCount = parsed.catalogBudget?.catalogResolutionRerunCount ?? null;
+  const catalogIngestedObservationCount =
+    terminalAcceptance?.ingestedObservationCount ?? null;
+  const terminalOutputDelivered = terminalAcceptance?.terminalOutputDelivered ?? null;
+  const terminalOutputAcceptanceAttempts = terminalAcceptance?.attempts ?? 0;
+  const terminalOutputLastError = terminalAcceptance?.lastError ?? null;
   const report: SanitizedSessionReport = {
     readableSummary: [
       `SmartCart ${parsed.mode} session`,
-      `build ${parsed.buildIdentity.extensionVersion} ${parsed.buildIdentity.commit}`,
+      `extension build ${parsed.buildIdentity.extensionVersion} ${parsed.buildIdentity.commit}`,
+      parsed.backendBuildIdentity
+        ? `backend build ${parsed.backendBuildIdentity.extensionVersion} ${parsed.backendBuildIdentity.commit}`
+        : "backend build not available",
+      parsed.manifestSummary
+        ? `${parsed.manifestSummary.requirementCount} manifest requirements, batches ${parsed.manifestSummary.internalBatchSizes.join(", ")}`
+        : "manifest not available",
       summary
-        ? `${summary.totalRequirements} requirements, ${summary.catalogHits} catalog hits, ${summary.liveSearches} live searches, ${summary.unresolved} unresolved`
+        ? `${summary.totalRequirements} requirements, ${summary.catalogHits} catalog-backed, ${summary.liveSearches} catalog-live-source, ${summary.unresolved} catalog unresolved`
         : "catalog resolution not available",
+      parsed.catalogBudget
+        ? `broad-search budget ${parsed.catalogBudget.cumulativeBroadSearchAttempted}/${parsed.catalogBudget.totalBroadSearchBudget}, ${parsed.catalogBudget.remainingBroadSearchBudget} remaining, ${parsed.catalogBudget.catalogResolutionRerunCount} catalog resolutions`
+        : "catalog budget not available",
+      browser
+        ? `${browser.completedRequirements}/${browser.overallRequirements} browser-work requirements complete, ${browser.terminalFailures} terminal failures, ${browser.totalAttempts} browser broad-search attempts`
+        : "browser-work telemetry not available",
+      terminalAcceptance
+        ? `terminal output accepted: ${String(terminalAcceptance.terminalOutputDelivered)}, ingested observations ${terminalAcceptance.ingestedObservationCount}, attempts ${terminalAcceptance.attempts}`
+        : "terminal output acceptance not available",
       `proposal: ${parsed.proposalStatus ?? "unknown"}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
     ].join("\n"),
     json: {
       buildIdentity: parsed.buildIdentity,
+      backendBuildIdentity: parsed.backendBuildIdentity,
       mode: parsed.mode,
+      generatedAt: parsed.generatedAt ?? new Date(0).toISOString(),
+      requestSummary: parsed.requestSummary,
       conversationId: parsed.conversationId,
       manifestId: parsed.manifestId,
+      manifestSummary: parsed.manifestSummary,
       catalogResolution: summary,
+      catalogBudget: parsed.catalogBudget,
+      browserTelemetry: browser,
       providerSourceCounts: summary?.sourceCounts ?? {},
       liveSearchBudget: summary?.liveSearchBudget ?? null,
       cacheCatalogHits: summary?.catalogHits ?? null,
       revalidations: summary?.revalidations ?? null,
       liveSearches: summary?.liveSearches ?? null,
       unresolvedRequirements: summary?.unresolved ?? null,
+      browserBroadSearchAttempts,
+      catalogBackedRequirements,
+      estimatedRequirements,
+      manifestOutstandingRequirements,
+      catalogUnresolvedRequirements,
+      catalogResolutionRerunCount,
+      catalogIngestedObservationCount,
+      terminalOutputDelivered,
+      terminalOutputAcceptanceAttempts,
+      terminalOutputLastError,
       timing: parsed.timing,
       proposalStatus: parsed.proposalStatus,
       executionStatus: parsed.executionStatus,

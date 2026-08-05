@@ -409,6 +409,45 @@ export const ManifestSearchBatchSchema = z
   .strict();
 export type ManifestSearchBatch = z.infer<typeof ManifestSearchBatchSchema>;
 
+export const RecipeCatalogCandidateSummarySchema = z
+  .object({
+    requirementId: z.string().min(1).max(120),
+    candidateId: z.string().min(1).max(120),
+    title: z.string().min(1).max(180),
+    brand: z.string().max(80).nullable(),
+    sizeText: z.string().max(120).nullable(),
+    currentPrice: z.number().nonnegative().nullable(),
+    providerSource: z.string().min(1).max(80),
+    proposalState: z.string().min(1).max(80),
+  })
+  .strict();
+export type RecipeCatalogCandidateSummary = z.infer<
+  typeof RecipeCatalogCandidateSummarySchema
+>;
+
+export const RecipeCatalogResolutionSummarySchema = z
+  .object({
+    status: z.enum(["complete", "complete_with_estimates", "incomplete_review_required", "blocked"]),
+    totalRequirements: z.number().int().nonnegative(),
+    catalogHits: z.number().int().nonnegative(),
+    staleHits: z.number().int().nonnegative(),
+    revalidations: z.number().int().nonnegative(),
+    broadLiveSearchRequired: z.number().int().nonnegative(),
+    liveSearchBudget: z.number().int().nonnegative(),
+    liveSearchBudgetUsed: z.number().int().nonnegative(),
+    unresolvedRequirementIds: z.array(z.string().min(1).max(120)).max(200),
+    browserWorkRequirementIds: z.array(z.string().min(1).max(120)).max(200),
+    targetedRevalidationRequirementIds: z.array(z.string().min(1).max(120)).max(200),
+    liveSearchRequirementIds: z.array(z.string().min(1).max(120)).max(200),
+    catalogCandidates: z.array(RecipeCatalogCandidateSummarySchema).max(200),
+    zeroWriteActions: z.literal(true),
+    checkoutInvoked: z.literal(false),
+  })
+  .strict();
+export type RecipeCatalogResolutionSummary = z.infer<
+  typeof RecipeCatalogResolutionSummarySchema
+>;
+
 export const RecipeUsageSchema = z
   .object({
     dishId: z.string().max(100),
@@ -482,6 +521,7 @@ export const RecipeManifestOutputSchema = z
     ingredientRequirements: z.array(ConsolidatedIngredientRequirementSchema),
     auditIssues: z.array(RecipeAuditIssueSchema),
     internalSearchBatchPlan: z.array(ManifestSearchBatchSchema),
+    catalogResolution: RecipeCatalogResolutionSummarySchema.optional(),
     zeroWriteActions: z.literal(true),
     checkoutInvoked: z.literal(false),
   })

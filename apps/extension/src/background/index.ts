@@ -6,6 +6,8 @@ import type {
   CartExecutionReport,
   CartSnapshot,
   GetVisibleProductCandidatesOutput,
+  RevalidateWalmartCandidateResult,
+  RevalidateWalmartCandidatesOutput,
   RetailerContext,
   StoreVerificationResult,
   SearchStatus,
@@ -65,7 +67,10 @@ import {
   type WalmartContentScriptConnectionDeps,
   type WalmartContentScriptOperation,
 } from "./walmartContentScriptConnection.js";
-import { assertCurrentWriterEligiblePlan } from "@smartcart/contracts";
+import {
+  RevalidateWalmartCandidatesInputSchema,
+  assertCurrentWriterEligiblePlan,
+} from "@smartcart/contracts";
 import { type BatchSearchTabResult } from "./walmartBatchSearch.js";
 import {
   ACTIVE_BATCH_JOB_STORAGE_KEY,
@@ -850,6 +855,9 @@ async function executeToolCall(toolCall: ToolCall): Promise<unknown> {
   if (toolCall.toolName === "batch_search_walmart_products") {
     throw new Error("batch_search_walmart_products must use the SmartCart batch job API.");
   }
+  if (toolCall.toolName === "revalidate_walmart_candidates") {
+    return executeWalmartCandidateRevalidation(toolCall);
+  }
   const tab = await ensureWalmartTab();
   if (!tab.id) {
     throw new Error("No usable Walmart tab is available.");
@@ -962,6 +970,75 @@ async function executeWalmartSearch(tabId: number, toolCall: ToolCall): Promise<
   const status = makeSearchStatus(attempt, landing, method, code, diagnostic);
   logSearchStatus(status);
   return status;
+}
+
+async function executeWalmartCandidateRevalidation(
+  toolCall: ToolCall,
+): Promise<RevalidateWalmartCandidatesOutput> {
+  const input = RevalidateWalmartCandidatesInputSchema.parse(toolCall.arguments);
+  const tab = await ensureWalmartTab();
+  if (!tab.id) {
+    throw new Error("No usable Walmart tab is available.");
+  }
+  const tabId = tab.id;
+  const results: RevalidateWalmartCandidateResult[] = [];
+  let latestContext: RetailerContext | null = null;
+
+  for (const request of input.requests) {
+    await chrome.tabs.update(tabId, { url: request.candidate.productUrl });
+    const ready = await waitForContentReady(tabId, 15000);
+    const challenge = detectWalmartHumanVerification({
+      challengeDetected: ready?.challengeDetected ?? false,
+      pageType: ready?.pageType ?? null,
+      url: ready?.currentUrl ?? request.candidate.productUrl,
+      documentNonce: ready?.documentNonce ?? null,
+    });
+    if (challenge.detected) {
+      results.push({
+        requestId: request.requestId,
+        manifestId: request.manifestId ?? input.manifestId ?? null,
+        requirementId: request.requirementId ?? null,
+        status: "challenge",
+        candidate: null,
+        challengeDetected: true,
+        diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC,
+      });
+      break;
+    }
+    latestContext = await tryGetFreshWalmartContext(tabId, toolCall);
+    const result = await sendToContent<RevalidateWalmartCandidateResult>(tabId, {
+      type: "SMARTCART_TOOL",
+      toolCall: {
+        ...toolCall,
+        callId: `${toolCall.callId}:${request.requestId}`.slice(0, 120),
+        arguments: {
+          request: {
+            ...request,
+            manifestId: request.manifestId ?? input.manifestId ?? null,
+          },
+        },
+      },
+    });
+    results.push(result);
+    if (result.challengeDetected) {
+      break;
+    }
+  }
+
+  const anyChallenge = results.some((result) => result.status === "challenge");
+  const allComplete =
+    results.length === input.requests.length &&
+    results.every((result) => result.status === "complete" || result.status === "unavailable");
+  return {
+    jobId: input.jobId,
+    manifestId: input.manifestId ?? null,
+    status: anyChallenge ? "challenge" : allComplete ? "complete" : "partial",
+    results,
+    storeKey: latestContext?.storeContext?.normalizedStoreKey ?? null,
+    fulfillmentMode: latestContext?.fulfillmentMode ?? "unknown",
+    zeroWriteActions: true,
+    checkoutInvoked: false,
+  };
 }
 
 async function readCurrentCartSnapshotFromTemporaryTab(): Promise<CartSnapshot> {

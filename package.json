@@ -19,6 +19,8 @@
     "benchmark:shopping-resilience": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-shopping-resilience.ts",
     "benchmark:catalog-resolution": "pnpm --filter @smartcart/catalog-core exec tsx ../../scripts/benchmark-catalog-resolution.ts",
     "benchmark:platform-cart-job": "pnpm --filter @smartcart/platform-core exec tsx ../../scripts/benchmark-platform-cart-job.ts",
+    "benchmark:catalog-integration": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-catalog-integration.ts",
+    "benchmark:session-report": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-session-report.ts",
     "build:metadata": "node scripts/generate-build-metadata.mjs production",
     "build": "pnpm build:metadata && pnpm --filter @smartcart/recipe-core build && pnpm --filter @smartcart/catalog-core build && pnpm --filter @smartcart/platform-core build && pnpm --filter @smartcart/contracts build && pnpm --filter @smartcart/retailer-core build && pnpm --filter @smartcart/test-fixtures build && pnpm --filter @smartcart/server build && pnpm --filter @smartcart/extension build",
     "typecheck": "tsc -b packages/recipe-core packages/catalog-core packages/platform-core packages/contracts packages/retailer-core packages/test-fixtures apps/server --pretty false && pnpm --filter @smartcart/extension typecheck && tsc -p tsconfig.json --noEmit --pretty false",

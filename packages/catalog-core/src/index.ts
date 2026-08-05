@@ -75,6 +75,7 @@ export const CanonicalProductRequirementSchema = z
     productCategory: z.string().min(1),
     compatibleDimensions: z.array(QuantityDimensionSchema).min(1),
     quantityNeededText: z.string().min(1),
+    preferredSearchQuery: z.string().min(1).optional(),
     preferredPackageText: z.string().optional(),
     required: z.boolean().default(true),
     brandConstraints: z.array(z.string().min(1)).default([]),
@@ -192,8 +193,8 @@ export const CatalogResolutionPolicySchema = z
   .object({
     now: z.string().datetime(),
     identityFreshMs: z.number().int().positive().default(30 * 24 * 60 * 60 * 1000),
-    priceFreshMs: z.number().int().positive().default(24 * 60 * 60 * 1000),
-    availabilityFreshMs: z.number().int().positive().default(6 * 60 * 60 * 1000),
+    priceFreshMs: z.number().int().positive().default(30 * 60 * 1000),
+    availabilityFreshMs: z.number().int().positive().default(30 * 60 * 1000),
     maximumLiveSearchRequirements: z.number().int().nonnegative(),
     allowEstimatedProposals: z.boolean().default(true),
     approvalRequiresFreshPrice: z.boolean().default(true),
@@ -301,6 +302,16 @@ export interface SanitizedCatalogDiagnostics {
   storeObservations: StoreOfferObservation[];
   exportedAt: string;
 }
+
+export const SanitizedCatalogDiagnosticsSchema = z
+  .object({
+    schemaVersion: z.string().min(1),
+    productFamilies: z.array(ProductFamilySchema),
+    retailerOffers: z.array(RetailerOfferSchema),
+    storeObservations: z.array(StoreOfferObservationSchema),
+    exportedAt: z.string().datetime(),
+  })
+  .strict();
 
 export class InMemoryCatalogRepository implements CatalogRepository {
   private readonly productFamilies = new Map<string, ProductFamily>();
@@ -494,8 +505,8 @@ export class KnownCandidateRevalidationProvider implements CandidateProvider {
   }
 }
 
-export class LiveWalmartSearchProvider implements CandidateProvider {
-  readonly name = "LiveWalmartSearchProvider";
+export class SyntheticLiveWalmartSearchProvider implements CandidateProvider {
+  readonly name = "SyntheticLiveWalmartSearchProvider";
   readonly source = "live_walmart_search" as const;
 
   async resolve(
@@ -515,13 +526,28 @@ export class LiveWalmartSearchProvider implements CandidateProvider {
   }
 }
 
+/**
+ * Compatibility alias for older tests. Production code must use
+ * productionCandidateProviders() and route live discovery through browser work.
+ */
+export class LiveWalmartSearchProvider extends SyntheticLiveWalmartSearchProvider {}
+
 export function defaultCandidateProviders(): CandidateProvider[] {
   return [
     new HouseholdHistoryProvider(),
     new StoreCatalogProvider(),
     new GlobalCatalogProvider(),
     new KnownCandidateRevalidationProvider(),
-    new LiveWalmartSearchProvider(),
+    new SyntheticLiveWalmartSearchProvider(),
+  ];
+}
+
+export function productionCandidateProviders(): CandidateProvider[] {
+  return [
+    new HouseholdHistoryProvider(),
+    new StoreCatalogProvider(),
+    new GlobalCatalogProvider(),
+    new KnownCandidateRevalidationProvider(),
   ];
 }
 
@@ -550,15 +576,24 @@ export async function resolveCatalogRequirements(
       });
       providerDiagnostics.push(...result.diagnostics);
       if (result.candidates.length > 0) {
-        selected = rankCandidates(result.candidates, parsed.userPreferences)[0] ?? null;
-        if (selected) {
+        const nextSelected = rankCandidates(result.candidates, parsed.userPreferences)[0] ?? null;
+        if (nextSelected) {
           if (provider.source !== "known_candidate_revalidation") {
-            knownCandidatesByRequirementId.set(requirement.requirementId, result.candidates);
+            const existingKnown = knownCandidatesByRequirementId.get(requirement.requirementId) ?? [];
+            const existingHasStoreObservation = existingKnown.some((candidate) => candidate.storeObservation);
+            if (provider.source !== "global_catalog" || !existingHasStoreObservation) {
+              knownCandidatesByRequirementId.set(requirement.requirementId, result.candidates);
+            }
+          }
+          const replacedSelection = shouldReplaceSelectedCandidate(selected, nextSelected);
+          if (replacedSelection) {
+            selected = nextSelected;
           }
           if (
-            selected.verificationRequired.length === 0 ||
-            provider.source === "live_walmart_search" ||
-            provider.source === "known_candidate_revalidation"
+            replacedSelection &&
+            (nextSelected.verificationRequired.length === 0 ||
+              provider.source === "live_walmart_search" ||
+              provider.source === "known_candidate_revalidation")
           ) {
             break;
           }
@@ -603,6 +638,7 @@ export function makeCatalogBenchmarkRequirements(count: number): CanonicalProduc
     productCategory: "grocery",
     compatibleDimensions: ["count"],
     quantityNeededText: "1 package",
+    preferredSearchQuery: `Ingredient ${index}`,
     preferredPackageText: "standard package",
     required: true,
     brandConstraints: index % 13 === 0 ? ["Great Value"] : [],
@@ -733,6 +769,31 @@ function rankCandidates(
       right.verificationRequired.length;
     return rightScore - leftScore || left.offer.offerId.localeCompare(right.offer.offerId);
   });
+}
+
+function shouldReplaceSelectedCandidate(
+  current: CatalogCandidate | null,
+  next: CatalogCandidate,
+): boolean {
+  if (!current) {
+    return true;
+  }
+  if (next.source === "live_walmart_search" || next.source === "known_candidate_revalidation") {
+    return true;
+  }
+  if (current.verificationRequired.length === 0) {
+    return false;
+  }
+  if (next.verificationRequired.length === 0) {
+    return true;
+  }
+  if (current.storeObservation && !next.storeObservation) {
+    return false;
+  }
+  if (!current.storeObservation && next.storeObservation) {
+    return true;
+  }
+  return next.verificationRequired.length < current.verificationRequired.length;
 }
 
 function resolutionFromCandidate(

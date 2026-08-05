@@ -1,16 +1,53 @@
 import cors from "@fastify/cors";
 import {
   ChatRequestSchema,
+  CartExecutionReportSchema,
   ProposalApprovalRequestSchema,
   type ApprovedCartPlan,
   ApprovedCartPlanSchema,
 } from "@smartcart/contracts";
 import Fastify, { type FastifyInstance } from "fastify";
+import { z } from "zod";
 import type { SmartCartConfig } from "../config.js";
 import { SmartCartAgent } from "../agent/smartCartAgent.js";
 import { BACKEND_BUILD_IDENTITY } from "../buildIdentity.js";
 import { SMARTCART_TOOL_SCHEMA_REVISION } from "../openai/toolDefinitions.js";
 import { validateApprovedCartPlan } from "../security/approval.js";
+
+const BuildIdentityRequestSchema = z
+  .object({
+    commit: z.string().min(1),
+    buildTime: z.string().min(1),
+    extensionVersion: z.string().min(1),
+    buildMode: z.string().min(1),
+  })
+  .strict();
+
+const SessionReportRequestSchema = z
+  .object({
+    conversationId: z.string().uuid().nullable().optional(),
+    extensionBuildIdentity: BuildIdentityRequestSchema,
+    batchJob: z.unknown().optional(),
+    proposalStatus: z
+      .enum(["complete", "complete_with_estimates", "incomplete_review_required", "blocked"])
+      .nullable()
+      .optional(),
+    executionStatus: z
+      .enum(["created", "assigned", "permission_requested", "running", "completed", "failed", "canceled"])
+      .nullable()
+      .optional(),
+    zeroWriteActions: z.boolean().optional(),
+    checkoutInvoked: z.boolean().optional(),
+  })
+  .strict();
+
+const CatalogCartExecutionIngestRequestSchema = z
+  .object({
+    conversationId: z.string().uuid().nullable().optional(),
+    approvedPlan: ApprovedCartPlanSchema,
+    report: CartExecutionReportSchema,
+  })
+  .strict();
 
 export async function buildServer(config: SmartCartConfig): Promise<FastifyInstance> {
   const fastify = Fastify({
@@ -75,10 +112,27 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
       return reply.code(400).send({ error: parsed.error.message });
     }
     try {
-      const approvedPlan = agent.approveProposal(parsed.data.conversationId, parsed.data.proposal);
+      const approvedPlan = await agent.approveProposal(parsed.data.conversationId, parsed.data.proposal);
       return { approvedPlan };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Proposal is not approval eligible.";
+      return reply.code(400).send({ error: message.slice(0, 240) });
+    }
+  });
+
+  fastify.post("/api/catalog/cart-execution-report", async (request, reply) => {
+    const parsed = CatalogCartExecutionIngestRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.message });
+    }
+    try {
+      return agent.ingestCartExecutionReport({
+        conversationId: parsed.data.conversationId ?? null,
+        approvedPlan: parsed.data.approvedPlan,
+        report: parsed.data.report,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Cart execution report was not accepted.";
       return reply.code(400).send({ error: message.slice(0, 240) });
     }
   });
@@ -95,6 +149,23 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
       const message = error instanceof Error ? error.message : "Invalid approval token.";
       return reply.code(400).send({ valid: false, error: message });
     }
+  });
+
+  fastify.post("/api/session-report", async (request, reply) => {
+    const parsed = SessionReportRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.message });
+    }
+    return agent.createSessionReport({
+      conversationId: parsed.data.conversationId ?? null,
+      extensionBuildIdentity: parsed.data.extensionBuildIdentity,
+      backendBuildIdentity: BACKEND_BUILD_IDENTITY,
+      batchJob: parsed.data.batchJob,
+      proposalStatus: parsed.data.proposalStatus ?? null,
+      executionStatus: parsed.data.executionStatus ?? null,
+      zeroWriteActions: parsed.data.zeroWriteActions ?? true,
+      checkoutInvoked: parsed.data.checkoutInvoked ?? false,
+    });
   });
 
   fastify.post("/api/conversations", async () => ({ conversationId: agent.newConversation() }));

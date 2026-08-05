@@ -5,6 +5,7 @@ import {
 } from "../apps/server/src/openai/toolDefinitions.js";
 import {
   getToolInputSchema,
+  ModelRevalidateWalmartCandidatesInputSchema,
   MODEL_RECIPE_CATEGORIES,
   MODEL_RECIPE_TEMPLATE_IDS,
   ModelRecipeManifestInputSchema,
@@ -152,7 +153,7 @@ function modelGeneratedManifestInput(): Record<string, unknown> {
 
 describe("OpenAI tool definition compatibility", () => {
   it("declares the schema revision that live health checks use to detect stale servers", () => {
-    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("recipe-acceptance-readiness-v1");
+    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("catalog-revalidation-v1");
   });
 
   it("exposes the deterministic recipe manifest tool", () => {
@@ -266,6 +267,43 @@ describe("OpenAI tool definition compatibility", () => {
       "requests",
       "refresh",
     ]);
+  });
+
+  it("exposes model-facing targeted revalidation without product identity fields", () => {
+    const tool = smartCartToolDefinitions.find(
+      (definition) => definition.name === "revalidate_walmart_candidates",
+    );
+    const properties = (tool?.parameters.properties ?? {}) as Record<string, unknown>;
+    const modelInput = {
+      jobId: "revalidate-job",
+      manifestId: "manifest-1",
+      requirementIds: ["req-butter"],
+    };
+
+    expect(tool).toBeTruthy();
+    expect(Object.keys(properties).sort()).toEqual([
+      "jobId",
+      "manifestId",
+      "requirementIds",
+    ]);
+    expect(tool?.parameters.required).toEqual(["jobId", "manifestId", "requirementIds"]);
+    expect(ModelRevalidateWalmartCandidatesInputSchema.safeParse(modelInput).success).toBe(true);
+    expect(getToolInputSchema("revalidate_walmart_candidates").safeParse(modelInput).success).toBe(true);
+    expect(
+      getToolInputSchema("revalidate_walmart_candidates").safeParse({
+        ...modelInput,
+        requests: [],
+        candidate: {
+          productUrl: "https://www.walmart.com/ip/example/123",
+          itemId: "123",
+          title: "Model supplied product",
+        },
+      }).success,
+    ).toBe(false);
+    expect(properties).not.toHaveProperty("requests");
+    expect(properties).not.toHaveProperty("candidate");
+    expect(properties).not.toHaveProperty("productUrl");
+    expect(properties).not.toHaveProperty("itemId");
   });
 
   it("contains no unsupported format keywords in any SmartCart tool schema", () => {
