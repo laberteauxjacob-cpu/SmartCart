@@ -1,6 +1,7 @@
 import cors from "@fastify/cors";
 import {
   ChatRequestSchema,
+  CartExecutionReportSchema,
   ProposalApprovalRequestSchema,
   type ApprovedCartPlan,
   ApprovedCartPlanSchema,
@@ -37,6 +38,14 @@ const SessionReportRequestSchema = z
       .optional(),
     zeroWriteActions: z.boolean().optional(),
     checkoutInvoked: z.boolean().optional(),
+  })
+  .strict();
+
+const CatalogCartExecutionIngestRequestSchema = z
+  .object({
+    conversationId: z.string().uuid().nullable().optional(),
+    approvedPlan: ApprovedCartPlanSchema,
+    report: CartExecutionReportSchema,
   })
   .strict();
 
@@ -103,10 +112,27 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
       return reply.code(400).send({ error: parsed.error.message });
     }
     try {
-      const approvedPlan = agent.approveProposal(parsed.data.conversationId, parsed.data.proposal);
+      const approvedPlan = await agent.approveProposal(parsed.data.conversationId, parsed.data.proposal);
       return { approvedPlan };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Proposal is not approval eligible.";
+      return reply.code(400).send({ error: message.slice(0, 240) });
+    }
+  });
+
+  fastify.post("/api/catalog/cart-execution-report", async (request, reply) => {
+    const parsed = CatalogCartExecutionIngestRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.message });
+    }
+    try {
+      return agent.ingestCartExecutionReport({
+        conversationId: parsed.data.conversationId ?? null,
+        approvedPlan: parsed.data.approvedPlan,
+        report: parsed.data.report,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Cart execution report was not accepted.";
       return reply.code(400).send({ error: message.slice(0, 240) });
     }
   });

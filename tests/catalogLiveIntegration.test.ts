@@ -17,6 +17,8 @@ import {
 import type {
   BatchSearchWalmartProductsInput,
   BatchSearchWalmartProductsOutput,
+  CartExecutionReport,
+  CartProposal,
   ModelCartProposal,
   ProductCandidate,
 } from "@smartcart/contracts";
@@ -36,6 +38,7 @@ import {
 } from "../apps/server/src/catalog/catalogResolutionService.js";
 import { ConversationStore, expandRecipeManifestBatchSearchInput, recordCatalogResolutionState, recordRecipeManifestOutput } from "../apps/server/src/sessions/conversationStore.js";
 import type { ResponsesStepResult, ValidatedToolOutputForOpenAI } from "../apps/server/src/openai/openaiResponsesClient.js";
+import { createApprovedCartPlan } from "../apps/server/src/security/approval.js";
 
 const now = "2026-08-05T00:00:00.000Z";
 const testConfig: SmartCartConfig = {
@@ -162,6 +165,72 @@ describe("catalog live workflow integration", () => {
     expect(result.output.summary.catalogHits).toBe(1);
     expect(result.browserWorkItems).toHaveLength(0);
     expect(result.unresolvedRequirementIds).toHaveLength(0);
+  });
+
+  it("ingests already-satisfied existing-cart lines when exact package evidence is present", async () => {
+    const manifest = makeManifest(1);
+    const input = makeBatchInput(manifest);
+    const output = makeAlreadySatisfiedBatchOutput(input);
+    const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+
+    expect(await service.ingestBatchSearchOutput(input, output)).toBe(1);
+
+    const result = await service.resolveRecipeManifest({
+      conversationId: "conversation-existing-cart",
+      manifest,
+      store: walmartStore("mesa", "pickup"),
+      now: new Date(now),
+    });
+
+    expect(result.output.summary.householdHistoryHits).toBe(1);
+    expect(result.browserWorkItems).toHaveLength(0);
+  });
+
+  it("ingests server-approved recipe proposal selections as household history", async () => {
+    const manifest = makeManifest(1);
+    const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+    const proposal = makeApprovedSelectionProposal(manifest);
+
+    expect(
+      await service.ingestApprovedProposalSelections(proposal, manifest, walmartStore("mesa", "pickup")),
+    ).toBe(1);
+
+    const result = await service.resolveRecipeManifest({
+      conversationId: "conversation-approved-selection",
+      manifest,
+      store: walmartStore("mesa", "pickup"),
+      now: new Date(now),
+    });
+
+    expect(result.output.summary.householdHistoryHits).toBe(1);
+    expect(result.output.resolutions[0]?.selectedOffer?.offerId).toBe("selected-alt-req-00");
+  });
+
+  it("ingests successful post-add cart verification through the signed execution-report boundary", async () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = makeManifest(1);
+    recordRecipeManifestOutput(session, manifest, "turn-cart-report");
+    const repository = new InMemoryCatalogRepository();
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new CatalogAwareRecipeClient(),
+      catalogResolutionService: createCatalogResolutionService({ repository }),
+    });
+    const proposal = makeApprovedSelectionProposal(manifest);
+    const approvedPlan = createApprovedCartPlan(proposal, testConfig.approvalSecret, walmartStore("mesa", "pickup"));
+    const report = makeSuccessfulCartExecutionReport(approvedPlan);
+
+    const result = await agent.ingestCartExecutionReport({
+      conversationId: session.id,
+      approvedPlan,
+      report,
+    });
+
+    expect(result.ingestedCount).toBe(1);
+    const diagnostics = await repository.exportDiagnostics();
+    expect(diagnostics.retailerOffers.map((offer) => offer.offerId)).toContain("selected-alt-req-00");
+    expect(diagnostics.storeObservations).toHaveLength(1);
   });
 
   it("invalidates store and fulfillment observations without losing product identity", async () => {
@@ -352,6 +421,14 @@ class FreshManifestCatalogService implements CatalogResolutionService {
   }
 
   async ingestRevalidationOutput(): Promise<number> {
+    return 0;
+  }
+
+  async ingestApprovedProposalSelections(): Promise<number> {
+    return 0;
+  }
+
+  async ingestCartExecutionReport(): Promise<number> {
     return 0;
   }
 
@@ -689,6 +766,149 @@ function makeBatchOutput(input: BatchSearchWalmartProductsInput): BatchSearchWal
     existingCartItems: [],
     zeroWriteActions: true,
     checkoutInvoked: false,
+  };
+}
+
+function makeAlreadySatisfiedBatchOutput(input: BatchSearchWalmartProductsInput): BatchSearchWalmartProductsOutput {
+  const request = input.requests[0]!;
+  const line = {
+    itemId: "100000",
+    title: "Ingredient 0 live result, 1 count",
+    quantity: 1,
+    unitPrice: 1.23,
+    lineTotal: 1.23,
+    productUrl: "https://www.walmart.com/ip/live/100000",
+  };
+  return {
+    ...makeBatchOutput(input),
+    results: [
+      {
+        requestId: request.requestId,
+        query: request.query,
+        status: "already_satisfied",
+        candidates: [],
+        diagnosticCode: null,
+        alreadySatisfiedBy: line,
+        manifestCartCoverage: {
+          requirementId: request.requirementId!,
+          status: "fully_covered",
+          matchedCartLines: [line],
+          parsedExistingPackageContents: [packageDescriptor("cart-line-package")],
+          existingPackageCount: 1,
+          existingCoveredQuantity: { value: 1, unit: "each" },
+          remainingQuantity: { value: 0, unit: "each" },
+          existingCoveredQuantityDisplay: "1 each",
+          remainingQuantityDisplay: "0 each",
+          diagnosticCodes: [],
+        },
+        cacheHit: false,
+        retryCount: 0,
+      },
+    ],
+    existingCartItems: [line],
+  };
+}
+
+function makeApprovedSelectionProposal(manifest: RecipeManifestOutput): CartProposal {
+  const requirement = manifest.ingredientRequirements[0]!;
+  return {
+    proposalMode: "recipe_manifest",
+    summary: "Approved catalog alternative.",
+    budget: null,
+    estimatedSubtotal: 2.5,
+    manifestId: manifest.manifestId,
+    recipePlanSummary: null,
+    approvalEligible: true,
+    quantityAwareWriteRequired: false,
+    approvalBlockingIssues: [],
+    expectedStore: walmartStore("mesa", "pickup"),
+    items: [
+      {
+        requestId: requirement.requirementId,
+        requestedItem: requirement.displayName,
+        manifestId: manifest.manifestId,
+        requirementId: requirement.requirementId,
+        candidateId: "selected-alt-req-00",
+        itemId: "100000",
+        title: "Ingredient 0 selected alternative",
+        brand: "Great Value",
+        sizeText: "1 count",
+        productUrl: "https://www.walmart.com/ip/live/100000",
+        quantity: 1,
+        unitPrice: 2.5,
+        estimatedLineTotal: 2.5,
+        reason: "Selected by the user from returned Walmart alternatives.",
+        confidence: "high",
+        availability: "pickup",
+        alternatives: [],
+        requiredQuantityDisplay: requirement.requiredQuantityDisplay,
+        packageContents: packageDescriptor("selected-alt-req-00"),
+        coverageStatus: "covered",
+        approvalBlockingIssues: [],
+        mathematicallyCovered: true,
+        approvalEligible: true,
+        currentWriterSupported: true,
+        quantityAwareWriteRequired: false,
+      },
+    ],
+    estimatedSavingsNotes: [],
+    warnings: [],
+  };
+}
+
+function makeSuccessfulCartExecutionReport(
+  approvedPlan: ReturnType<typeof createApprovedCartPlan>,
+): CartExecutionReport {
+  const item = approvedPlan.items[0]!;
+  return {
+    planId: approvedPlan.planId,
+    status: "completed",
+    checkoutInvoked: false,
+    results: [
+      {
+        requestId: item.requestId,
+        itemId: item.itemId,
+        title: item.title,
+        requestedQuantity: 1,
+        verifiedQuantity: 1,
+        status: "added",
+        message: "Verified cart delta. No repeat Add click or checkout.",
+      },
+    ],
+    finalCart: {
+      items: [
+        {
+          itemId: item.itemId,
+          title: item.title,
+          quantity: 1,
+          unitPrice: item.unitPrice,
+          lineTotal: item.unitPrice,
+          productUrl: item.canonicalProductUrl,
+        },
+      ],
+      subtotal: item.unitPrice,
+      itemCount: 1,
+      challengeDetected: false,
+    },
+    subtotalVerified: true,
+    warnings: [],
+  };
+}
+
+function packageDescriptor(packageId: string) {
+  return {
+    packageId,
+    dimension: "count" as const,
+    amountPerUnit: { value: 1, unit: "each" as const },
+    unitsPerPackage: 1,
+    totalContents: { value: 1, unit: "each" as const },
+    displayText: "1 count",
+    variableWeight: false,
+    minimumContents: null,
+    maximumContents: null,
+    purchaseLimit: null,
+    confidence: "high" as const,
+    parseSource: "manual" as const,
   };
 }
 

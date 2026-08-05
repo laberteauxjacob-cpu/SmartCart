@@ -698,6 +698,11 @@ export function App() {
         serverUrl: SERVER_URL,
       })) as CartExecutionReport;
       setExecutionReport(report);
+      await postJson("/api/catalog/cart-execution-report", {
+        conversationId: conversationIdRef.current ?? null,
+        approvedPlan: approved,
+        report,
+      }).catch(() => undefined);
       appendMessage(
         report.status === "completed" || report.status === "read_only" ? "assistant" : "error",
         report.status === "completed"

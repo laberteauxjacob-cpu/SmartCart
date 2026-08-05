@@ -8,6 +8,8 @@ import type {
 import {
   BatchSearchWalmartProductsInputSchema,
   BatchSearchWalmartProductsOutputSchema,
+  ApprovedCartPlanSchema,
+  CartExecutionReportSchema,
   CartProposalSchema,
   assertCurrentWriterEligibleProposal,
   evaluateCurrentWriterEligibility,
@@ -37,7 +39,7 @@ import {
   type CatalogResolutionService,
   type RecipeCatalogResolutionResult,
 } from "../catalog/catalogResolutionService.js";
-import { createApprovedCartPlan } from "../security/approval.js";
+import { createApprovedCartPlan, validateApprovedCartPlan } from "../security/approval.js";
 import {
   cloneChatResponse,
   ConversationStore,
@@ -718,7 +720,7 @@ export class SmartCartAgent {
     return this.conversations.delete(id);
   }
 
-  public approveProposal(conversationId: string | undefined, proposal: unknown) {
+  public async approveProposal(conversationId: string | undefined, proposal: unknown) {
     const session = this.conversations.getOrCreate(conversationId);
     const parsed = CartProposalSchema.parse(proposal);
     assertCurrentWriterEligibleProposal(parsed);
@@ -726,11 +728,45 @@ export class SmartCartAgent {
       ...resolveEditableCartProposal(session, parsed),
       expectedStore: session.latestConfirmedStore,
     });
+    await this.catalogResolutionService.ingestApprovedProposalSelections(
+      resolved,
+      session.recipeManifest?.output ?? null,
+      session.latestConfirmedStore,
+    );
+    if (session.recipeManifest) {
+      await this.resolveCatalogForManifest(session, session.recipeManifest.output);
+    }
     return createApprovedCartPlan(
       resolved,
       this.config.approvalSecret,
       session.latestConfirmedStore,
     );
+  }
+
+  public async ingestCartExecutionReport(input: {
+    conversationId?: string | null;
+    approvedPlan: unknown;
+    report: unknown;
+  }): Promise<{ ingestedCount: number }> {
+    const plan = validateApprovedCartPlan(
+      ApprovedCartPlanSchema.parse(input.approvedPlan),
+      this.config.approvalSecret,
+    );
+    const report = CartExecutionReportSchema.parse(input.report);
+    if (report.planId !== plan.planId) {
+      throw new Error("Cart execution report does not match the approved plan.");
+    }
+    const session = this.conversations.get(input.conversationId ?? undefined);
+    const ingestedCount = await this.catalogResolutionService.ingestCartExecutionReport(
+      plan,
+      report,
+      session?.recipeManifest?.output ?? null,
+      session?.latestConfirmedStore ?? plan.expectedStore ?? null,
+    );
+    if (session?.recipeManifest) {
+      await this.resolveCatalogForManifest(session, session.recipeManifest.output);
+    }
+    return { ingestedCount };
   }
 
   public createSessionReport(input: {

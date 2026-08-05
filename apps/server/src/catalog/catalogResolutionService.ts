@@ -1,8 +1,12 @@
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import type {
+  ApprovedCartPlan,
   BatchSearchWalmartProductsInput,
   BatchSearchWalmartProductsOutput,
+  CartExecutionReport,
+  CartLine,
+  CartProposal,
   ProductCandidate,
   RevalidateWalmartCandidatesInput,
   RevalidateWalmartCandidatesOutput,
@@ -21,6 +25,7 @@ import {
   type CatalogResolution,
   type CatalogSource,
   type FulfillmentMode,
+  type PackageDescriptor as CatalogPackageDescriptor,
   type ProductFamily,
   type ResolveCatalogRequirementsInput,
   type ResolveCatalogRequirementsOutput,
@@ -96,6 +101,17 @@ export interface CatalogResolutionService {
   ingestRevalidationOutput(
     input: RevalidateWalmartCandidatesInput,
     output: RevalidateWalmartCandidatesOutput,
+  ): Promise<number>;
+  ingestApprovedProposalSelections(
+    proposal: CartProposal,
+    manifest: RecipeManifestOutput | null,
+    store: WalmartStoreSnapshot | null,
+  ): Promise<number>;
+  ingestCartExecutionReport(
+    plan: ApprovedCartPlan,
+    report: CartExecutionReport,
+    manifest: RecipeManifestOutput | null,
+    store: WalmartStoreSnapshot | null,
   ): Promise<number>;
   exportSanitizedCatalog(): Promise<SanitizedCatalogDiagnostics>;
   clearCatalog(): Promise<void>;
@@ -276,6 +292,10 @@ export function createCatalogResolutionService(
     ingestBatchSearchOutput: (input, output) => ingestBatchSearchOutput(repository, input, output),
     ingestRevalidationOutput: (input, output) =>
       ingestRevalidationOutput(repository, input, output),
+    ingestApprovedProposalSelections: (proposal, manifest, store) =>
+      ingestApprovedProposalSelections(repository, proposal, manifest, store),
+    ingestCartExecutionReport: (plan, report, manifest, store) =>
+      ingestCartExecutionReport(repository, plan, report, manifest, store),
     exportSanitizedCatalog: () => repository.exportDiagnostics(),
     clearCatalog: async () => {
       if (repository instanceof FileBackedCatalogRepository) {
@@ -389,11 +409,35 @@ async function ingestBatchSearchOutput(
   const requestsById = new Map(input.requests.map((request) => [request.requestId, request]));
   let ingested = 0;
   for (const result of output.results) {
-    if (result.status !== "complete") {
-      continue;
-    }
     const request = requestsById.get(result.requestId);
     if (!request?.recipeRequirement) {
+      continue;
+    }
+    if (result.status === "already_satisfied") {
+      const line = result.alreadySatisfiedBy ?? result.manifestCartCoverage?.matchedCartLines[0] ?? null;
+      const packageEvidence = result.manifestCartCoverage?.parsedExistingPackageContents[0] ?? null;
+      if (!line || !packageEvidence) {
+        continue;
+      }
+      const observation = observationFromCartLine({
+        line,
+        requirement: request.recipeRequirement,
+        store: storeIdentityFromOutput(output),
+        fulfillmentMode: catalogFulfillmentMode(output.fulfillmentMode),
+        source: "household_history",
+        observedPackage: catalogPackageFromRecipePackage(
+          packageEvidence,
+          dimensionForUnit(request.recipeRequirement.remainingQuantity.unit),
+        ),
+      });
+      if (!observation) {
+        continue;
+      }
+      await repository.ingestVerifiedObservation(observation);
+      ingested += 1;
+      continue;
+    }
+    if (result.status !== "complete") {
       continue;
     }
     const candidate = result.candidates.find((entry) => !entry.sponsored && entry.itemId);
@@ -463,6 +507,102 @@ async function ingestRevalidationOutput(
   return ingested;
 }
 
+async function ingestApprovedProposalSelections(
+  repository: CatalogRepository,
+  proposal: CartProposal,
+  manifest: RecipeManifestOutput | null,
+  store: WalmartStoreSnapshot | null,
+): Promise<number> {
+  if ((proposal.proposalMode ?? "direct") !== "recipe_manifest" || !manifest) {
+    return 0;
+  }
+  const requirements = new Map(
+    manifest.ingredientRequirements.map((requirement) => [requirement.requirementId, requirement]),
+  );
+  let ingested = 0;
+  const observedAt = new Date().toISOString();
+  const storeIdentity = storeIdentityFromSnapshot(proposal.expectedStore ?? store);
+  const fulfillmentMode = fulfillmentModeFromSnapshot(proposal.expectedStore ?? store);
+  for (const item of proposal.items) {
+    if (!item.requirementId || !item.itemId || !item.sizeText) {
+      continue;
+    }
+    const requirement = requirements.get(item.requirementId);
+    if (!requirement) {
+      continue;
+    }
+    const productFamily = productFamilyFromIngredientRequirement(requirement);
+    const offer = retailerOfferFromProposalItem(item, requirement, productFamily, observedAt, "household_history");
+    await repository.ingestVerifiedObservation({
+      productFamily,
+      offer,
+      storeObservation: storeObservationForOffer({
+        offerId: offer.offerId,
+        store: storeIdentity,
+        fulfillmentMode,
+        price: item.unitPrice,
+        availability: availabilityFromText(item.availability),
+        observedPackage: offer.package,
+        observedAt,
+        source: "household_history",
+      }),
+      source: "household_history",
+    });
+    ingested += 1;
+  }
+  return ingested;
+}
+
+async function ingestCartExecutionReport(
+  repository: CatalogRepository,
+  plan: ApprovedCartPlan,
+  report: CartExecutionReport,
+  manifest: RecipeManifestOutput | null,
+  store: WalmartStoreSnapshot | null,
+): Promise<number> {
+  if (!manifest || report.planId !== plan.planId || !["completed", "partial"].includes(report.status)) {
+    return 0;
+  }
+  const requirements = new Map(
+    manifest.ingredientRequirements.map((requirement) => [requirement.requirementId, requirement]),
+  );
+  const resultByRequestId = new Map(report.results.map((result) => [result.requestId, result]));
+  let ingested = 0;
+  const observedAt = new Date().toISOString();
+  const storeIdentity = storeIdentityFromSnapshot(plan.expectedStore ?? store);
+  const fulfillmentMode = fulfillmentModeFromSnapshot(plan.expectedStore ?? store);
+  for (const item of plan.items) {
+    const result = resultByRequestId.get(item.requestId);
+    if (!result || !["added", "already_present"].includes(result.status) || !item.requirementId) {
+      continue;
+    }
+    const requirement = requirements.get(item.requirementId);
+    const line = report.finalCart?.items.find((entry) => cartLineMatchesApprovedPlanItem(entry, item)) ?? null;
+    if (!requirement || !line || !item.itemId || !item.sizeText) {
+      continue;
+    }
+    const productFamily = productFamilyFromIngredientRequirement(requirement);
+    const offer = retailerOfferFromApprovedPlanItem(item, requirement, productFamily, observedAt, "household_history");
+    await repository.ingestVerifiedObservation({
+      productFamily,
+      offer,
+      storeObservation: storeObservationForOffer({
+        offerId: offer.offerId,
+        store: storeIdentity,
+        fulfillmentMode,
+        price: line.unitPrice ?? item.unitPrice,
+        availability: "in_stock",
+        observedPackage: offer.package,
+        observedAt,
+        source: "household_history",
+      }),
+      source: "household_history",
+    });
+    ingested += 1;
+  }
+  return ingested;
+}
+
 function canonicalRequirementFromIngredient(
   requirement: ConsolidatedIngredientRequirement,
 ): CanonicalProductRequirement {
@@ -494,6 +634,23 @@ function productFamilyFromRequest(
     productCategory: dimensionForUnit(requirement.remainingQuantity.unit),
     requiredForm: requirement.form ?? requirement.ingredientId,
     compatiblePackageDimensions: [dimensionForUnit(requirement.remainingQuantity.unit)],
+    compatibleBrandNames: [],
+    substitutionGroup: null,
+    dietaryTags: [],
+  };
+}
+
+function productFamilyFromIngredientRequirement(
+  requirement: ConsolidatedIngredientRequirement,
+): ProductFamily {
+  const dimension = dimensionForUnit(requirement.remainingQuantity.unit);
+  return {
+    productFamilyId: `family:${requirement.ingredientId}:${normalizeKey(requirement.displayName)}`,
+    canonicalIngredientId: requirement.ingredientId,
+    displayName: requirement.displayName,
+    productCategory: dimension,
+    requiredForm: requirement.form ?? requirement.ingredientId,
+    compatiblePackageDimensions: [dimension],
     compatibleBrandNames: [],
     substitutionGroup: null,
     dietaryTags: [],
@@ -556,6 +713,190 @@ function storeObservationFromCandidate(
     observedAt: new Date().toISOString(),
     source: "live_walmart_search",
     schemaVersion: CatalogSchemaVersion,
+  };
+}
+
+function retailerOfferFromProposalItem(
+  item: CartProposal["items"][number],
+  requirement: ConsolidatedIngredientRequirement,
+  family: ProductFamily,
+  observedAt: string,
+  source: CatalogSource,
+): RetailerOffer {
+  return {
+    offerId: item.candidateId,
+    retailerIdentity: {
+      retailer: "walmart",
+      itemId: item.itemId!,
+      productId: item.itemId!,
+      canonicalProductUrl: item.productUrl,
+    },
+    title: item.title,
+    brand: item.brand ?? null,
+    package: catalogPackageFromProposalItem(item, dimensionForUnit(requirement.remainingQuantity.unit)),
+    compatibleProductFamilyIds: [family.productFamilyId],
+    lastVerifiedIdentityAt: observedAt,
+    source,
+    sponsored: false,
+  };
+}
+
+function retailerOfferFromApprovedPlanItem(
+  item: ApprovedCartPlan["items"][number],
+  requirement: ConsolidatedIngredientRequirement,
+  family: ProductFamily,
+  observedAt: string,
+  source: CatalogSource,
+): RetailerOffer {
+  return {
+    offerId: item.candidateId,
+    retailerIdentity: {
+      retailer: "walmart",
+      itemId: item.itemId!,
+      productId: item.itemId!,
+      canonicalProductUrl: item.canonicalProductUrl,
+    },
+    title: item.title,
+    brand: null,
+    package: catalogPackageFromSizeText(item.sizeText ?? "package", dimensionForUnit(requirement.remainingQuantity.unit)),
+    compatibleProductFamilyIds: [family.productFamilyId],
+    lastVerifiedIdentityAt: observedAt,
+    source,
+    sponsored: false,
+  };
+}
+
+function observationFromCartLine(input: {
+  line: CartLine;
+  requirement: NonNullable<BatchSearchWalmartProductsInput["requests"][number]["recipeRequirement"]>;
+  store: StoreIdentity;
+  fulfillmentMode: FulfillmentMode;
+  source: CatalogSource;
+  observedPackage: CatalogPackageDescriptor;
+}): VerifiedCatalogObservation | null {
+  if (!input.line.itemId || !input.line.productUrl) {
+    return null;
+  }
+  const productFamily = productFamilyFromRequest(input.requirement);
+  const offerId = `walmart:${input.line.itemId}`;
+  const offer: RetailerOffer = {
+    offerId,
+    retailerIdentity: {
+      retailer: "walmart",
+      itemId: input.line.itemId,
+      productId: input.line.itemId,
+      canonicalProductUrl: input.line.productUrl,
+    },
+    title: input.line.title,
+    brand: null,
+    package: input.observedPackage,
+    compatibleProductFamilyIds: [productFamily.productFamilyId],
+    lastVerifiedIdentityAt: new Date().toISOString(),
+    source: input.source,
+    sponsored: false,
+  };
+  return {
+    productFamily,
+    offer,
+    storeObservation: storeObservationForOffer({
+      offerId,
+      store: input.store,
+      fulfillmentMode: input.fulfillmentMode,
+      price: input.line.unitPrice,
+      availability: input.line.quantity > 0 ? "in_stock" : "unknown",
+      observedPackage: input.observedPackage,
+      observedAt: offer.lastVerifiedIdentityAt ?? new Date().toISOString(),
+      source: input.source,
+    }),
+    source: input.source,
+  };
+}
+
+function storeObservationForOffer(input: {
+  offerId: string;
+  store: StoreIdentity;
+  fulfillmentMode: FulfillmentMode;
+  price: number | null | undefined;
+  availability: "in_stock" | "out_of_stock" | "unknown";
+  observedPackage: CatalogPackageDescriptor | null;
+  observedAt: string;
+  source: CatalogSource;
+}): StoreOfferObservation {
+  return {
+    observationId: `obs:${input.offerId}:${input.store.storeKey}:${input.fulfillmentMode}`,
+    offerId: input.offerId,
+    store: input.store,
+    fulfillmentMode: input.fulfillmentMode,
+    price: input.price ?? null,
+    availability: input.availability,
+    observedPackage: input.observedPackage,
+    observedAt: input.observedAt,
+    source: input.source,
+    schemaVersion: CatalogSchemaVersion,
+  };
+}
+
+function catalogPackageFromProposalItem(
+  item: CartProposal["items"][number],
+  fallbackDimension: CatalogPackageDescriptor["dimension"],
+): CatalogPackageDescriptor {
+  if (item.packageContents) {
+    return catalogPackageFromRecipePackage(item.packageContents, fallbackDimension);
+  }
+  return catalogPackageFromSizeText(item.sizeText ?? "package", fallbackDimension);
+}
+
+function catalogPackageFromRecipePackage(
+  descriptor: NonNullable<CartProposal["items"][number]["packageContents"]>,
+  fallbackDimension: CatalogPackageDescriptor["dimension"],
+): CatalogPackageDescriptor {
+  const total = descriptor.totalContents;
+  return {
+    displayText: descriptor.displayText,
+    dimension: dimensionForUnit(total.unit) === "unknown" ? fallbackDimension : dimensionForUnit(total.unit),
+    amount: total.value,
+    unit: total.unit,
+    unitsPerPackage: descriptor.unitsPerPackage,
+    variableWeight: descriptor.variableWeight,
+  };
+}
+
+function catalogPackageFromSizeText(
+  sizeText: string,
+  fallbackDimension: CatalogPackageDescriptor["dimension"],
+): CatalogPackageDescriptor {
+  return {
+    displayText: sizeText,
+    dimension: fallbackDimension,
+    amount: null,
+    unit: null,
+    unitsPerPackage: 1,
+    variableWeight: false,
+  };
+}
+
+function availabilityFromText(value: string | null | undefined): "in_stock" | "out_of_stock" | "unknown" {
+  if (!value) {
+    return "unknown";
+  }
+  return /out of stock|unavailable/i.test(value) ? "out_of_stock" : "in_stock";
+}
+
+function cartLineMatchesApprovedPlanItem(
+  line: CartLine,
+  item: ApprovedCartPlan["items"][number],
+): boolean {
+  return Boolean(
+    (item.itemId && line.itemId === item.itemId) ||
+      (line.productUrl && line.productUrl === item.canonicalProductUrl),
+  );
+}
+
+function storeIdentityFromOutput(output: BatchSearchWalmartProductsOutput): StoreIdentity {
+  return {
+    storeKey: output.storeKey ?? "unknown-store",
+    visibleStoreId: null,
+    label: null,
   };
 }
 
