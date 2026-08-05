@@ -68,6 +68,47 @@ describe("persistent Walmart batch job runner", () => {
     expect([...new Set(harness.stats.closedTabs)].sort()).toEqual(harness.stats.createdTabs.sort());
   });
 
+  it("freezes elapsed time for terminal batch jobs while running jobs keep advancing", async () => {
+    const harness = makeHarness(makeRequests(1));
+    const started = await startWalmartBatchJob(harness.toolCall, "conversation-a", harness.deps);
+    harness.advance(1500);
+    const running = expectSnapshot(await getWalmartBatchJob(harness.deps));
+    expect(running.elapsedMs).toBe(1500);
+
+    const completed = await runWave(harness, started);
+    const completedElapsed = completed.elapsedMs;
+    harness.advance(60_000);
+    expect(expectSnapshot(await getWalmartBatchJob(harness.deps)).elapsedMs).toBe(completedElapsed);
+
+    const partialJob = {
+      ...expectStored(harness.storage.peek()),
+      status: "partial" as const,
+      terminalOutput: {
+        ...completed.terminalOutput!,
+        status: "partial" as const,
+        elapsedMs: 2500,
+      },
+    };
+    harness.storage.replace(partialJob);
+    harness.advance(60_000);
+    expect(expectSnapshot(await getWalmartBatchJob(harness.deps)).elapsedMs).toBe(2500);
+
+    const cancelHarness = makeHarness(makeRequests(2));
+    const cancelStarted = await startWalmartBatchJob(
+      cancelHarness.toolCall,
+      "conversation-cancel",
+      cancelHarness.deps,
+    );
+    cancelHarness.advance(1234);
+    const canceled = expectSnapshot(
+      await cancelWalmartBatchJob(cancelHarness.deps, identity(cancelStarted)),
+    );
+    cancelHarness.advance(60_000);
+    expect(expectSnapshot(await getWalmartBatchJob(cancelHarness.deps)).elapsedMs).toBe(
+      canceled.elapsedMs,
+    );
+  });
+
   it("makes cancel authoritative while a wave is awaiting and prevents late overwrite", async () => {
     const deferredSearches: Array<Deferred<BatchSearchTabResult>> = [];
     const harness = makeHarness(makeRequests(3), {

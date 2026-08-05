@@ -1,16 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
-import type {
-  BatchSearchWalmartProductsOutput,
-  ChatResponse,
-  ModelRevalidateWalmartCandidatesInput,
-  ProductCandidate,
-  RevalidateWalmartCandidatesInput,
-  RevalidateWalmartCandidatesOutput,
-  RetailerContext,
-  ShoppingJobPhase,
-  SmartCartToolName,
-  ToolCall,
-  WalmartStoreSnapshot,
+import {
+  parseBatchSearchExecutionInput,
+  type BatchSearchWalmartProductsInput,
+  type BatchSearchWalmartProductsExecutionInput,
+  type BatchSearchWalmartProductsOutput,
+  type BatchSearchWalmartRequest,
+  type ChatResponse,
+  type ModelRevalidateWalmartCandidatesInput,
+  type ProductCandidate,
+  type RevalidateWalmartCandidatesInput,
+  type RevalidateWalmartCandidatesOutput,
+  type RetailerContext,
+  type ShoppingJobPhase,
+  type SmartCartToolName,
+  type ToolCall,
+  type WalmartStoreSnapshot,
 } from "@smartcart/contracts";
 import type {
   CatalogFreshness,
@@ -20,10 +24,6 @@ import type {
   RetailerOffer,
   VerificationRequirement,
 } from "@smartcart/catalog-core";
-import type {
-  BatchSearchWalmartProductsInput,
-  BatchSearchWalmartRequest,
-} from "@smartcart/contracts";
 import type { RecipeManifestOutput } from "@smartcart/recipe-core";
 import type {
   CatalogBrowserWorkItem,
@@ -131,6 +131,28 @@ export interface ShoppingJobState {
   updatedAt: string;
 }
 
+export interface TerminalOutputAcceptanceState {
+  stage: "BATCH_TERMINAL_OUTPUT_ACCEPTANCE";
+  attempts: number;
+  toolName: string;
+  jobIdSuffix: string | null;
+  batchIdSuffix: string | null;
+  ingestionAttempted: boolean;
+  ingestionCompleted: boolean;
+  ingestedObservationCount: number;
+  catalogResolutionBeforeGeneration: number | null;
+  catalogResolutionAfterGeneration: number | null;
+  catalogHitsBefore: number | null;
+  catalogHitsAfter: number | null;
+  catalogResolutionReran: boolean;
+  terminalOutputRetryable: boolean;
+  terminalOutputDelivered: boolean;
+  lastError: string | null;
+  issueCodes: string[];
+  issuePaths: string[];
+  updatedAt: string;
+}
+
 export interface ConversationRecipeManifestState {
   manifestId: string;
   manifestGeneration: number;
@@ -208,6 +230,7 @@ export interface ConversationSession {
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
+  terminalOutputAcceptance?: TerminalOutputAcceptanceState | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -245,6 +268,7 @@ export class ConversationStore {
       manifestRevisionState: null,
       latestConfirmedStore: null,
       shoppingJob: null,
+      terminalOutputAcceptance: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -747,9 +771,9 @@ export function getConversationRecipeManifest(
 export function expandRecipeManifestBatchSearchInput(
   session: ConversationSession,
   input: BatchSearchWalmartProductsInput,
-): BatchSearchWalmartProductsInput {
+): BatchSearchWalmartProductsExecutionInput {
   if ((input.mode ?? "direct") !== "recipe_manifest") {
-    return input;
+    return parseBatchSearchExecutionInput(input);
   }
   const manifest = getConversationRecipeManifest(session, input.manifestId);
   const byRequirementId = new Map(
@@ -860,7 +884,7 @@ export function expandRecipeManifestBatchSearchInput(
       currentBatchCompleted: 0,
     },
   };
-  return expanded as unknown as BatchSearchWalmartProductsInput;
+  return parseBatchSearchExecutionInput(expanded);
 }
 
 export function expandRecipeManifestRevalidationInput(

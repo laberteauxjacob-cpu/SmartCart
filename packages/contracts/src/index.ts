@@ -487,7 +487,7 @@ export const BatchSearchWalmartRequestSchema = z
   .strict();
 export type BatchSearchWalmartRequest = z.infer<typeof BatchSearchWalmartRequestSchema>;
 
-export const BatchSearchWalmartProductsInputSchema = z
+const BatchSearchWalmartProductsInputBaseSchema = z
   .object({
     mode: z.enum(["direct", "recipe_manifest"]).optional(),
     jobId: z.string().trim().min(1).max(80),
@@ -496,33 +496,82 @@ export const BatchSearchWalmartProductsInputSchema = z
     requests: z.array(BatchSearchWalmartRequestSchema).max(25),
     refresh: z.boolean().default(false),
   })
-  .strict()
-  .superRefine((value, context) => {
-    const mode = value.mode ?? "direct";
-    const requirementIds = value.requirementIds ?? [];
-    if (mode === "direct") {
-      if (value.manifestId || requirementIds.length > 0) {
-        context.addIssue({
-          code: "custom",
-          message: "Direct batch search cannot include recipe manifest linkage.",
-        });
-      }
-      if (value.requests.length < 1) {
-        context.addIssue({
-          code: "custom",
-          message: "Direct batch search requires 1 to 25 shopping requests.",
-        });
-      }
-      return;
-    }
-    if (!value.manifestId || requirementIds.length < 1) {
+  .strict();
+
+function refineBatchSearchWalmartProductsInput(
+  value: z.infer<typeof BatchSearchWalmartProductsInputBaseSchema>,
+  context: z.RefinementCtx,
+): void {
+  const mode = value.mode ?? "direct";
+  const requirementIds = value.requirementIds ?? [];
+  if (mode === "direct") {
+    if (value.manifestId || requirementIds.length > 0) {
       context.addIssue({
         code: "custom",
-        message: "Recipe-manifest batch search requires manifestId and requirementIds.",
+        message: "Direct batch search cannot include recipe manifest linkage.",
       });
     }
-  });
+    if (value.requests.length < 1) {
+      context.addIssue({
+        code: "custom",
+        message: "Direct batch search requires 1 to 25 shopping requests.",
+      });
+    }
+    return;
+  }
+  if (!value.manifestId || requirementIds.length < 1) {
+    context.addIssue({
+      code: "custom",
+      message: "Recipe-manifest batch search requires manifestId and requirementIds.",
+    });
+  }
+}
+
+export const BatchSearchWalmartProductsInputSchema =
+  BatchSearchWalmartProductsInputBaseSchema.superRefine(refineBatchSearchWalmartProductsInput);
 export type BatchSearchWalmartProductsInput = z.infer<typeof BatchSearchWalmartProductsInputSchema>;
+
+export const BatchSearchInternalProgressSchema = z
+  .object({
+    overallTotalRequirements: z.number().int().nonnegative().nullable(),
+    overallCompletedRequirements: z.number().int().nonnegative().nullable(),
+    totalBatchCount: z.number().int().nonnegative().nullable(),
+    currentBatchIndex: z.number().int().nonnegative().nullable(),
+    currentBatchSize: z.number().int().nonnegative().nullable(),
+    currentBatchCompleted: z.number().int().nonnegative().nullable(),
+  })
+  .strict();
+export type BatchSearchInternalProgress = z.infer<typeof BatchSearchInternalProgressSchema>;
+
+export const BatchSearchWalmartProductsExecutionInputSchema =
+  BatchSearchWalmartProductsInputBaseSchema.extend({
+    internalProgress: BatchSearchInternalProgressSchema.optional(),
+  })
+    .strict()
+    .superRefine(refineBatchSearchWalmartProductsInput);
+export type BatchSearchWalmartProductsExecutionInput = z.infer<
+  typeof BatchSearchWalmartProductsExecutionInputSchema
+>;
+
+export function parseBatchSearchExecutionInput(
+  value: unknown,
+): BatchSearchWalmartProductsExecutionInput {
+  return BatchSearchWalmartProductsExecutionInputSchema.parse(value);
+}
+
+export function stripInternalBatchProgress(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return {};
+  }
+  const { internalProgress: _internalProgress, ...rest } = value as Record<string, unknown>;
+  return rest;
+}
+
+export function toCanonicalBatchSearchInput(
+  executionInput: BatchSearchWalmartProductsExecutionInput,
+): BatchSearchWalmartProductsInput {
+  return BatchSearchWalmartProductsInputSchema.parse(stripInternalBatchProgress(executionInput));
+}
 
 export const RankedProductCandidateSchema = ProductCandidateSchema.extend({
   localScore: z.number(),

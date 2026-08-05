@@ -566,6 +566,17 @@ export const SessionReportInputSchema = z
       .strict()
       .nullable()
       .default(null),
+    terminalOutputAcceptance: z
+      .object({
+        attempts: z.number().int().nonnegative(),
+        ingestedObservationCount: z.number().int().nonnegative(),
+        terminalOutputDelivered: z.boolean(),
+        terminalOutputRetryable: z.boolean(),
+        lastError: z.string().max(300).nullable(),
+      })
+      .strict()
+      .nullable()
+      .default(null),
     timing: z.record(z.string(), z.number()).default({}),
     proposalStatus: CatalogProposalStatusSchema.nullable().default(null),
     executionStatus: CartJobStatusSchema.nullable().default(null),
@@ -596,6 +607,16 @@ export interface SanitizedSessionReport {
     revalidations: number | null;
     liveSearches: number | null;
     unresolvedRequirements: number | null;
+    browserBroadSearchAttempts: number | null;
+    catalogBackedRequirements: number | null;
+    estimatedRequirements: number | null;
+    manifestOutstandingRequirements: number | null;
+    catalogUnresolvedRequirements: number | null;
+    catalogResolutionRerunCount: number | null;
+    catalogIngestedObservationCount: number | null;
+    terminalOutputDelivered: boolean | null;
+    terminalOutputAcceptanceAttempts: number;
+    terminalOutputLastError: string | null;
     timing: Record<string, number>;
     proposalStatus: string | null;
     executionStatus: string | null;
@@ -608,6 +629,20 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
   const parsed = SessionReportInputSchema.parse(input);
   const summary = parsed.catalogSummary;
   const browser = parsed.browserTelemetry;
+  const terminalAcceptance = parsed.terminalOutputAcceptance;
+  const browserBroadSearchAttempts = browser?.totalAttempts ?? null;
+  const catalogBackedRequirements = summary?.catalogHits ?? null;
+  const estimatedRequirements =
+    summary?.proposalConfidenceDistribution.estimated_catalog_match ?? null;
+  const manifestOutstandingRequirements =
+    parsed.manifestSummary?.unresolvedRequirementIds.length ?? null;
+  const catalogUnresolvedRequirements = summary?.unresolved ?? null;
+  const catalogResolutionRerunCount = parsed.catalogBudget?.catalogResolutionRerunCount ?? null;
+  const catalogIngestedObservationCount =
+    terminalAcceptance?.ingestedObservationCount ?? null;
+  const terminalOutputDelivered = terminalAcceptance?.terminalOutputDelivered ?? null;
+  const terminalOutputAcceptanceAttempts = terminalAcceptance?.attempts ?? 0;
+  const terminalOutputLastError = terminalAcceptance?.lastError ?? null;
   const report: SanitizedSessionReport = {
     readableSummary: [
       `SmartCart ${parsed.mode} session`,
@@ -619,14 +654,17 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         ? `${parsed.manifestSummary.requirementCount} manifest requirements, batches ${parsed.manifestSummary.internalBatchSizes.join(", ")}`
         : "manifest not available",
       summary
-        ? `${summary.totalRequirements} requirements, ${summary.catalogHits} catalog hits, ${summary.liveSearches} live searches, ${summary.unresolved} unresolved`
+        ? `${summary.totalRequirements} requirements, ${summary.catalogHits} catalog-backed, ${summary.liveSearches} catalog-live-source, ${summary.unresolved} catalog unresolved`
         : "catalog resolution not available",
       parsed.catalogBudget
         ? `broad-search budget ${parsed.catalogBudget.cumulativeBroadSearchAttempted}/${parsed.catalogBudget.totalBroadSearchBudget}, ${parsed.catalogBudget.remainingBroadSearchBudget} remaining, ${parsed.catalogBudget.catalogResolutionRerunCount} catalog resolutions`
         : "catalog budget not available",
       browser
-        ? `${browser.completedRequirements}/${browser.overallRequirements} browser-work requirements complete, ${browser.terminalFailures} terminal failures, ${browser.totalAttempts} attempts`
+        ? `${browser.completedRequirements}/${browser.overallRequirements} browser-work requirements complete, ${browser.terminalFailures} terminal failures, ${browser.totalAttempts} browser broad-search attempts`
         : "browser-work telemetry not available",
+      terminalAcceptance
+        ? `terminal output accepted: ${String(terminalAcceptance.terminalOutputDelivered)}, ingested observations ${terminalAcceptance.ingestedObservationCount}, attempts ${terminalAcceptance.attempts}`
+        : "terminal output acceptance not available",
       `proposal: ${parsed.proposalStatus ?? "unknown"}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
@@ -649,6 +687,16 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       revalidations: summary?.revalidations ?? null,
       liveSearches: summary?.liveSearches ?? null,
       unresolvedRequirements: summary?.unresolved ?? null,
+      browserBroadSearchAttempts,
+      catalogBackedRequirements,
+      estimatedRequirements,
+      manifestOutstandingRequirements,
+      catalogUnresolvedRequirements,
+      catalogResolutionRerunCount,
+      catalogIngestedObservationCount,
+      terminalOutputDelivered,
+      terminalOutputAcceptanceAttempts,
+      terminalOutputLastError,
       timing: parsed.timing,
       proposalStatus: parsed.proposalStatus,
       executionStatus: parsed.executionStatus,

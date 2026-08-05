@@ -7,7 +7,7 @@ import type {
   ProductCandidate,
   RetailerContext,
 } from "@smartcart/contracts";
-import { BatchSearchWalmartRequestSchema } from "@smartcart/contracts";
+import { BatchSearchWalmartProductsInputSchema } from "@smartcart/contracts";
 import {
   BatchSearchCache,
   clampBatchSearchConcurrency,
@@ -226,86 +226,7 @@ export async function executeWalmartBatchSearch(
 }
 
 export function parseBatchSearchInput(input: unknown): BatchSearchWalmartProductsInput {
-  const value = asRecord(input, "Batch search input must be an object.");
-  const mode = value.mode === "recipe_manifest" ? "recipe_manifest" : "direct";
-  const manifestId =
-    typeof value.manifestId === "string" && value.manifestId.trim()
-      ? boundedString(value.manifestId, "manifestId", 1, 120)
-      : null;
-  const requirementIds = Array.isArray(value.requirementIds)
-    ? value.requirementIds.map((entry) => boundedString(entry, "requirementIds", 1, 120)).slice(0, 25)
-    : [];
-  const requests = value.requests;
-  if (!Array.isArray(requests) || requests.length < 1 || requests.length > 25) {
-    throw new Error("Batch search requires 1 to 25 shopping requests.");
-  }
-  return {
-    mode,
-    jobId: boundedString(value.jobId, "jobId", 1, 80),
-    manifestId,
-    requirementIds,
-    requests: requests.map(parseBatchSearchRequest),
-    refresh: value.refresh === true,
-  };
-}
-
-function parseBatchSearchRequest(input: unknown): BatchSearchWalmartRequest {
-  const value = asRecord(input, "Batch search request must be an object.");
-  const mealUses = Array.isArray(value.mealUses)
-    ? value.mealUses.map((entry) => boundedString(entry, "mealUses", 0, 120)).slice(0, 12)
-    : [];
-  return BatchSearchWalmartRequestSchema.parse({
-    requestId: boundedString(value.requestId, "requestId", 1, 80),
-    query: boundedString(value.query, "query", 1, 120),
-    ingredient:
-      typeof value.ingredient === "string" && value.ingredient.trim()
-        ? boundedString(value.ingredient, "ingredient", 1, 120)
-        : boundedString(value.query, "query", 1, 120),
-    quantityNeededText: boundedString(value.quantityNeededText ?? "", "quantityNeededText", 0, 160),
-    preferredPackageText: boundedString(
-      value.preferredPackageText ?? "",
-      "preferredPackageText",
-      0,
-      160,
-    ),
-    maximumCandidates: Math.max(
-      1,
-      Math.min(5, Math.floor(Number(value.maximumCandidates ?? 5) || 5)),
-    ),
-    required: value.required !== false,
-    mealUses,
-    manifestId:
-      typeof value.manifestId === "string" && value.manifestId.trim()
-        ? boundedString(value.manifestId, "manifestId", 1, 120)
-        : null,
-    requirementId:
-      typeof value.requirementId === "string" && value.requirementId.trim()
-        ? boundedString(value.requirementId, "requirementId", 1, 120)
-        : null,
-    recipeRequirement: value.recipeRequirement ?? null,
-  });
-}
-
-function asRecord(value: unknown, message: string): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(message);
-  }
-  return value as Record<string, unknown>;
-}
-
-function boundedString(
-  value: unknown,
-  field: string,
-  minLength: number,
-  maxLength: number,
-): string {
-  const text = String(value ?? "")
-    .trim()
-    .slice(0, maxLength);
-  if (text.length < minLength) {
-    throw new Error(`Batch search ${field} is required.`);
-  }
-  return text;
+  return BatchSearchWalmartProductsInputSchema.parse(input);
 }
 
 export async function runSingleBatchRequest(

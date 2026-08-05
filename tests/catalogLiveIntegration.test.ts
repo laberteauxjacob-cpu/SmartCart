@@ -19,10 +19,20 @@ import type {
   BatchSearchWalmartProductsOutput,
   CartExecutionReport,
   CartProposal,
+  ModelRecipeManifestInput,
   ModelCartProposal,
   ProductCandidate,
   RevalidateWalmartCandidatesInput,
   RevalidateWalmartCandidatesOutput,
+  ToolCall,
+  ToolOutput,
+} from "@smartcart/contracts";
+import {
+  BatchSearchWalmartProductsExecutionInputSchema,
+  BatchSearchWalmartProductsInputSchema,
+  ModelRecipeManifestInputSchema,
+  parseBatchSearchExecutionInput,
+  toCanonicalBatchSearchInput,
 } from "@smartcart/contracts";
 import {
   RecipeManifestOutputSchema,
@@ -85,6 +95,206 @@ describe("catalog live workflow integration", () => {
     expect(response.cartProposal?.items.length).toBe(client.catalogCandidateCount);
     expect(response.cartProposal?.items.every((item) => item.candidateId.startsWith("catalog-"))).toBe(true);
     expect(response.approvedPlan).toBeNull();
+  });
+
+  it("separates public batch input from internal execution progress metadata", () => {
+    const canonical = makeBatchInput(makeManifest(1));
+    const executionInput = {
+      ...canonical,
+      internalProgress: {
+        overallTotalRequirements: 5,
+        overallCompletedRequirements: 0,
+        totalBatchCount: 1,
+        currentBatchIndex: 1,
+        currentBatchSize: 1,
+        currentBatchCompleted: 0,
+      },
+    };
+
+    expect(() => BatchSearchWalmartProductsInputSchema.parse(executionInput)).toThrow();
+    const parsed = BatchSearchWalmartProductsExecutionInputSchema.parse(executionInput);
+    expect(parsed.internalProgress?.overallTotalRequirements).toBe(5);
+    const publicInput = toCanonicalBatchSearchInput(parsed);
+    expect(publicInput).not.toHaveProperty("internalProgress");
+    expect(publicInput.requests).toHaveLength(1);
+  });
+
+  it("accepts an expanded recipe batch terminal output, ingests catalog observations, and reruns catalog resolution before proposal", async () => {
+    const store = new ConversationStore();
+    const client = new TerminalBatchLifecycleClient();
+    const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => client,
+      catalogResolutionService: service,
+    });
+
+    const response = await agent.chat({
+      message: "Plan five simple recipe ingredients and make a proposal.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("requires_tools");
+    expect(response.toolCalls).toHaveLength(1);
+    const batchCall = response.toolCalls[0]!;
+    expect(batchCall.toolName).toBe("batch_search_walmart_products");
+    expect(() => BatchSearchWalmartProductsInputSchema.parse(batchCall.arguments)).toThrow();
+    const executionInput = parseBatchSearchExecutionInput(batchCall.arguments);
+    expect(executionInput.internalProgress).toMatchObject({
+      overallTotalRequirements: 5,
+      overallCompletedRequirements: 0,
+      totalBatchCount: 1,
+      currentBatchIndex: 1,
+      currentBatchSize: 5,
+      currentBatchCompleted: 0,
+    });
+    const batchInput = toCanonicalBatchSearchInput(executionInput);
+    const terminalOutput = makeBatchOutputForRequests(batchInput);
+
+    const proposalResponse = await agent.chat({
+      conversationId: response.conversationId,
+      toolOutputs: [makeToolOutput(batchCall, terminalOutput)],
+    });
+    const session = store.get(response.conversationId)!;
+
+    expect(proposalResponse.status).toBe("proposal_ready");
+    expect(client.receivedAcceptedBatchOutput).toBe(true);
+    expect(session.terminalOutputAcceptance).toMatchObject({
+      ingestionAttempted: true,
+      ingestionCompleted: true,
+      ingestedObservationCount: 5,
+      catalogResolutionReran: true,
+      terminalOutputRetryable: false,
+      terminalOutputDelivered: true,
+    });
+    expect(session.catalogLiveSearchBudget?.catalogResolutionRerunCount).toBeGreaterThanOrEqual(2);
+    expect(session.catalogResolution?.summary.totalRequirements).toBe(5);
+    expect(session.recipeManifest?.unresolvedRequirementIds).toEqual([]);
+    expect(session.processedToolOutputs.has(batchCall.callId)).toBe(true);
+    expect(proposalResponse.cartProposal?.items).toHaveLength(5);
+    expect(proposalResponse.approvedPlan?.items).toHaveLength(5);
+  });
+
+  it("keeps a completed terminal batch output retryable when acceptance ingestion fails", async () => {
+    const store = new ConversationStore();
+    const client = new TerminalBatchLifecycleClient();
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => client,
+      catalogResolutionService: failingBatchIngestCatalogService(),
+    });
+
+    const response = await agent.chat({
+      message: "Plan five simple recipe ingredients and make a proposal.",
+      toolOutputs: [],
+    });
+    const batchCall = response.toolCalls[0]!;
+    const terminalOutput = makeBatchOutputForRequests(
+      toCanonicalBatchSearchInput(parseBatchSearchExecutionInput(batchCall.arguments)),
+    );
+
+    const rejected = await agent.chat({
+      conversationId: response.conversationId,
+      toolOutputs: [makeToolOutput(batchCall, terminalOutput)],
+    });
+    const session = store.get(response.conversationId)!;
+
+    expect(rejected.status).toBe("error");
+    expect(rejected.diagnostics).toMatchObject({
+      stage: "BATCH_TERMINAL_OUTPUT_ACCEPTANCE",
+      ingestionAttempted: true,
+      ingestionCompleted: false,
+      terminalOutputRetryable: true,
+      terminalOutputDelivered: false,
+    });
+    expect(client.receivedAcceptedBatchOutput).toBe(false);
+    expect(session.terminalOutputAcceptance).toMatchObject({
+      ingestionAttempted: true,
+      ingestionCompleted: false,
+      terminalOutputRetryable: true,
+      terminalOutputDelivered: false,
+    });
+    expect(
+      session.pendingToolCalls.find((toolCall) => toolCall.callId === batchCall.callId)?.status,
+    ).toBe("pending");
+    expect(session.processedToolOutputs.has(batchCall.callId)).toBe(false);
+  });
+
+  it("persists exact repeated recipe observations across a file-backed catalog restart", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "smartcart-catalog-restart-"));
+    const catalogPath = join(tempDir, "catalog-v1.json");
+    const exactManifest = makeNamedManifest([
+      ["req-custom-boneless-skinless-chicken-breast", "Boneless skinless chicken breast"],
+      ["req-custom-flour-tortillas", "Flour tortillas"],
+      ["req-custom-chunky-salsa", "Chunky salsa"],
+      ["req-custom-shredded-mexican-style-cheese", "Shredded Mexican-style cheese"],
+      ["req-custom-bell-peppers", "Bell peppers"],
+      ["req-custom-yellow-onion", "Yellow onion"],
+    ]);
+    const service1 = createCatalogResolutionService({
+      repository: new FileBackedCatalogRepository(catalogPath),
+    });
+    const exactInput = makeBatchInputForRequirements(exactManifest);
+
+    expect(await service1.ingestBatchSearchOutput(exactInput, makeBatchOutputForRequests(exactInput))).toBe(6);
+
+    const service2 = createCatalogResolutionService({
+      repository: new FileBackedCatalogRepository(catalogPath),
+    });
+    const rerun = await service2.resolveRecipeManifest({
+      conversationId: "conversation-after-restart",
+      manifest: exactManifest,
+      store: walmartStore("mesa", "pickup"),
+      now: new Date(),
+    });
+
+    expect(rerun.output.summary.catalogHits).toBeGreaterThanOrEqual(6);
+    expect(rerun.browserWorkItems.filter((item) => item.workType === "live_search")).toHaveLength(0);
+    expect(rerun.output.resolutions.every((resolution) => resolution.selectedOffer)).toBe(true);
+    expect(
+      rerun.output.resolutions.find(
+        (resolution) => resolution.requirementId === "req-custom-boneless-skinless-chicken-breast",
+      )?.selectedOffer?.retailerIdentity.itemId,
+    ).toBeTruthy();
+    expect(
+      rerun.output.resolutions.find(
+        (resolution) => resolution.requirementId === "req-custom-flour-tortillas",
+      )?.selectedOffer?.package.displayText,
+    ).toBeTruthy();
+
+    const variedManifest = makeNamedManifest([
+      ["req-custom-boneless-skinless-chicken-breast", "Boneless skinless chicken breast"],
+      ["req-custom-flour-tortillas", "Flour tortillas"],
+      ["req-custom-jarred-salsa", "Jarred salsa"],
+      ["req-custom-shredded-cheddar-jack-cheese", "Shredded cheddar-jack cheese"],
+    ]);
+    const varied = await service2.resolveRecipeManifest({
+      conversationId: "conversation-varied-manifest",
+      manifest: variedManifest,
+      store: walmartStore("mesa", "pickup"),
+      now: new Date(),
+    });
+
+    expect(
+      varied.output.resolutions.find(
+        (resolution) => resolution.requirementId === "req-custom-boneless-skinless-chicken-breast",
+      )?.source,
+    ).toBe("household_history");
+    expect(
+      varied.output.resolutions.find(
+        (resolution) => resolution.requirementId === "req-custom-flour-tortillas",
+      )?.source,
+    ).toBe("household_history");
+    expect(
+      varied.output.resolutions.find(
+        (resolution) => resolution.requirementId === "req-custom-jarred-salsa",
+      )?.source,
+    ).not.toBe("store_catalog");
+    expect(
+      varied.output.resolutions.find(
+        (resolution) => resolution.requirementId === "req-custom-shredded-cheddar-jack-cheese",
+      )?.source,
+    ).not.toBe("store_catalog");
   });
 
   it("rejects broad Walmart search requests for fresh catalog hits", () => {
@@ -592,7 +802,9 @@ describe("catalog live workflow integration", () => {
     });
 
     expect(report.readableSummary).toContain("22/61");
+    expect(report.readableSummary).toContain("31 browser broad-search attempts");
     expect(report.json.browserTelemetry?.totalAttempts).toBe(31);
+    expect(report.json.browserBroadSearchAttempts).toBe(31);
     expect(report.json.browserTelemetry?.poisonedAttempts).toBe(9);
     expect(report.json.browserTelemetry?.retryCount).toBe(6);
     expect(report.json.browserTelemetry?.failedRequirements.map((entry) => entry.label)).toEqual([
@@ -604,6 +816,62 @@ describe("catalog live workflow integration", () => {
     expect(report.json.checkoutInvoked).toBe(false);
     expect(sessionReportContainsProhibitedData(report)).toBe(false);
     expect(JSON.stringify(report)).not.toMatch(/cookie|token|secret|address|payment|raw html|<html/i);
+  });
+
+  it("session report separates browser searches, estimated catalog state, and outstanding manifest requirements", async () => {
+    const store = new ConversationStore();
+    const session = store.create();
+    const manifest = makeManifest(6);
+    const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+    recordRecipeManifestOutput(session, manifest, "turn-report-consistency");
+    await resolveAndRecordCatalog(service, session, manifest);
+    const expanded = expandRecipeManifestBatchSearchInput(session, {
+      mode: "recipe_manifest",
+      jobId: "job-report-consistency",
+      manifestId: manifest.manifestId,
+      requirementIds: manifest.ingredientRequirements.map((requirement) => requirement.requirementId),
+      requests: [],
+      refresh: false,
+    });
+    const batchOutput = makeBatchOutputForRequests(toCanonicalBatchSearchInput(expanded));
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new CatalogAwareRecipeClient(),
+      catalogResolutionService: service,
+    });
+
+    const report = agent.createSessionReport({
+      conversationId: session.id,
+      extensionBuildIdentity: {
+        commit: "875ea2f",
+        buildTime: now,
+        extensionVersion: "0.1.1",
+        buildMode: "production",
+      },
+      backendBuildIdentity: {
+        commit: "875ea2f",
+        buildTime: now,
+        extensionVersion: "0.1.1",
+        buildMode: "production",
+      },
+      batchJob: makeBatchSnapshotForReport(expanded, batchOutput),
+      proposalStatus: "incomplete_review_required",
+      executionStatus: null,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(report.json.browserBroadSearchAttempts).toBe(6);
+    expect(report.json.liveSearches).toBe(0);
+    expect(report.json.catalogBackedRequirements).toBe(0);
+    expect(report.json.estimatedRequirements).toBe(6);
+    expect(report.json.manifestOutstandingRequirements).toBe(6);
+    expect(report.json.catalogUnresolvedRequirements).toBe(0);
+    expect(report.json.catalogResolutionRerunCount).toBe(1);
+    expect(report.json.terminalOutputDelivered).toBe(false);
+    expect(report.readableSummary).toContain("6 browser broad-search attempts");
+    expect(report.readableSummary).toContain("0 catalog-backed");
+    expect(report.readableSummary).not.toContain("0 live searches");
   });
 
   it("session report includes cumulative broad-search budget and targeted revalidation evidence", async () => {
@@ -731,6 +999,95 @@ class CatalogAwareRecipeClient implements SmartCartResponsesClient {
   }
 }
 
+class TerminalBatchLifecycleClient implements SmartCartResponsesClient {
+  public receivedAcceptedBatchOutput = false;
+  private manifestId: string | null = null;
+
+  async runUserMessage(turnId: string): Promise<ResponsesStepResult> {
+    return {
+      responseId: "resp-terminal-manifest",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [
+        {
+          callId: "call-terminal-manifest",
+          toolName: "calculate_recipe_manifest",
+          arguments: fiveRequirementModelManifestInput(),
+          turnId,
+          openAIResponseId: "resp-terminal-manifest",
+        },
+      ],
+      cartProposal: null,
+    };
+  }
+
+  async runToolOutputs(
+    turnId: string,
+    _previousResponseId: string,
+    outputs: ValidatedToolOutputForOpenAI[],
+  ): Promise<ResponsesStepResult> {
+    const output = outputs[0]?.output;
+    if (isRecipeManifestOutput(output)) {
+      this.manifestId = output.manifestId;
+      return {
+        responseId: "resp-terminal-batch",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          {
+            callId: "call-terminal-batch",
+            toolName: "batch_search_walmart_products",
+            arguments: {
+              mode: "recipe_manifest",
+              jobId: "job-terminal-acceptance",
+              manifestId: output.manifestId,
+              requirementIds: output.catalogResolution?.liveSearchRequirementIds ?? [],
+              requests: [],
+              refresh: false,
+            },
+            turnId,
+            openAIResponseId: "resp-terminal-batch",
+          },
+        ],
+        cartProposal: null,
+      };
+    }
+
+    const batchOutput = output as BatchSearchWalmartProductsOutput;
+    this.receivedAcceptedBatchOutput = true;
+    const manifestId = this.manifestId ?? "";
+    const cartProposal: ModelCartProposal = {
+      proposalMode: "recipe_manifest",
+      manifestId,
+      summary: "Review these catalog-ingested products.",
+      budget: null,
+      items: batchOutput.results.map((result) => {
+        const candidate = result.candidates[0]!;
+        return {
+          requestId: result.requestId,
+          requestedItem: result.query,
+          manifestId,
+          requirementId: result.requestId,
+          candidateId: candidate.candidateId,
+          quantity: null,
+          reason: "Accepted terminal batch candidate.",
+          confidence: "high",
+          alternativeCandidateIds: [],
+        };
+      }),
+      estimatedSavingsNotes: [],
+      warnings: [],
+    };
+    return {
+      responseId: "resp-terminal-proposal",
+      outputItems: [],
+      assistantText: "I found five products for review.",
+      toolCalls: [],
+      cartProposal,
+    };
+  }
+}
+
 class FreshManifestCatalogService implements CatalogResolutionService {
   readonly repository = new InMemoryCatalogRepository();
   readonly productionProviders = productionCandidateProviders();
@@ -782,6 +1139,16 @@ class FreshManifestCatalogService implements CatalogResolutionService {
   }
 }
 
+function failingBatchIngestCatalogService(): CatalogResolutionService {
+  const delegate = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
+  return {
+    ...delegate,
+    ingestBatchSearchOutput: async () => {
+      throw new Error("catalog ingestion failed");
+    },
+  };
+}
+
 function hummusModelManifestInput() {
   return {
     planningMetadata: {
@@ -807,6 +1174,79 @@ function hummusModelManifestInput() {
     recipes: [{ mode: "template", recipeId: "hummus", name: "Hummus", templateId: "hummus" }],
     pantryInventory: [],
     customIngredients: [],
+  };
+}
+
+function fiveRequirementModelManifestInput(): ModelRecipeManifestInput {
+  const ids = Array.from({ length: 5 }, (_entry, index) => `custom:terminal-item-${index}`);
+  return ModelRecipeManifestInputSchema.parse({
+    planningMetadata: {
+      planId: "terminal-output-acceptance",
+      title: "Terminal output acceptance",
+      eventType: "test",
+    },
+    audienceSegments: [{ segmentId: "guests", label: "Guests", count: 5, servingMultiplier: 1 }],
+    serviceGroups: [],
+    dishes: ids.map((ingredientId, index) => ({
+      dishId: `dish-${index}`,
+      name: `Dish ${index}`,
+      recipeId: `recipe-${index}`,
+      demand: {
+        mode: "fixed",
+        target: { value: 1, unit: "serving" },
+        roundingPolicy: "none",
+      },
+      required: true,
+    })),
+    recipes: ids.map((ingredientId, index) => ({
+      mode: "generated",
+      recipeId: `recipe-${index}`,
+      name: `Recipe ${index}`,
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 1, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId,
+          displayName: `Terminal Ingredient ${index}`,
+          quantity: { value: 1, unit: "each" },
+          required: true,
+          form: "standard",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "",
+    })),
+    pantryInventory: [],
+    customIngredients: ids.map((ingredientId, index) => ({
+      ingredientId,
+      displayName: `Terminal Ingredient ${index}`,
+      aliases: [],
+      dimension: "count",
+      form: "standard",
+      preparation: null,
+      substitutionGroup: null,
+      densityReference: null,
+      preferredSearchQuery: `Terminal Ingredient ${index}`,
+      shoppingUnit: "each",
+      packagePreference: "1 count",
+      ambiguousMergeOf: [],
+    })),
+  });
+}
+
+function isRecipeManifestOutput(value: unknown): value is RecipeManifestOutput {
+  return RecipeManifestOutputSchema.safeParse(value).success;
+}
+
+function makeToolOutput(toolCall: ToolCall, output: unknown): ToolOutput {
+  return {
+    callId: toolCall.callId,
+    toolName: toolCall.toolName,
+    turnId: toolCall.turnId,
+    openAIResponseId: toolCall.openAIResponseId,
+    output,
   };
 }
 
@@ -903,6 +1343,40 @@ function makeManifest(count: number): RecipeManifestOutput {
     })),
     zeroWriteActions: true,
     checkoutInvoked: false,
+  });
+}
+
+function makeNamedManifest(entries: Array<[string, string]>): RecipeManifestOutput {
+  return RecipeManifestOutputSchema.parse({
+    ...makeManifest(entries.length),
+    manifestId: `manifest-${entries.map(([requirementId]) => requirementId).join("-").slice(0, 80)}`,
+    ingredientRequirements: entries.map(([requirementId, displayName]) => ({
+      requirementId,
+      ingredientId: requirementId.replace(/^req-/, ""),
+      displayName,
+      form: "standard",
+      dimension: "count",
+      requiredQuantity: { value: 1, unit: "each" },
+      requiredQuantityDisplay: "1 each",
+      pantryQuantityApplied: null,
+      remainingQuantity: { value: 1, unit: "each" },
+      remainingQuantityDisplay: "1 each",
+      required: true,
+      usedBy: ["Restart test"],
+      contributingRecipes: ["Restart recipe"],
+      contributions: [],
+      preferredSearchQuery: displayName,
+      preferredPackageText: "1 count",
+      confidence: "high",
+      auditStatus: "passed",
+      traceabilityPaths: [`Restart test -> ${displayName}`],
+    })),
+    internalSearchBatchPlan: [
+      {
+        batchIndex: 0,
+        requirementIds: entries.map(([requirementId]) => requirementId),
+      },
+    ],
   });
 }
 
@@ -1187,6 +1661,40 @@ function makeBatchInput(manifest: RecipeManifestOutput): BatchSearchWalmartProdu
   };
 }
 
+function makeBatchInputForRequirements(manifest: RecipeManifestOutput): BatchSearchWalmartProductsInput {
+  return {
+    mode: "recipe_manifest",
+    jobId: "job-ingest-all",
+    manifestId: manifest.manifestId,
+    requirementIds: manifest.ingredientRequirements.map((requirement) => requirement.requirementId),
+    requests: manifest.ingredientRequirements.map((requirement) => ({
+      requestId: requirement.requirementId,
+      query: requirement.preferredSearchQuery,
+      ingredient: requirement.displayName,
+      quantityNeededText: requirement.remainingQuantityDisplay,
+      preferredPackageText: requirement.preferredPackageText,
+      maximumCandidates: 5,
+      required: requirement.required,
+      mealUses: requirement.usedBy,
+      manifestId: manifest.manifestId,
+      requirementId: requirement.requirementId,
+      recipeRequirement: {
+        manifestId: manifest.manifestId,
+        requirementId: requirement.requirementId,
+        ingredientId: requirement.ingredientId,
+        displayName: requirement.displayName,
+        form: requirement.form,
+        requiredQuantity: requirement.requiredQuantity,
+        remainingQuantity: requirement.remainingQuantity,
+        requiredQuantityDisplay: requirement.requiredQuantityDisplay,
+        remainingQuantityDisplay: requirement.remainingQuantityDisplay,
+        densityRegistry: [],
+      },
+    })),
+    refresh: false,
+  };
+}
+
 function makeBatchOutput(input: BatchSearchWalmartProductsInput): BatchSearchWalmartProductsOutput {
   const request = input.requests[0]!;
   const candidate: ProductCandidate & { localScore: number; localScoreExplanation: string } = {
@@ -1452,6 +1960,52 @@ function makeOwnerDiagnosticBatchSnapshot() {
     attemptTimings: requests.map((request) => ({
       requestId: request.requestId,
       totalMs: request.requestId >= "req-22" ? 45000 : 12000,
+    })),
+  };
+}
+
+function makeBatchSnapshotForReport(
+  input: ReturnType<typeof expandRecipeManifestBatchSearchInput>,
+  output: BatchSearchWalmartProductsOutput,
+) {
+  const attempts = Object.fromEntries(
+    input.requests.map((request) => [
+      request.requestId,
+      {
+        totalAttempts: 1,
+        lastDiagnosticCode: null,
+        terminal: false,
+      },
+    ]),
+  );
+  return {
+    ok: true,
+    status: output.status,
+    elapsedMs: output.elapsedMs,
+    startedAt: now,
+    updatedAt: now,
+    overallTotalRequirements: input.internalProgress?.overallTotalRequirements ?? input.requests.length,
+    overallCompletedRequirements: input.internalProgress?.overallCompletedRequirements ?? 0,
+    total: input.requests.length,
+    completed: output.completedCount,
+    failed: output.failedCount,
+    internalSearchCount: output.internalSearchCount,
+    poisonedWorkerTabCount: 0,
+    retryCount: 0,
+    challengedRequestCount: 0,
+    automaticCooldownCount: 0,
+    manualResumeCount: 0,
+    customerMessage: "Browser searches completed.",
+    diagnosticCode: null,
+    outputDelivered: false,
+    toolCall: {
+      arguments: input,
+    },
+    terminalOutput: output,
+    requestAttempts: attempts,
+    attemptTimings: input.requests.map((request) => ({
+      requestId: request.requestId,
+      totalMs: 1000,
     })),
   };
 }

@@ -1,9 +1,11 @@
 import type {
   ChatRequest,
   ChatResponse,
+  BatchSearchWalmartProductsOutput,
   SmartCartErrorCode,
   ToolCall,
   ToolOutput,
+  WalmartStoreSnapshot,
 } from "@smartcart/contracts";
 import {
   BatchSearchWalmartProductsInputSchema,
@@ -22,7 +24,10 @@ import {
   RevalidateWalmartCandidatesOutputSchema,
   SearchStatusSchema,
   getToolOutputSchema,
+  parseBatchSearchExecutionInput,
+  toCanonicalBatchSearchInput,
 } from "@smartcart/contracts";
+import { ZodError } from "zod";
 import {
   RecipeCatalogResolutionSummarySchema,
   calculateRecipeManifest,
@@ -85,6 +90,9 @@ const CONVERSATION_EXPIRED_MESSAGE =
 const OPENAI_REQUEST_FAILED_MESSAGE =
   "SmartCart could not complete the model request. No cart changes were made. Try again.";
 
+const TOOL_OUTPUT_ACCEPTANCE_FAILED_MESSAGE =
+  "SmartCart could not accept the completed Walmart search output. The saved batch result is still available to retry. No cart changes were made.";
+
 export interface SmartCartResponsesClient {
   runUserMessage(
     turnId: string,
@@ -116,6 +124,16 @@ interface ToolOutputValidation {
   previousResponseId: string;
   acceptedOutputs: AcceptedToolOutput[];
   openAiOutputs: ValidatedToolOutputForOpenAI[];
+}
+
+class ToolOutputAcceptanceError extends Error {
+  constructor(
+    message: string,
+    readonly diagnostics: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "ToolOutputAcceptanceError";
+  }
 }
 
 export class SmartCartAgent {
@@ -257,11 +275,12 @@ export class SmartCartAgent {
         return validation.response;
       }
 
-      await this.recordAcceptedToolOutputs(session, validation.acceptedOutputs);
-      session.status = "running";
-      this.conversations.update(session);
-
+      let toolOutputsRecorded = false;
       try {
+        await this.recordAcceptedToolOutputs(session, validation.acceptedOutputs);
+        toolOutputsRecorded = true;
+        session.status = "running";
+        this.conversations.update(session);
         const result = await this.responsesClientFactory().runToolOutputs(
           session.activeTurnId!,
           validation.previousResponseId,
@@ -272,6 +291,15 @@ export class SmartCartAgent {
         this.conversations.update(session);
         return response;
       } catch (error) {
+        if (!toolOutputsRecorded) {
+          const response = this.toolOutputAcceptanceFailureResponse(
+            session,
+            error,
+            request.toolOutputs[0] ?? null,
+          );
+          this.conversations.update(session);
+          return response;
+        }
         const response = this.openAiFailureResponse(session, error, session.activeTurnId);
         session.processedToolOutputBatches.set(batchKey, cloneChatResponse(response));
         this.conversations.update(session);
@@ -340,6 +368,31 @@ export class SmartCartAgent {
         technicalMessage,
       },
       turnId,
+    );
+  }
+
+  private toolOutputAcceptanceFailureResponse(
+    session: ConversationSession,
+    error: unknown,
+    output: ToolOutput | null,
+  ): ChatResponse {
+    const technicalMessage =
+      error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+    const diagnostics =
+      error instanceof ToolOutputAcceptanceError
+        ? error.diagnostics
+        : {
+            ...this.makeDiagnostics(session, "INVALID_TOOL_OUTPUT", output),
+            stage: "BATCH_TERMINAL_OUTPUT_ACCEPTANCE",
+            technicalMessage,
+            terminalOutputRetryable: true,
+          };
+    return makeErrorChatResponse(
+      session.id,
+      TOOL_OUTPUT_ACCEPTANCE_FAILED_MESSAGE,
+      "INVALID_TOOL_OUTPUT",
+      diagnostics,
+      session.activeTurnId,
     );
   }
 
@@ -476,23 +529,7 @@ export class SmartCartAgent {
         }
       }
       if (accepted.pending.toolName === "batch_search_walmart_products") {
-        const batchOutput = BatchSearchWalmartProductsOutputSchema.parse(accepted.validatedOutput);
-        const batchInput = BatchSearchWalmartProductsInputSchema.parse(accepted.pending.arguments);
-        recordBatchSearchJobOutput(session, batchOutput);
-        await this.catalogResolutionService.ingestBatchSearchOutput(batchInput, batchOutput);
-        recordRecipeManifestBatchSearch(
-          session,
-          batchInput,
-          batchOutput,
-        );
-        if ((batchInput.mode ?? "direct") === "recipe_manifest" && session.recipeManifest) {
-          await this.resolveCatalogForManifest(session, session.recipeManifest.output);
-        }
-        for (const result of batchOutput.results) {
-          for (const candidate of result.candidates) {
-            registerCandidate(session, candidate, result.query, new Date());
-          }
-        }
+        await this.recordAcceptedBatchSearchOutput(session, accepted);
       }
       if (accepted.pending.toolName === "revalidate_walmart_candidates") {
         const revalidationOutput = RevalidateWalmartCandidatesOutputSchema.parse(
@@ -534,6 +571,122 @@ export class SmartCartAgent {
         receivedAt: now,
       });
       accepted.pending.status = "completed";
+    }
+  }
+
+  private async recordAcceptedBatchSearchOutput(
+    session: ConversationSession,
+    accepted: AcceptedToolOutput,
+  ): Promise<void> {
+    const outputRecord = asRecord(accepted.validatedOutput);
+    const argumentRecord = asRecord(accepted.pending.arguments);
+    const attempts = (session.terminalOutputAcceptance?.attempts ?? 0) + 1;
+    const baseState = {
+      stage: "BATCH_TERMINAL_OUTPUT_ACCEPTANCE" as const,
+      attempts,
+      toolName: accepted.pending.toolName,
+      jobIdSuffix: idSuffix(stringFromRecord(outputRecord, "jobId") ?? stringFromRecord(argumentRecord, "jobId")),
+      batchIdSuffix: idSuffix(stringFromRecord(outputRecord, "batchId")),
+      ingestionAttempted: false,
+      ingestionCompleted: false,
+      ingestedObservationCount: 0,
+      catalogResolutionBeforeGeneration: session.catalogResolution?.catalogGeneration ?? null,
+      catalogResolutionAfterGeneration: session.catalogResolution?.catalogGeneration ?? null,
+      catalogHitsBefore: session.catalogResolution?.summary.catalogHits ?? null,
+      catalogHitsAfter: session.catalogResolution?.summary.catalogHits ?? null,
+      catalogResolutionReran: false,
+      terminalOutputRetryable: true,
+      terminalOutputDelivered: false,
+      lastError: null,
+      issueCodes: [] as string[],
+      issuePaths: [] as string[],
+      updatedAt: new Date().toISOString(),
+    };
+    session.terminalOutputAcceptance = baseState;
+
+    let ingestionAttempted = false;
+    let ingestionCompleted = false;
+    let ingestedObservationCount = 0;
+    let catalogResolutionReran = false;
+    try {
+      const batchOutput = BatchSearchWalmartProductsOutputSchema.parse(accepted.validatedOutput);
+      const executionInput = parseBatchSearchExecutionInput(accepted.pending.arguments);
+      const batchInput = toCanonicalBatchSearchInput(executionInput);
+
+      recordBatchSearchJobOutput(session, batchOutput);
+      ingestionAttempted = true;
+      ingestedObservationCount = await this.catalogResolutionService.ingestBatchSearchOutput(
+        batchInput,
+        batchOutput,
+      );
+      ingestionCompleted = true;
+      recordRecipeManifestBatchSearch(session, batchInput, batchOutput);
+      if ((batchInput.mode ?? "direct") === "recipe_manifest" && session.recipeManifest) {
+        await this.resolveCatalogForManifest(
+          session,
+          session.recipeManifest.output,
+          storeSnapshotFromBatchOutput(batchOutput),
+        );
+        catalogResolutionReran = true;
+      }
+      for (const result of batchOutput.results) {
+        for (const candidate of result.candidates) {
+          registerCandidate(session, candidate, result.query, new Date());
+        }
+      }
+      session.terminalOutputAcceptance = {
+        ...baseState,
+        ingestionAttempted,
+        ingestionCompleted,
+        ingestedObservationCount,
+        catalogResolutionAfterGeneration: session.catalogResolution?.catalogGeneration ?? null,
+        catalogHitsAfter: session.catalogResolution?.summary.catalogHits ?? null,
+        catalogResolutionReran,
+        terminalOutputRetryable: false,
+        terminalOutputDelivered: true,
+        updatedAt: new Date().toISOString(),
+      };
+    } catch (error) {
+      const issueCodes = zodIssueCodes(error);
+      const issuePaths = zodIssuePaths(error);
+      const technicalMessage =
+        error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+      const state = {
+        ...baseState,
+        ingestionAttempted,
+        ingestionCompleted,
+        ingestedObservationCount,
+        catalogResolutionAfterGeneration: session.catalogResolution?.catalogGeneration ?? null,
+        catalogHitsAfter: session.catalogResolution?.summary.catalogHits ?? null,
+        catalogResolutionReran,
+        terminalOutputRetryable: true,
+        terminalOutputDelivered: false,
+        lastError: technicalMessage,
+        issueCodes,
+        issuePaths,
+        updatedAt: new Date().toISOString(),
+      };
+      session.terminalOutputAcceptance = state;
+      throw new ToolOutputAcceptanceError("BATCH_TERMINAL_OUTPUT_ACCEPTANCE_FAILED", {
+        ...this.makeDiagnostics(session, "INVALID_TOOL_OUTPUT", accepted.request),
+        stage: state.stage,
+        toolName: state.toolName,
+        jobIdSuffix: state.jobIdSuffix,
+        batchIdSuffix: state.batchIdSuffix,
+        issueCodes,
+        issuePaths,
+        ingestionAttempted: state.ingestionAttempted,
+        ingestionCompleted: state.ingestionCompleted,
+        ingestedObservationCount: state.ingestedObservationCount,
+        catalogResolutionBeforeGeneration: state.catalogResolutionBeforeGeneration,
+        catalogResolutionAfterGeneration: state.catalogResolutionAfterGeneration,
+        catalogHitsBefore: state.catalogHitsBefore,
+        catalogHitsAfter: state.catalogHitsAfter,
+        catalogResolutionReran: state.catalogResolutionReran,
+        terminalOutputRetryable: state.terminalOutputRetryable,
+        terminalOutputDelivered: state.terminalOutputDelivered,
+        technicalMessage,
+      });
     }
   }
 
@@ -810,6 +963,7 @@ export class SmartCartAgent {
       catalogSummary: catalog?.summary ?? null,
       catalogBudget: makeCatalogBudgetReport(session),
       browserTelemetry: batchTelemetry,
+      terminalOutputAcceptance: makeTerminalOutputAcceptanceReport(session, input.batchJob),
       timing: {
         batchElapsedMs: numberFromRecord(input.batchJob, "elapsedMs") ?? 0,
         catalogGeneration: catalog?.catalogGeneration ?? 0,
@@ -825,6 +979,7 @@ export class SmartCartAgent {
   private async resolveCatalogForManifest(
     session: ConversationSession,
     output: RecipeManifestOutput,
+    storeOverride: WalmartStoreSnapshot | null = null,
   ): Promise<RecipeCatalogResolutionResult> {
     const budget =
       session.catalogLiveSearchBudget?.manifestId === output.manifestId &&
@@ -832,9 +987,9 @@ export class SmartCartAgent {
         ? session.catalogLiveSearchBudget
         : null;
     const result = await this.catalogResolutionService.resolveRecipeManifest({
-      conversationId: session.id,
-      manifest: output,
-      store: session.latestConfirmedStore,
+          conversationId: session.id,
+          manifest: output,
+          store: storeOverride ?? session.latestConfirmedStore,
       ...(budget
         ? {
             broadLiveSearchBudget: budget.broadLiveSearchBudget,
@@ -1084,6 +1239,50 @@ function makeBrowserTelemetry(batchJob: unknown): SessionReportInput["browserTel
   };
 }
 
+function makeTerminalOutputAcceptanceReport(
+  session: ConversationSession | null | undefined,
+  batchJob: unknown,
+): SessionReportInput["terminalOutputAcceptance"] {
+  const state = session?.terminalOutputAcceptance ?? null;
+  const snapshotDelivered = booleanFromRecord(batchJob, "outputDelivered");
+  if (!state && snapshotDelivered === null) {
+    return null;
+  }
+  return {
+    attempts: state?.attempts ?? 0,
+    ingestedObservationCount: state?.ingestedObservationCount ?? 0,
+    terminalOutputDelivered: snapshotDelivered === true || state?.terminalOutputDelivered === true,
+    terminalOutputRetryable: state?.terminalOutputRetryable ?? false,
+    lastError: state?.lastError ?? null,
+  };
+}
+
+function storeSnapshotFromBatchOutput(
+  output: BatchSearchWalmartProductsOutput,
+): WalmartStoreSnapshot | null {
+  const storeKey = output.storeKey?.trim();
+  const fulfillmentMode = output.fulfillmentMode;
+  if (
+    !storeKey ||
+    (fulfillmentMode !== "pickup" &&
+      fulfillmentMode !== "delivery" &&
+      fulfillmentMode !== "shipping")
+  ) {
+    return null;
+  }
+  return {
+    fulfillmentMode,
+    selectedStoreText: storeKey,
+    normalizedStoreKey: storeKey,
+    visibleStoreId: null,
+    selectedStoreConfirmed: true,
+    detectionSource: "batch_search_output",
+    tabId: null,
+    documentNonce: null,
+    observedAt: new Date().toISOString(),
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -1095,10 +1294,32 @@ function numberFromRecord(record: unknown, key: string): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function booleanFromRecord(record: unknown, key: string): boolean | null {
+  const value = asRecord(record)?.[key];
+  return typeof value === "boolean" ? value : null;
+}
+
+function stringFromRecord(record: unknown, key: string): string | null {
+  const value = asRecord(record)?.[key];
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
 function idSuffix(value: string | null | undefined): string | null {
   return value ? value.slice(-8) : null;
 }
 
 function sanitizeDiagnosticMessage(message: string): string {
   return message.replace(/sk-[A-Za-z0-9_-]+/g, "sk-redacted").slice(0, 300);
+}
+
+function zodIssueCodes(error: unknown): string[] {
+  return error instanceof ZodError
+    ? error.issues.map((issue) => issue.code).slice(0, 20)
+    : [];
+}
+
+function zodIssuePaths(error: unknown): string[] {
+  return error instanceof ZodError
+    ? error.issues.map((issue) => issue.path.join(".")).slice(0, 20)
+    : [];
 }

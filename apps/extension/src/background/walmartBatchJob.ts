@@ -1,15 +1,17 @@
-import type {
-  BatchSearchResult,
-  BatchSearchWalmartProductsInput,
-  BatchSearchWalmartProductsOutput,
-  BatchSearchWalmartRequest,
-  CartLine,
-  CartSnapshot,
-  ManifestCartCoverage,
-  ProductCandidate,
-  RetailerContext,
-  ToolCall,
-  WalmartStoreSnapshot,
+import {
+  parseBatchSearchExecutionInput,
+  toCanonicalBatchSearchInput,
+  type BatchSearchResult,
+  type BatchSearchWalmartProductsInput,
+  type BatchSearchWalmartProductsOutput,
+  type BatchSearchWalmartRequest,
+  type CartLine,
+  type CartSnapshot,
+  type ManifestCartCoverage,
+  type ProductCandidate,
+  type RetailerContext,
+  type ToolCall,
+  type WalmartStoreSnapshot,
 } from "@smartcart/contracts";
 import {
   BatchSearchCache,
@@ -474,8 +476,9 @@ export async function startWalmartBatchJob(
       throw new Error("BATCH_JOB_ALREADY_RUNNING");
     }
 
-    const internalProgress = parseInternalBatchProgress(toolCall.arguments);
-    const input = parseBatchSearchInput(stripInternalBatchProgress(toolCall.arguments));
+    const executionInput = parseBatchSearchExecutionInput(toolCall.arguments);
+    const internalProgress = executionInput.internalProgress ?? null;
+    const input = parseBatchSearchInput(toCanonicalBatchSearchInput(executionInput));
     const startedAtMs = nowMs(deps);
     const startedAt = isoFromMs(startedAtMs);
     const batchId = makeBatchId(input.jobId, startedAtMs);
@@ -1749,36 +1752,6 @@ function initialSearchConcurrency(
   return (input.mode ?? "direct") === "recipe_manifest" ? 1 : Math.min(requested, 2);
 }
 
-function stripInternalBatchProgress(argumentsRecord: Record<string, unknown>): Record<string, unknown> {
-  const { internalProgress: _internalProgress, ...rest } = argumentsRecord;
-  return rest;
-}
-
-function parseInternalBatchProgress(
-  argumentsRecord: Record<string, unknown>,
-): BatchJobProgressMetadata | null {
-  const raw = argumentsRecord.internalProgress;
-  if (!raw || typeof raw !== "object") {
-    return null;
-  }
-  const record = raw as Record<string, unknown>;
-  return {
-    overallTotalRequirements: parseProgressInteger(record.overallTotalRequirements),
-    overallCompletedRequirements: parseProgressInteger(record.overallCompletedRequirements),
-    totalBatchCount: parseProgressInteger(record.totalBatchCount),
-    currentBatchIndex: parseProgressInteger(record.currentBatchIndex),
-    currentBatchSize: parseProgressInteger(record.currentBatchSize),
-    currentBatchCompleted: parseProgressInteger(record.currentBatchCompleted),
-  };
-}
-
-function parseProgressInteger(value: unknown): number | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return null;
-  }
-  return Math.max(0, Math.floor(value));
-}
-
 function makeInitialRequestAttempts(
   requests: BatchSearchWalmartRequest[],
 ): Record<string, BatchRequestAttemptState> {
@@ -2578,6 +2551,14 @@ function isTerminalStatus(status: BatchJobStatus): boolean {
 }
 
 function elapsedMs(job: PersistedBatchJob, deps: WalmartBatchJobDeps): number {
+  if (isTerminalStatus(job.status)) {
+    if (typeof job.terminalOutput?.elapsedMs === "number" && Number.isFinite(job.terminalOutput.elapsedMs)) {
+      return Math.max(0, Math.floor(job.terminalOutput.elapsedMs));
+    }
+    if (job.completedAt) {
+      return Math.max(0, Math.floor(Date.parse(job.completedAt) - Date.parse(job.startedAt)));
+    }
+  }
   return Math.max(0, Math.floor(nowMs(deps) - Date.parse(job.startedAt)));
 }
 
