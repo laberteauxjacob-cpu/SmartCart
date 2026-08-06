@@ -795,26 +795,82 @@ export const MealPlanItemSchema = MealPlanItemBaseSchema.superRefine((item, cont
   });
 export type MealPlanItem = z.infer<typeof MealPlanItemSchema>;
 
-export const ModelMealPlanItemSchema = MealPlanItemBaseSchema.omit({
-  selectionStatus: true,
-  imagePresentation: true,
-  imageAssetId: true,
-})
-  .extend({
-    selectionStatus: z.enum(["keep", "replace", "remove"]).optional(),
-    imagePresentation: z.enum(["placeholder", "ready", "unavailable"]).optional(),
-    imageAssetId: z.string().trim().min(1).max(160).nullable().optional(),
-    replacesMealId: z.string().trim().min(1).max(100).nullable().optional(),
+export const ModelMealPlanItemSchema = z
+  .object({
+    mealId: z.string().trim().min(1).max(100),
+    title: ShortTextSchema,
+    shortDescription: z.string().trim().min(1).max(360),
+    mealType: z.enum([
+      "breakfast",
+      "lunch",
+      "dinner",
+      "appetizer",
+      "snack",
+      "entree",
+      "side",
+      "dessert",
+      "late_night",
+    ]),
+    cuisine: OptionalShortTextSchema,
+    servings: z.number().int().min(1).max(1000),
+    expectedLeftoverServings: z.number().int().min(0).max(1000),
+    estimatedPrepMinutes: z.number().int().min(0).max(1440),
+    estimatedCookMinutes: z.number().int().min(0).max(1440),
+    difficulty: z.enum(["easy", "moderate", "involved"]),
+    keyIngredients: z.array(ShortTextSchema).min(1).max(12),
+    dietaryTags: z.array(z.string().trim().min(1).max(40)).max(12),
+    whyItFits: z.string().trim().min(1).max(360),
+    recipeMode: z.enum(["curated_template", "generated"]),
+    templateId: z.string().trim().min(1).max(120).nullable(),
+    replacesMealId: z.string().trim().min(1).max(100).nullable(),
+    imageAltText: OptionalShortTextSchema,
+    visualDescription: OptionalShortTextSchema,
   })
-  .passthrough()
+  .strict()
   .transform((item): MealPlanItem & { replacesMealId?: string | null } => {
+    const {
+      mealId,
+      title,
+      shortDescription,
+      mealType,
+      cuisine,
+      servings,
+      expectedLeftoverServings,
+      estimatedPrepMinutes,
+      estimatedCookMinutes,
+      difficulty,
+      keyIngredients,
+      dietaryTags,
+      whyItFits,
+      recipeMode,
+      templateId,
+      replacesMealId,
+      imageAltText,
+      visualDescription,
+    } = item;
     const parsed = MealPlanItemSchema.parse({
-      ...item,
-      selectionStatus: item.selectionStatus ?? "keep",
-      imagePresentation: item.imagePresentation ?? "placeholder",
+      mealId,
+      title,
+      shortDescription,
+      mealType,
+      cuisine,
+      servings,
+      expectedLeftoverServings,
+      estimatedPrepMinutes,
+      estimatedCookMinutes,
+      difficulty,
+      keyIngredients,
+      dietaryTags,
+      whyItFits,
+      recipeMode,
+      templateId,
+      imageAltText,
+      visualDescription,
+      selectionStatus: "keep",
+      imagePresentation: "placeholder",
       imageAssetId: null,
     });
-    return item.replacesMealId ? { ...parsed, replacesMealId: item.replacesMealId } : parsed;
+    return { ...parsed, replacesMealId };
   });
 export type ModelMealPlanItem = z.infer<typeof ModelMealPlanItemSchema>;
 
@@ -826,7 +882,7 @@ export const ModelMealPlanDraftSchema = z
     constraintsSummary: z.string().trim().min(1).max(600),
     meals: z.array(ModelMealPlanItemSchema).min(1).max(40),
   })
-  .passthrough()
+  .strict()
   .transform((draft) => ({
     title: draft.title,
     summary: draft.summary,

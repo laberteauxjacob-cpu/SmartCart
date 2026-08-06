@@ -4,7 +4,7 @@ import {
   MODEL_RECIPE_TEMPLATE_IDS,
 } from "@smartcart/contracts";
 
-export const SMARTCART_TOOL_SCHEMA_REVISION = "catalog-revalidation-v1";
+export const SMARTCART_TOOL_SCHEMA_REVISION = "meal-plan-schema-v1";
 
 const curatedTemplateIdEnum = MODEL_RECIPE_TEMPLATE_IDS;
 const recipeCategoryEnum = MODEL_RECIPE_CATEGORIES;

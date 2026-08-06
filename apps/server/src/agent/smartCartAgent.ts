@@ -2113,48 +2113,34 @@ export class SmartCartAgent {
       this.conversations.update(session);
 
       const client = this.responsesClientFactory();
-      const first = await client.runUserMessage(
-        turnId,
-        createMealPlanRegenerationPrompt(mealPlan.draft, {
-          replaceMealIds: selectedReplaceMealIds,
-          removeMealIds: selectedRemoveMealIds,
-          userInstruction: parsed.userInstruction ?? null,
-          validationCode: null,
-        }),
-        null,
-      );
-      recordResponseHistory(session, turnId, first.responseId, first.outputItems);
-      const firstAttempt = this.tryAcceptStructuredMealPlanRevision(
+      const firstAttempt = await this.runMealPlanRevisionAttempt({
+        client,
         session,
         mealPlan,
-        first,
         turnId,
-        false,
-      );
+        replaceMealIds: selectedReplaceMealIds,
+        removeMealIds: selectedRemoveMealIds,
+        userInstruction: parsed.userInstruction ?? null,
+        validationCode: null,
+        repaired: false,
+      });
       if (firstAttempt.ok) {
         session.mealPlanOperationResults.set(operationKey, firstAttempt.response);
         this.conversations.update(session);
         return firstAttempt.response;
       }
 
-      const repair = await client.runUserMessage(
-        turnId,
-        createMealPlanRegenerationPrompt(mealPlan.draft, {
-          replaceMealIds: selectedReplaceMealIds,
-          removeMealIds: selectedRemoveMealIds,
-          userInstruction: parsed.userInstruction ?? null,
-          validationCode: firstAttempt.validationCode,
-        }),
-        null,
-      );
-      recordResponseHistory(session, turnId, repair.responseId, repair.outputItems);
-      const repairAttempt = this.tryAcceptStructuredMealPlanRevision(
+      const repairAttempt = await this.runMealPlanRevisionAttempt({
+        client,
         session,
         mealPlan,
-        repair,
         turnId,
-        true,
-      );
+        replaceMealIds: selectedReplaceMealIds,
+        removeMealIds: selectedRemoveMealIds,
+        userInstruction: parsed.userInstruction ?? null,
+        validationCode: firstAttempt.validationCode,
+        repaired: true,
+      });
       const response = repairAttempt.ok
         ? repairAttempt.response
         : this.keepPreviousMealPlanAfterRegenerationFailure(
@@ -2166,6 +2152,53 @@ export class SmartCartAgent {
       this.conversations.update(session);
       return response;
     });
+  }
+
+  private async runMealPlanRevisionAttempt(options: {
+    client: SmartCartResponsesClient;
+    session: ConversationSession;
+    mealPlan: NonNullable<ConversationSession["mealPlan"]>;
+    turnId: string;
+    replaceMealIds: string[];
+    removeMealIds: string[];
+    userInstruction: string | null;
+    validationCode: string | null;
+    repaired: boolean;
+  }): Promise<
+    | { ok: true; response: ReturnType<typeof MealPlanRegenerateResponseSchema.parse> }
+    | { ok: false; validationCode: string }
+  > {
+    try {
+      const result = await options.client.runUserMessage(
+        options.turnId,
+        createMealPlanRegenerationPrompt(options.mealPlan.draft, {
+          replaceMealIds: options.replaceMealIds,
+          removeMealIds: options.removeMealIds,
+          userInstruction: options.userInstruction,
+          validationCode: options.validationCode,
+        }),
+        null,
+      );
+      recordResponseHistory(options.session, options.turnId, result.responseId, result.outputItems);
+      return this.tryAcceptStructuredMealPlanRevision(
+        options.session,
+        options.mealPlan,
+        result,
+        options.turnId,
+        options.repaired,
+      );
+    } catch (error) {
+      if (error instanceof ModelToolArgumentValidationError) {
+        this.updateMealPlanRevisionTransaction(options.session, {
+          status: "regenerating",
+          mealPlanRevisionAttempted: true,
+          mealPlanRevisionSucceeded: false,
+          approvalBlockedReason: error.stage,
+        });
+        return { ok: false, validationCode: error.stage };
+      }
+      throw error;
+    }
   }
 
   private tryAcceptStructuredMealPlanRevision(
@@ -3021,8 +3054,47 @@ function hashMealPlanDraft(draft: MealPlanDraft): string {
 }
 
 function stripModelOnlyMealFields(meal: ModelMealPlanDraft["meals"][number]): MealPlanItem {
-  const { replacesMealId: _replacesMealId, ...mealFields } = meal;
-  return MealPlanItemSchema.parse(mealFields);
+  const {
+    mealId,
+    title,
+    shortDescription,
+    mealType,
+    cuisine,
+    servings,
+    expectedLeftoverServings,
+    estimatedPrepMinutes,
+    estimatedCookMinutes,
+    difficulty,
+    keyIngredients,
+    dietaryTags,
+    whyItFits,
+    recipeMode,
+    templateId,
+    imageAltText,
+    visualDescription,
+  } = meal;
+  return MealPlanItemSchema.parse({
+    mealId,
+    title,
+    shortDescription,
+    mealType,
+    cuisine,
+    servings,
+    expectedLeftoverServings,
+    estimatedPrepMinutes,
+    estimatedCookMinutes,
+    difficulty,
+    keyIngredients,
+    dietaryTags,
+    whyItFits,
+    recipeMode,
+    templateId,
+    imageAltText,
+    visualDescription,
+    selectionStatus: "keep",
+    imagePresentation: "placeholder",
+    imageAssetId: null,
+  });
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {

@@ -8,7 +8,6 @@ import type {
 } from "@smartcart/contracts";
 import {
   getToolInputSchema,
-  ModelMealPlanDraftSchema,
   ModelCartProposalSchema,
   SmartCartToolNameSchema,
   ToolCallSchema
@@ -127,7 +126,7 @@ export class OpenAiResponsesClient {
     return this.parseResponse(response, turnId);
   }
 
-  private parseResponse(response: any, turnId: string): ResponsesStepResult {
+  public parseResponse(response: any, turnId: string): ResponsesStepResult {
     const toolCalls: ToolCall[] = [];
     let mealPlanDraft: ModelMealPlanDraft | null = null;
     let cartProposal: ModelCartProposal | null = null;
@@ -180,7 +179,7 @@ export class OpenAiResponsesClient {
         if (typeof item.call_id !== "string" || !item.call_id) {
           throw new Error("OpenAI function_call for present_meal_plan did not include call_id.");
         }
-        mealPlanDraft = ModelMealPlanDraftSchema.parse(args);
+        mealPlanDraft = args as ModelMealPlanDraft;
         terminalMealPlanCallId = item.call_id;
         continue;
       }

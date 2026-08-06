@@ -1,7 +1,13 @@
-import type { MealPlanDraft, ModelMealPlanDraft, ModelRecipeManifestInput } from "@smartcart/contracts";
+import type {
+  MealPlanDraft,
+  MealPlanItem,
+  ModelMealPlanDraft,
+  ModelRecipeManifestInput,
+} from "@smartcart/contracts";
 import {
   getToolInputSchema,
   MealPlanApprovalResponseSchema,
+  ModelMealPlanDraftSchema,
   SmartCartToolNameSchema,
   type ToolCall,
 } from "@smartcart/contracts";
@@ -11,9 +17,10 @@ import { SMARTCART_SYSTEM_PROMPT } from "../apps/server/src/agent/smartcartSyste
 import { SmartCartAgent } from "../apps/server/src/agent/smartCartAgent.js";
 import type { SmartCartConfig } from "../apps/server/src/config.js";
 import { smartCartToolDefinitions } from "../apps/server/src/openai/toolDefinitions.js";
-import type {
-  ResponsesStepResult,
-  ValidatedToolOutputForOpenAI,
+import {
+  OpenAiResponsesClient,
+  type ResponsesStepResult,
+  type ValidatedToolOutputForOpenAI,
 } from "../apps/server/src/openai/openaiResponsesClient.js";
 import { ConversationStore } from "../apps/server/src/sessions/conversationStore.js";
 
@@ -86,6 +93,51 @@ const mealPlanDraft: MealPlanDraft = {
   updatedAt: "2026-08-06T00:00:00.000Z",
 };
 
+function modelMealInput(
+  meal: MealPlanItem,
+  replacesMealId: string | null = null,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    mealId: meal.mealId,
+    title: meal.title,
+    shortDescription: meal.shortDescription,
+    mealType: meal.mealType,
+    cuisine: meal.cuisine,
+    servings: meal.servings,
+    expectedLeftoverServings: meal.expectedLeftoverServings,
+    estimatedPrepMinutes: meal.estimatedPrepMinutes,
+    estimatedCookMinutes: meal.estimatedCookMinutes,
+    difficulty: meal.difficulty,
+    keyIngredients: meal.keyIngredients,
+    dietaryTags: meal.dietaryTags,
+    whyItFits: meal.whyItFits,
+    recipeMode: meal.recipeMode,
+    templateId: meal.templateId,
+    replacesMealId,
+    imageAltText: meal.imageAltText,
+    visualDescription: meal.visualDescription,
+    ...overrides,
+  };
+}
+
+function modelDraftInput(
+  draft: MealPlanDraft,
+  meals?: Record<string, unknown>[],
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    title: draft.title,
+    summary: draft.summary,
+    servingContext: draft.servingContext,
+    constraintsSummary: draft.constraintsSummary,
+    meals: meals ?? draft.meals.map((meal) => modelMealInput(meal, null)),
+    ...overrides,
+  };
+}
+
+const initialModelMealPlanInput = modelDraftInput(mealPlanDraft);
+
 const revisedMealPlanDraft: MealPlanDraft = {
   ...mealPlanDraft,
   planId: "model-reused-plan-id",
@@ -113,26 +165,20 @@ const revisedMealPlanDraft: MealPlanDraft = {
   updatedAt: "2099-01-01T00:00:00.000Z",
 };
 
-const revisedModelMealPlanDraft: ModelMealPlanDraft = {
-  title: revisedMealPlanDraft.title,
-  summary: revisedMealPlanDraft.summary,
-  servingContext: revisedMealPlanDraft.servingContext,
-  constraintsSummary: revisedMealPlanDraft.constraintsSummary,
-  meals: [
-    mealPlanDraft.meals[0]!,
-    {
-      ...mealPlanDraft.meals[1]!,
+const revisedModelMealPlanDraft: ModelMealPlanDraft = ModelMealPlanDraftSchema.parse(
+  modelDraftInput(revisedMealPlanDraft, [
+    modelMealInput(mealPlanDraft.meals[0]!, null),
+    modelMealInput(mealPlanDraft.meals[1]!, "vegetarian-pasta", {
       mealId: "vegetarian-rice-bowl",
-      replacesMealId: "vegetarian-pasta",
       title: "Vegetarian Rice Bowl",
       shortDescription: "A vegetable-forward rice bowl with beans and quick toppings.",
       keyIngredients: ["rice", "beans", "vegetables"],
       whyItFits: "It keeps the lighter vegetarian slot while changing the flavor profile.",
       imageAltText: "Placeholder for vegetarian rice bowl",
       visualDescription: "A colorful rice bowl placeholder.",
-    },
-  ],
-};
+    }),
+  ]),
+);
 
 const simpleManifestInput: ModelRecipeManifestInput = {
   planningMetadata: {
@@ -367,6 +413,39 @@ class MismatchedManifestClient extends ApprovedManifestClient {
   }
 }
 
+function presentMealPlanFunctionCallResponse(argumentsValue: Record<string, unknown>) {
+  return {
+    id: "resp-present-meal-plan-live-shape",
+    output: [
+      {
+        type: "function_call",
+        name: "present_meal_plan",
+        call_id: "call-present-meal-plan-live-shape",
+        arguments: JSON.stringify(argumentsValue),
+      },
+    ],
+  };
+}
+
+class ParsedFunctionCallMealPlanClient {
+  public readonly parsed: ResponsesStepResult;
+
+  public constructor(argumentsValue: Record<string, unknown> = initialModelMealPlanInput) {
+    this.parsed = new OpenAiResponsesClient({
+      apiKey: "test-key",
+      model: "gpt-test",
+    }).parseResponse(presentMealPlanFunctionCallResponse(argumentsValue), "turn-live-shape");
+  }
+
+  public async runUserMessage(): Promise<ResponsesStepResult> {
+    return this.parsed;
+  }
+
+  public async runToolOutputs(): Promise<ResponsesStepResult> {
+    throw new Error("No tools should run before meal approval.");
+  }
+}
+
 class DirectShoppingClient {
   public async runUserMessage(turnId: string): Promise<ResponsesStepResult> {
     return {
@@ -400,7 +479,9 @@ class DirectShoppingClient {
 describe("meal-plan approval workflow", () => {
   it("exposes present_meal_plan in contracts and OpenAI tool definitions", () => {
     expect(SmartCartToolNameSchema.parse("present_meal_plan")).toBe("present_meal_plan");
-    const parsed = getToolInputSchema("present_meal_plan").parse(mealPlanDraft) as ModelMealPlanDraft;
+    const parsed = getToolInputSchema("present_meal_plan").parse(
+      initialModelMealPlanInput,
+    ) as ModelMealPlanDraft;
     expect(parsed).not.toHaveProperty("planId");
     expect(parsed.meals[0]?.selectionStatus).toBe("keep");
     const tool = smartCartToolDefinitions.find((definition) => definition.name === "present_meal_plan");
@@ -409,6 +490,161 @@ describe("meal-plan approval workflow", () => {
     expect(tool?.parameters.properties).not.toHaveProperty("version");
     expect(tool?.parameters.properties).not.toHaveProperty("status");
     expect(SMARTCART_SYSTEM_PROMPT).toContain("call present_meal_plan");
+  });
+
+  it("keeps the present_meal_plan model boundary strict and aligned with the OpenAI fields", () => {
+    const tool = smartCartToolDefinitions.find((definition) => definition.name === "present_meal_plan");
+    expect(tool).toBeTruthy();
+    const draftProperties = Object.keys((tool!.parameters.properties ?? {}) as Record<string, unknown>).sort();
+    const mealProperties = Object.keys(
+      (((tool!.parameters.properties.meals as any).items.properties ?? {}) as Record<string, unknown>),
+    ).sort();
+
+    expect(draftProperties).toEqual([
+      "constraintsSummary",
+      "meals",
+      "servingContext",
+      "summary",
+      "title",
+    ]);
+    expect(mealProperties).toEqual([
+      "cuisine",
+      "dietaryTags",
+      "difficulty",
+      "estimatedCookMinutes",
+      "estimatedPrepMinutes",
+      "expectedLeftoverServings",
+      "imageAltText",
+      "keyIngredients",
+      "mealId",
+      "mealType",
+      "recipeMode",
+      "replacesMealId",
+      "servings",
+      "shortDescription",
+      "templateId",
+      "title",
+      "visualDescription",
+      "whyItFits",
+    ]);
+    expect(ModelMealPlanDraftSchema.safeParse(initialModelMealPlanInput).success).toBe(true);
+    expect(getToolInputSchema("present_meal_plan").safeParse(initialModelMealPlanInput).success).toBe(
+      true,
+    );
+  });
+
+  it("accepts null, same-slot, and new-ID replacement meal shapes without leaking model-only fields", () => {
+    const runtimeSchema = getToolInputSchema("present_meal_plan");
+    const initial = runtimeSchema.parse(initialModelMealPlanInput) as ModelMealPlanDraft;
+    expect(initial.meals[0]?.replacesMealId).toBeNull();
+    expect(initial.meals[0]).toMatchObject({
+      selectionStatus: "keep",
+      imagePresentation: "placeholder",
+      imageAssetId: null,
+    });
+
+    const sameSlot = runtimeSchema.parse(
+      modelDraftInput(mealPlanDraft, [
+        modelMealInput(mealPlanDraft.meals[0]!, null),
+        modelMealInput(mealPlanDraft.meals[1]!, null, {
+          title: "Vegetarian Rice Bowl",
+          shortDescription: "A changed rice bowl with beans and vegetables.",
+          keyIngredients: ["rice", "beans", "vegetables"],
+          whyItFits: "It changes the selected replacement slot while keeping the plan practical.",
+        }),
+      ]),
+    ) as ModelMealPlanDraft;
+    expect(sameSlot.meals[1]?.mealId).toBe("vegetarian-pasta");
+    expect(sameSlot.meals[1]?.replacesMealId).toBeNull();
+
+    const newSlot = runtimeSchema.parse(
+      modelDraftInput(mealPlanDraft, [
+        modelMealInput(mealPlanDraft.meals[0]!, null),
+        modelMealInput(mealPlanDraft.meals[1]!, "vegetarian-pasta", {
+          mealId: "black-bean-tacos",
+          title: "Black Bean Tacos",
+          shortDescription: "A changed taco dinner with black beans and salsa.",
+          keyIngredients: ["tortillas", "black beans", "salsa"],
+          whyItFits: "It clearly replaces the vegetarian pasta slot.",
+        }),
+      ]),
+    ) as ModelMealPlanDraft;
+    expect(newSlot.meals[1]?.mealId).toBe("black-bean-tacos");
+    expect(newSlot.meals[1]?.replacesMealId).toBe("vegetarian-pasta");
+  });
+
+  it("rejects server-owned and unknown fields at the present_meal_plan model boundary", () => {
+    const draftFields = [
+      "planId",
+      "version",
+      "status",
+      "createdAt",
+      "updatedAt",
+      "planHash",
+      "unexpectedDraftField",
+    ];
+    for (const field of draftFields) {
+      expect(
+        ModelMealPlanDraftSchema.safeParse(modelDraftInput(mealPlanDraft, undefined, { [field]: "x" }))
+          .success,
+      ).toBe(false);
+    }
+
+    const mealFields = [
+      "selectionStatus",
+      "imagePresentation",
+      "imageAssetId",
+      "planId",
+      "version",
+      "status",
+      "createdAt",
+      "updatedAt",
+      "planHash",
+      "unexpectedMealField",
+    ];
+    for (const field of mealFields) {
+      expect(
+        ModelMealPlanDraftSchema.safeParse(
+          modelDraftInput(mealPlanDraft, [
+            modelMealInput(mealPlanDraft.meals[0]!, null, { [field]: "x" }),
+          ]),
+        ).success,
+      ).toBe(false);
+    }
+  });
+
+  it("parses a live-shaped Responses API present_meal_plan function_call", () => {
+    const client = new OpenAiResponsesClient({ apiKey: "test-key", model: "gpt-test" });
+    const result = client.parseResponse(
+      presentMealPlanFunctionCallResponse(initialModelMealPlanInput),
+      "turn-live-shape",
+    );
+
+    expect(result.terminalMealPlanCallId).toBe("call-present-meal-plan-live-shape");
+    expect(result.terminalMealPlanResponseId).toBe("resp-present-meal-plan-live-shape");
+    expect(result.toolCalls).toHaveLength(0);
+    expect(result.cartProposal).toBeNull();
+    expect(result.mealPlanDraft?.meals).toHaveLength(2);
+    expect(result.mealPlanDraft?.meals[0]?.replacesMealId).toBeNull();
+  });
+
+  it("accepts the live-shaped terminal meal-plan fixture without Walmart work", async () => {
+    const fixtureClient = new ParsedFunctionCallMealPlanClient();
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => fixtureClient,
+    });
+
+    const response = await agent.chat({
+      message: "Plan two simple dinners.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("meal_plan_ready");
+    expect(response.mealPlanDraft?.meals).toHaveLength(2);
+    expect(response.toolCalls).toHaveLength(0);
+    expect(response.cartProposal).toBeNull();
+    expect(response.diagnostics?.WalmartWorkStartedBeforeMealApproval).toBe(false);
+    expect(response.diagnostics?.terminalMealPlanLineageDetached).toBe(true);
   });
 
   it("returns meal_plan_ready and performs no Walmart work before approval", async () => {
