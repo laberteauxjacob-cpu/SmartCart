@@ -405,6 +405,9 @@ export const smartCartToolDefinitions = [
                   { type: "null" },
                 ],
               },
+              replacesMealId: {
+                anyOf: [{ type: "string", minLength: 1, maxLength: 100 }, { type: "null" }],
+              },
               imageAltText: { type: "string", maxLength: 240 },
               visualDescription: { type: "string", maxLength: 240 },
             },
@@ -424,6 +427,7 @@ export const smartCartToolDefinitions = [
               "whyItFits",
               "recipeMode",
               "templateId",
+              "replacesMealId",
               "imageAltText",
               "visualDescription",
             ],

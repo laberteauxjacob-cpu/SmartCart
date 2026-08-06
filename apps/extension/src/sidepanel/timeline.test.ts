@@ -344,6 +344,36 @@ describe("timelineReducer", () => {
     expect(entries[1]?.kind === "meal_plan" ? entries[1].payload.status : null).toBe("approved");
   });
 
+  it("updates meal selection changes within one server version in place", () => {
+    let state = createTimelineState();
+    const original = mealPlan(1, "Original dinners");
+    const revisedSelection: MealPlanDraft = {
+      ...original,
+      meals: original.meals.map((meal, index) =>
+        index === 0 ? { ...meal, selectionStatus: "replace" } : meal,
+      ),
+      updatedAt: at(2),
+    };
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: original,
+      planHash: "hash-before-selection",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: revisedSelection,
+      planHash: "hash-after-selection",
+      now: at(2),
+    });
+
+    const entries = selectTimelineEntries(state).filter((entry) => entry.kind === "meal_plan");
+    expect(entries).toHaveLength(1);
+    const entry = entries[0];
+    expect(entry?.kind === "meal_plan" ? entry.planHash : null).toBe("hash-after-selection");
+    expect(entry?.kind === "meal_plan" ? entry.payload.meals[0]?.selectionStatus : null).toBe("replace");
+  });
+
   it("persists meal-plan revision state through storage", () => {
     let state = createTimelineState();
     state = reduce(state, {

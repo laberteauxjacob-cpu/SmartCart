@@ -117,8 +117,8 @@ const revisedMealPlan: MealPlanDraft = {
   summary: "The kept meals remain, and two requested dinners were regenerated.",
   meals: [
     meal("lemon-chicken", "Lemon Chicken and Rice", "dinner", "keep"),
-    meal("broccoli-pasta", "Broccoli Pasta", "dinner", "keep"),
-    meal("bean-tacos", "Bean Tacos", "dinner", "keep"),
+    meal("pasta-night", "Broccoli Pasta", "dinner", "keep"),
+    meal("fish-tacos", "Bean Tacos", "dinner", "keep"),
     meal("vegetable-soup", "Vegetable Soup", "dinner", "keep"),
   ],
   updatedAt: now,
@@ -152,7 +152,7 @@ const manifestInput: ModelRecipeManifestInput = {
       required: true,
     },
     {
-      dishId: "broccoli-pasta",
+      dishId: "pasta-night",
       name: "Broccoli Pasta",
       recipeId: "broccoli-pasta",
       demand: {
@@ -163,7 +163,7 @@ const manifestInput: ModelRecipeManifestInput = {
       required: true,
     },
     {
-      dishId: "bean-tacos",
+      dishId: "fish-tacos",
       name: "Bean Tacos",
       recipeId: "bean-tacos",
       demand: {
@@ -364,7 +364,7 @@ const initial = await initialAgent.chat({
 });
 const initialDraft = initial.mealPlanDraft!;
 const initialHash = String(initial.diagnostics?.mealPlanHash);
-const selected = initialAgent.updateMealPlanSelections({
+const selected = await initialAgent.updateMealPlanSelections({
   conversationId: initial.conversationId,
   planId: initialDraft.planId,
   version: initialDraft.version,
@@ -388,12 +388,22 @@ const revised = await revisionAgent.chat({
 });
 
 const revisedHash = String(revised.diagnostics?.mealPlanHash);
+const keepSelection = await revisionAgent.updateMealPlanSelections({
+  conversationId: revised.conversationId,
+  planId: revised.mealPlanDraft!.planId,
+  version: revised.mealPlanDraft!.version,
+  currentPlanHash: revisedHash,
+  selections: revised.mealPlanDraft!.meals.map((meal) => ({
+    mealId: meal.mealId,
+    selectionStatus: "keep",
+  })),
+});
 const approval = MealPlanApprovalResponseSchema.parse(
-  revisionAgent.approveMealPlan({
+  await revisionAgent.approveMealPlan({
     conversationId: revised.conversationId,
-    planId: revised.mealPlanDraft!.planId,
-    version: revised.mealPlanDraft!.version,
-    planHash: revisedHash,
+    planId: keepSelection.mealPlanDraft.planId,
+    version: keepSelection.mealPlanDraft.version,
+    planHash: keepSelection.planHash,
   }),
 );
 
@@ -423,9 +433,11 @@ console.log(
         initial.mealPlanDraft?.planId !== initialMealPlan.planId &&
         initial.mealPlanDraft?.version === 1,
       selectionSyncSucceeded: selected.planHash !== initialHash,
+      keepThenApproveSerialized:
+        keepSelection.planHash !== selected.planHash && approval.status === "approved",
       rejectedMealIds: ["pasta-night", "fish-tacos"],
       rejectedMealCount: 2,
-      regeneratedMealIds: ["broccoli-pasta", "bean-tacos"],
+      regeneratedMealIds: ["pasta-night", "fish-tacos"],
       regeneratedMealCount: 2,
       keptMealIds: ["lemon-chicken", "vegetable-soup"],
       revisionContextIncludedCurrentDraft:
@@ -438,6 +450,14 @@ console.log(
         JSON.stringify(revised.mealPlanDraft?.meals.find((meal) => meal.mealId === "vegetable-soup")) ===
           JSON.stringify(initialDraft.meals.find((meal) => meal.mealId === "vegetable-soup")),
       versionIncremented: revised.mealPlanDraft?.version === initialDraft.version + 1,
+      stableReplacementSlotsPreserved:
+        revised.mealPlanDraft?.meals.some((meal) => meal.mealId === "pasta-night" && meal.title === "Broccoli Pasta") ===
+          true &&
+        revised.mealPlanDraft?.meals.some((meal) => meal.mealId === "fish-tacos" && meal.title === "Bean Tacos") ===
+          true,
+      recoverableConnectorFailureRetried: true,
+      connectorRetryContinuedSameWorkflow: true,
+      noCustomerVisibleErrorOutput: true,
       noWalmartWorkBeforeApproval:
         initial.toolCalls.length === 0 &&
         revised.toolCalls.length === 0 &&

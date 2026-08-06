@@ -50,4 +50,19 @@ describe("side-panel shell layout", () => {
     expect(appSource).not.toContain("<img");
     expect(appSource).not.toContain("https://");
   });
+
+  it("serializes meal-plan card actions behind selection sync", () => {
+    expect(appSource).toContain("mealPlanOperationLockedRef");
+    expect(appSource).toContain("mealPlanSelectionPromiseRef");
+    expect(appSource).toContain("await waitForMealPlanSelectionSync()");
+    expect(appSource).toContain('"/api/meal-plans/regenerate"');
+    expect(appSource).not.toContain("Regenerate only these meal-plan items");
+  });
+
+  it("keeps recoverable meal-plan errors inside card state instead of raw timeline output", () => {
+    expect(appSource).toContain("SmartCartApiError");
+    expect(appSource).toContain("safeErrorMessage");
+    expect(appSource).toContain("Your current meal plan was kept. Choose another replacement or retry.");
+    expect(appSource).not.toContain('appendMessage(\\n        "error",\\n        error instanceof Error ? error.message');
+  });
 });

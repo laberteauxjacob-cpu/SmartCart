@@ -156,6 +156,13 @@ export interface MealPlanRevisionTransactionState {
   approvedMealIds: string[];
   manifestMealIds: string[];
   approvedMealsMatchManifest: boolean | null;
+  lastSuccessfulRegeneration: {
+    priorPlanVersion: number;
+    revisedPlanVersion: number;
+    preservedMealCount: number;
+    replacedMealCount: number;
+    removedMealCount: number;
+  } | null;
   startedAt: string;
   completedAt: string | null;
   updatedAt: string;
@@ -434,6 +441,7 @@ export interface ConversationSession {
   mealPlan?: ConversationMealPlanState | null;
   mealPlanApprovalRequired?: boolean;
   mealPlanRevisionTransaction?: MealPlanRevisionTransactionState | null;
+  mealPlanOperationResults?: Map<string, unknown>;
   proposalRevisionTransaction?: ProposalRevisionTransactionState | null;
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
@@ -485,6 +493,7 @@ export class ConversationStore {
       mealPlan: null,
       mealPlanApprovalRequired: false,
       mealPlanRevisionTransaction: null,
+      mealPlanOperationResults: new Map(),
       proposalRevisionTransaction: null,
       manifestRevisionState: null,
       latestConfirmedStore: null,

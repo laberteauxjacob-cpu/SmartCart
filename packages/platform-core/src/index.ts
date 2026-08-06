@@ -656,6 +656,8 @@ export const SessionReportInputSchema = z
     approvedMealIds: z.array(z.string().max(100)).max(80).default([]),
     manifestMealIds: z.array(z.string().max(100)).max(80).default([]),
     approvedMealsMatchManifest: z.boolean().nullable().default(null),
+    lastSuccessfulMealPlanRevisionVersion: z.number().int().nonnegative().nullable().default(null),
+    lastSuccessfulMealPlanRegeneratedCount: z.number().int().nonnegative().default(0),
     WalmartWorkStartedBeforeMealApproval: z.boolean().default(false),
     finalizationDiagnostics: z
       .object({
@@ -807,11 +809,13 @@ export interface SanitizedSessionReport {
     replacedMealCount: number;
     removedMealCount: number;
     mealPlanCanceled: boolean;
-    approvalBlockedReason: string | null;
-    approvedMealIds: string[];
-    manifestMealIds: string[];
-    approvedMealsMatchManifest: boolean | null;
-    WalmartWorkStartedBeforeMealApproval: boolean;
+  approvalBlockedReason: string | null;
+  approvedMealIds: string[];
+  manifestMealIds: string[];
+  approvedMealsMatchManifest: boolean | null;
+  lastSuccessfulMealPlanRevisionVersion: number | null;
+  lastSuccessfulMealPlanRegeneratedCount: number;
+  WalmartWorkStartedBeforeMealApproval: boolean;
     finalizationDiagnostics: ParsedSessionReportInput["finalizationDiagnostics"];
     proposalStatus: string | null;
     executionStatus: string | null;
@@ -874,6 +878,7 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       `proposal created: ${String(parsed.proposalCreated)}, response returned: ${String(parsed.proposalResponseReturned)}, UI acknowledged: ${String(parsed.proposalUiAcknowledged)}`,
       `meal plan: ${parsed.mealPlanStatus}, version ${parsed.mealPlanVersion ?? "none"}, approved: ${String(parsed.mealPlanApproved)}, Walmart before approval: ${String(parsed.WalmartWorkStartedBeforeMealApproval)}`,
       `meal-plan revision: ${parsed.mealPlanRevisionStatus}, selections synced: ${String(parsed.mealSelectionSyncSucceeded)}, kept ${parsed.selectedKeepMealIds.length}, replace ${parsed.selectedReplaceMealIds.length}, remove ${parsed.selectedRemoveMealIds.length}, approval blocker: ${parsed.approvalBlockedReason ?? "none"}`,
+      `last successful meal-plan regeneration: version ${parsed.lastSuccessfulMealPlanRevisionVersion ?? "none"}, replaced ${parsed.lastSuccessfulMealPlanRegeneratedCount}`,
       `approved meals match manifest: ${String(parsed.approvedMealsMatchManifest)}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
@@ -955,6 +960,8 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       approvedMealIds: parsed.approvedMealIds,
       manifestMealIds: parsed.manifestMealIds,
       approvedMealsMatchManifest: parsed.approvedMealsMatchManifest,
+      lastSuccessfulMealPlanRevisionVersion: parsed.lastSuccessfulMealPlanRevisionVersion,
+      lastSuccessfulMealPlanRegeneratedCount: parsed.lastSuccessfulMealPlanRegeneratedCount,
       WalmartWorkStartedBeforeMealApproval: parsed.WalmartWorkStartedBeforeMealApproval,
       finalizationDiagnostics: parsed.finalizationDiagnostics,
       proposalStatus: parsed.proposalStatus,

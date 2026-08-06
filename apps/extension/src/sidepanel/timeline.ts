@@ -368,14 +368,25 @@ function appendVersionedMealPlan(
   action: Extract<TimelineAction, { type: "append_meal_plan" }>,
 ): TimelineState {
   const existing = state.entries.find(
-    (entry) => entry.kind === "meal_plan" && entry.planHash === action.planHash,
+    (entry) =>
+      entry.kind === "meal_plan" &&
+      entry.planId === action.mealPlan.planId &&
+      entry.planVersion === action.mealPlan.version,
   );
   if (existing) {
     return {
       ...state,
       entries: state.entries.map((entry) =>
-        entry.kind === "meal_plan" && entry.planHash === action.planHash
-          ? { ...entry, payload: action.mealPlan, status: action.mealPlan.status, updatedAt: action.now }
+        entry.kind === "meal_plan" &&
+        entry.planId === action.mealPlan.planId &&
+        entry.planVersion === action.mealPlan.version
+          ? {
+              ...entry,
+              planHash: action.planHash,
+              payload: action.mealPlan,
+              status: action.mealPlan.status,
+              updatedAt: action.now,
+            }
           : entry,
       ),
     };

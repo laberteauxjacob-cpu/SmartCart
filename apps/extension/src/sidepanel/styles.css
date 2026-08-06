@@ -665,6 +665,15 @@ button:disabled {
   gap: 8px;
 }
 
+.meal-plan-helper {
+  flex-basis: 100%;
+  margin: 0;
+  color: #7a4f00;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: right;
+}
+
 .proposal-revision-banner {
   padding: 9px 14px;
   border-bottom: 1px solid #e5dfd6;

@@ -16,11 +16,15 @@ import {
   ApprovedCartPlanSchema,
   CartExecutionReportSchema,
   CartProposalSchema,
+  canonicalMealPlanContent,
   MealPlanApprovalRequestSchema,
   MealPlanApprovalResponseSchema,
   MealPlanCancelRequestSchema,
   MealPlanCancelResponseSchema,
   MealPlanDraftSchema,
+  MealPlanItemSchema,
+  MealPlanRegenerateRequestSchema,
+  MealPlanRegenerateResponseSchema,
   MealPlanSelectionUpdateRequestSchema,
   MealPlanSelectionUpdateResponseSchema,
   assertCurrentWriterEligibleProposal,
@@ -116,6 +120,9 @@ const TOOL_OUTPUT_ACCEPTANCE_FAILED_MESSAGE =
 
 const MEAL_PLAN_APPROVAL_REQUIRED_MESSAGE =
   "SmartCart needs your meal-plan approval before calculating quantities or starting Walmart product discovery. No Walmart actions were made.";
+
+const MEAL_PLAN_REGENERATION_KEPT_MESSAGE =
+  "Your current meal plan was kept. Choose another replacement or retry.";
 
 const SHOPPING_TOOL_NAMES_REQUIRING_MEAL_APPROVAL = new Set<string>([
   "calculate_recipe_manifest",
@@ -1167,7 +1174,7 @@ export class SmartCartAgent {
         createdAt: timestamp,
       }).slice(0, 16)}`;
     const version = priorPlan ? priorPlan.version + 1 : 1;
-    const draft = MealPlanDraftSchema.parse({
+    let draft = MealPlanDraftSchema.parse({
       planId,
       version,
       title: options.mealPlanDraft.title,
@@ -1176,7 +1183,7 @@ export class SmartCartAgent {
       constraintsSummary: options.mealPlanDraft.constraintsSummary,
       status: "draft",
       meals: options.mealPlanDraft.meals.map((meal) => ({
-        ...meal,
+        ...stripModelOnlyMealFields(meal),
         selectionStatus: "keep",
         imagePresentation: meal.imagePresentation ?? "placeholder",
         imageAssetId: null,
@@ -1184,9 +1191,14 @@ export class SmartCartAgent {
       createdAt: priorPlan?.createdAt ?? timestamp,
       updatedAt: timestamp,
     });
+    let normalizedRevision: NormalizedMealPlanRevision | null = null;
     if (priorPlan) {
-      const validationError = validateMealPlanRevision(priorPlan.draft, draft);
-      if (validationError) {
+      const validation = normalizeMealPlanRevision(
+        priorPlan.draft,
+        draft,
+        options.mealPlanDraft.meals,
+      );
+      if (!validation.ok) {
         session.pendingToolCalls = [];
         session.status = "completed";
         session.lastOpenAIResponseId = null;
@@ -1197,7 +1209,7 @@ export class SmartCartAgent {
           mealPlanRevisionAttempted: true,
           mealPlanRevisionSucceeded: false,
           completedAt: timestamp,
-          approvalBlockedReason: validationError,
+          approvalBlockedReason: validation.code,
         });
         this.conversations.update(session);
         return makeErrorChatResponse(
@@ -1207,14 +1219,16 @@ export class SmartCartAgent {
           {
             ...this.makeDiagnostics(session, "INVALID_REQUEST"),
             mealPlanRevisionStatus: "update_failed",
-            mealPlanRevisionError: validationError,
+            mealPlanRevisionError: validation.code,
             priorPlanHashSuffix: idSuffix(priorPlan.planHash),
           },
           options.turnId,
         );
       }
+      normalizedRevision = validation.value;
+      draft = normalizedRevision.draft;
     }
-    const planHash = hashStructuredValue(draft);
+    const planHash = hashMealPlanDraft(draft);
     session.pendingToolCalls = [];
     session.status = "completed";
     session.lastOpenAIResponseId = null;
@@ -1240,12 +1254,6 @@ export class SmartCartAgent {
       updatedAt: timestamp,
     };
     if (priorPlan) {
-      const replacedMealCount = priorPlan.draft.meals.filter(
-        (meal) => meal.selectionStatus === "replace",
-      ).length;
-      const removedMealCount = priorPlan.draft.meals.filter(
-        (meal) => meal.selectionStatus === "remove",
-      ).length;
       this.updateMealPlanRevisionTransaction(session, {
         status: "replacement_ready",
         planId: draft.planId,
@@ -1264,14 +1272,9 @@ export class SmartCartAgent {
           .map((meal) => meal.mealId),
         mealPlanRevisionAttempted: true,
         mealPlanRevisionSucceeded: true,
-        preservedMealCount: draft.meals.filter((meal) =>
-          priorPlan.draft.meals.some(
-            (priorMeal) =>
-              priorMeal.mealId === meal.mealId && priorMeal.selectionStatus === "keep",
-          ),
-        ).length,
-        replacedMealCount,
-        removedMealCount,
+        preservedMealCount: normalizedRevision?.preservedMealCount ?? 0,
+        replacedMealCount: normalizedRevision?.replacedMealCount ?? 0,
+        removedMealCount: normalizedRevision?.removedMealCount ?? 0,
         approvalBlockedReason: null,
         completedAt: timestamp,
       });
@@ -1467,7 +1470,7 @@ export class SmartCartAgent {
     const timestamp = new Date().toISOString();
     const mealPlan = session.mealPlan ?? null;
     const existing = session.mealPlanRevisionTransaction;
-    const state: MealPlanRevisionTransactionState = existing ?? {
+    const state: MealPlanRevisionTransactionState = {
       revisionId: `meal-revision-${hashStructuredValue({
         sessionId: session.id,
         planId: mealPlan?.planId ?? null,
@@ -1506,13 +1509,28 @@ export class SmartCartAgent {
       approvedMealIds: mealPlan?.approvedMealIds ?? [],
       manifestMealIds: [],
       approvedMealsMatchManifest: null,
+      lastSuccessfulRegeneration: existing?.lastSuccessfulRegeneration ?? null,
       startedAt: timestamp,
       completedAt: null,
       updatedAt: timestamp,
     };
+    const nextLastSuccessfulRegeneration =
+      patch.status === "replacement_ready" &&
+      patch.mealPlanRevisionSucceeded === true &&
+      typeof patch.priorPlanVersion === "number" &&
+      typeof patch.currentPlanVersion === "number"
+        ? {
+            priorPlanVersion: patch.priorPlanVersion,
+            revisedPlanVersion: patch.currentPlanVersion,
+            preservedMealCount: patch.preservedMealCount ?? 0,
+            replacedMealCount: patch.replacedMealCount ?? 0,
+            removedMealCount: patch.removedMealCount ?? 0,
+          }
+        : state.lastSuccessfulRegeneration;
     session.mealPlanRevisionTransaction = {
       ...state,
       ...patch,
+      lastSuccessfulRegeneration: nextLastSuccessfulRegeneration,
       updatedAt: timestamp,
     };
     return session.mealPlanRevisionTransaction;
@@ -1823,8 +1841,9 @@ export class SmartCartAgent {
     );
   }
 
-  public approveMealPlan(input: unknown) {
+  public async approveMealPlan(input: unknown) {
     const parsed = MealPlanApprovalRequestSchema.parse(input);
+    return this.conversations.withConversationLock(parsed.conversationId, async () => {
     const session = this.conversations.get(parsed.conversationId);
     if (!session?.mealPlan) {
       throw new Error("Meal plan was not found.");
@@ -1897,11 +1916,14 @@ export class SmartCartAgent {
       approvedAt: timestamp,
       approvedMealIds,
       status: "approved",
+      mealPlanDraft: session.mealPlan.draft,
+    });
     });
   }
 
-  public updateMealPlanSelections(input: unknown) {
+  public async updateMealPlanSelections(input: unknown) {
     const parsed = MealPlanSelectionUpdateRequestSchema.parse(input);
+    return this.conversations.withConversationLock(parsed.conversationId, async () => {
     const session = this.conversations.get(parsed.conversationId);
     if (!session?.mealPlan) {
       throw new Error("Meal plan was not found.");
@@ -1950,7 +1972,7 @@ export class SmartCartAgent {
         selectionStatus: selectionByMealId.get(meal.mealId) ?? meal.selectionStatus,
       })),
     });
-    const planHash = hashStructuredValue(draft);
+    const planHash = hashMealPlanDraft(draft);
     session.mealPlan = {
       ...mealPlan,
       planHash,
@@ -1985,10 +2007,12 @@ export class SmartCartAgent {
       planHash,
       status: draft.status,
     });
+    });
   }
 
-  public cancelMealPlan(input: unknown) {
+  public async cancelMealPlan(input: unknown) {
     const parsed = MealPlanCancelRequestSchema.parse(input);
+    return this.conversations.withConversationLock(parsed.conversationId, async () => {
     const session = this.conversations.get(parsed.conversationId);
     if (!session?.mealPlan) {
       throw new Error("Meal plan was not found.");
@@ -2025,6 +2049,273 @@ export class SmartCartAgent {
       planHash: mealPlan.planHash,
       status: "superseded",
       canceledAt: timestamp,
+    });
+    });
+  }
+
+  public async regenerateMealPlan(input: unknown) {
+    const parsed = MealPlanRegenerateRequestSchema.parse(input);
+    return this.conversations.withConversationLock(parsed.conversationId, async () => {
+      const session = this.conversations.get(parsed.conversationId);
+      if (!session?.mealPlan) {
+        throw new Error("Meal plan was not found.");
+      }
+      const operationKey = `meal-regenerate:${parsed.operationId}`;
+      session.mealPlanOperationResults ??= new Map<string, unknown>();
+      const cached = session.mealPlanOperationResults.get(operationKey);
+      if (cached) {
+        return MealPlanRegenerateResponseSchema.parse(cached);
+      }
+      const mealPlan = session.mealPlan;
+      if (
+        mealPlan.planId !== parsed.planId ||
+        mealPlan.version !== parsed.version ||
+        mealPlan.planHash !== parsed.planHash
+      ) {
+        throw new Error("Meal plan regeneration is stale. Review the latest meal plan.");
+      }
+      if (mealPlan.status === "approved" || mealPlan.status === "superseded") {
+        throw new Error("This meal plan can no longer be regenerated.");
+      }
+      const selectedReplaceMealIds = mealPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "replace")
+        .map((meal) => meal.mealId);
+      const selectedRemoveMealIds = mealPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "remove")
+        .map((meal) => meal.mealId);
+      if (!sameStringSet(parsed.replaceMealIds, selectedReplaceMealIds)) {
+        throw new Error("Meal plan regeneration does not match the selected replacement meals.");
+      }
+      if (!sameStringSet(parsed.removeMealIds, selectedRemoveMealIds)) {
+        throw new Error("Meal plan regeneration does not match the selected removed meals.");
+      }
+      if (selectedReplaceMealIds.length === 0) {
+        throw new Error("Mark one or more meals Replace before regenerating.");
+      }
+
+      this.updateMealPlanRevisionTransaction(session, {
+        status: "regenerating",
+        planId: mealPlan.planId,
+        priorPlanHash: mealPlan.planHash,
+        currentPlanHash: mealPlan.planHash,
+        priorPlanVersion: mealPlan.version,
+        currentPlanVersion: mealPlan.version,
+        selectedKeepMealIds: mealPlan.draft.meals
+          .filter((meal) => meal.selectionStatus === "keep")
+          .map((meal) => meal.mealId),
+        selectedReplaceMealIds,
+        selectedRemoveMealIds,
+        mealPlanRevisionAttempted: true,
+        mealPlanRevisionSucceeded: false,
+        approvalBlockedReason: null,
+      });
+      const turnId = startConversationTurn(session);
+      this.conversations.update(session);
+
+      const client = this.responsesClientFactory();
+      const first = await client.runUserMessage(
+        turnId,
+        createMealPlanRegenerationPrompt(mealPlan.draft, {
+          replaceMealIds: selectedReplaceMealIds,
+          removeMealIds: selectedRemoveMealIds,
+          userInstruction: parsed.userInstruction ?? null,
+          validationCode: null,
+        }),
+        null,
+      );
+      recordResponseHistory(session, turnId, first.responseId, first.outputItems);
+      const firstAttempt = this.tryAcceptStructuredMealPlanRevision(
+        session,
+        mealPlan,
+        first,
+        turnId,
+        false,
+      );
+      if (firstAttempt.ok) {
+        session.mealPlanOperationResults.set(operationKey, firstAttempt.response);
+        this.conversations.update(session);
+        return firstAttempt.response;
+      }
+
+      const repair = await client.runUserMessage(
+        turnId,
+        createMealPlanRegenerationPrompt(mealPlan.draft, {
+          replaceMealIds: selectedReplaceMealIds,
+          removeMealIds: selectedRemoveMealIds,
+          userInstruction: parsed.userInstruction ?? null,
+          validationCode: firstAttempt.validationCode,
+        }),
+        null,
+      );
+      recordResponseHistory(session, turnId, repair.responseId, repair.outputItems);
+      const repairAttempt = this.tryAcceptStructuredMealPlanRevision(
+        session,
+        mealPlan,
+        repair,
+        turnId,
+        true,
+      );
+      const response = repairAttempt.ok
+        ? repairAttempt.response
+        : this.keepPreviousMealPlanAfterRegenerationFailure(
+            session,
+            mealPlan,
+            repairAttempt.validationCode,
+          );
+      session.mealPlanOperationResults.set(operationKey, response);
+      this.conversations.update(session);
+      return response;
+    });
+  }
+
+  private tryAcceptStructuredMealPlanRevision(
+    session: ConversationSession,
+    priorPlan: NonNullable<ConversationSession["mealPlan"]>,
+    result: ResponsesStepResult,
+    turnId: string,
+    repaired: boolean,
+  ): { ok: true; response: ReturnType<typeof MealPlanRegenerateResponseSchema.parse> } | { ok: false; validationCode: string } {
+    if (!result.mealPlanDraft || result.toolCalls.length > 0 || result.cartProposal) {
+      return { ok: false, validationCode: "MEAL_PLAN_REPAIR_DID_NOT_RETURN_PLAN" };
+    }
+    const timestamp = new Date().toISOString();
+    const modelDraft = result.mealPlanDraft;
+    const draft = MealPlanDraftSchema.parse({
+      planId: priorPlan.planId,
+      version: priorPlan.version + 1,
+      title: modelDraft.title,
+      summary: modelDraft.summary,
+      servingContext: modelDraft.servingContext,
+      constraintsSummary: modelDraft.constraintsSummary,
+      status: "draft",
+      meals: modelDraft.meals.map((meal) => ({
+        ...stripModelOnlyMealFields(meal),
+        selectionStatus: "keep",
+        imagePresentation: meal.imagePresentation ?? "placeholder",
+        imageAssetId: null,
+      })),
+      createdAt: priorPlan.createdAt,
+      updatedAt: timestamp,
+    });
+    const validation = normalizeMealPlanRevision(priorPlan.draft, draft, modelDraft.meals);
+    if (!validation.ok) {
+      return { ok: false, validationCode: validation.code };
+    }
+    const normalizedDraft = MealPlanDraftSchema.parse({
+      ...validation.value.draft,
+      planId: priorPlan.planId,
+      version: priorPlan.version + 1,
+      status: "draft",
+      createdAt: priorPlan.createdAt,
+      updatedAt: timestamp,
+    });
+    const planHash = hashMealPlanDraft(normalizedDraft);
+    session.pendingToolCalls = [];
+    session.status = "completed";
+    session.lastOpenAIResponseId = null;
+    session.modelLineageStatus = "detached_after_terminal_meal_plan";
+    session.detachedResponseIdSuffix = idSuffix(result.terminalMealPlanResponseId ?? result.responseId);
+    session.authoritativeContinuationContext = null;
+    session.mealPlanApprovalRequired = true;
+    session.mealPlan = {
+      planId: normalizedDraft.planId,
+      version: normalizedDraft.version,
+      planHash,
+      draft: normalizedDraft,
+      status: "draft",
+      approvalMode: "meal_plan_card",
+      approvedMealIds: [],
+      approvedPlanHash: null,
+      approvedAt: null,
+      conversationId: session.id,
+      terminalMealPlanCallIdSuffix: idSuffix(result.terminalMealPlanCallId),
+      terminalMealPlanResponseIdSuffix: idSuffix(result.terminalMealPlanResponseId ?? result.responseId),
+      terminalMealPlanLineageDetached: true,
+      createdAt: priorPlan.createdAt,
+      updatedAt: timestamp,
+    };
+    this.updateMealPlanRevisionTransaction(session, {
+      status: "replacement_ready",
+      planId: normalizedDraft.planId,
+      priorPlanHash: priorPlan.planHash,
+      currentPlanHash: planHash,
+      priorPlanVersion: priorPlan.version,
+      currentPlanVersion: normalizedDraft.version,
+      selectedKeepMealIds: priorPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "keep")
+        .map((meal) => meal.mealId),
+      selectedReplaceMealIds: priorPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "replace")
+        .map((meal) => meal.mealId),
+      selectedRemoveMealIds: priorPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "remove")
+        .map((meal) => meal.mealId),
+      mealPlanRevisionAttempted: true,
+      mealPlanRevisionSucceeded: true,
+      preservedMealCount: validation.value.preservedMealCount,
+      replacedMealCount: validation.value.replacedMealCount,
+      removedMealCount: validation.value.removedMealCount,
+      approvalBlockedReason: null,
+      completedAt: timestamp,
+    });
+    const response = MealPlanRegenerateResponseSchema.parse({
+      ok: true,
+      status: "replacement_ready",
+      retryable: false,
+      mealPlanDraft: normalizedDraft,
+      planHash,
+      priorPlanHash: priorPlan.planHash,
+      validationCode: null,
+      repaired,
+      message: "Updated meal plan ready.",
+    });
+    return { ok: true, response };
+  }
+
+  private keepPreviousMealPlanAfterRegenerationFailure(
+    session: ConversationSession,
+    priorPlan: NonNullable<ConversationSession["mealPlan"]>,
+    validationCode: string,
+  ) {
+    const timestamp = new Date().toISOString();
+    session.pendingToolCalls = [];
+    session.status = "completed";
+    session.lastOpenAIResponseId = null;
+    session.modelLineageStatus = "detached_after_terminal_meal_plan";
+    session.authoritativeContinuationContext = null;
+    session.mealPlan = priorPlan;
+    session.mealPlanApprovalRequired = true;
+    this.updateMealPlanRevisionTransaction(session, {
+      status: "update_failed",
+      planId: priorPlan.planId,
+      priorPlanHash: priorPlan.planHash,
+      currentPlanHash: priorPlan.planHash,
+      priorPlanVersion: priorPlan.version,
+      currentPlanVersion: priorPlan.version,
+      selectedKeepMealIds: priorPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "keep")
+        .map((meal) => meal.mealId),
+      selectedReplaceMealIds: priorPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "replace")
+        .map((meal) => meal.mealId),
+      selectedRemoveMealIds: priorPlan.draft.meals
+        .filter((meal) => meal.selectionStatus === "remove")
+        .map((meal) => meal.mealId),
+      mealPlanRevisionAttempted: true,
+      mealPlanRevisionSucceeded: false,
+      approvalBlockedReason: validationCode,
+      completedAt: timestamp,
+    });
+    return MealPlanRegenerateResponseSchema.parse({
+      ok: true,
+      status: "kept_previous",
+      retryable: true,
+      mealPlanDraft: priorPlan.draft,
+      planHash: priorPlan.planHash,
+      priorPlanHash: priorPlan.planHash,
+      validationCode,
+      repaired: false,
+      message: MEAL_PLAN_REGENERATION_KEPT_MESSAGE,
     });
   }
 
@@ -2133,7 +2424,7 @@ export class SmartCartAgent {
       createdAt: timestamp,
       updatedAt: timestamp,
     });
-    const planHash = hashStructuredValue(draft);
+    const planHash = hashMealPlanDraft(draft);
     session.mealPlan = {
       planId,
       version: 1,
@@ -2315,7 +2606,9 @@ export class SmartCartAgent {
       proposedMealCount: mealPlan?.draft.meals.length ?? 0,
       keptMealCount:
         mealPlan?.draft.meals.filter((meal) => meal.selectionStatus === "keep").length ?? 0,
-      regeneratedMealCount: mealPlanTransaction?.replacedMealCount ?? 0,
+      regeneratedMealCount:
+        mealPlanTransaction?.lastSuccessfulRegeneration?.replacedMealCount ??
+        (mealPlanTransaction?.mealPlanRevisionSucceeded ? mealPlanTransaction.replacedMealCount : 0),
       mealPlanApproved: mealPlan?.status === "approved",
       approvalHashSuffix: idSuffix(mealPlan?.approvedPlanHash),
       activeMealPlanHashSuffix: idSuffix(mealPlan?.planHash ?? mealPlanTransaction?.currentPlanHash),
@@ -2346,7 +2639,8 @@ export class SmartCartAgent {
       preservedMealCount: mealPlanTransaction?.preservedMealCount ?? 0,
       replacedMealCount: mealPlanTransaction?.replacedMealCount ?? 0,
       removedMealCount: mealPlanTransaction?.removedMealCount ?? 0,
-      mealPlanCanceled: mealPlanTransaction?.mealPlanCanceled ?? false,
+      mealPlanCanceled:
+        mealPlan?.status === "superseded" && mealPlanTransaction?.status === "canceled",
       approvalBlockedReason: mealPlanTransaction?.approvalBlockedReason ?? null,
       approvedMealIds: mealPlanTransaction?.approvedMealIds ?? mealPlan?.approvedMealIds ?? [],
       manifestMealIds:
@@ -2354,6 +2648,10 @@ export class SmartCartAgent {
         manifest?.output.dishTargets.map((target) => target.dishId) ??
         [],
       approvedMealsMatchManifest: mealPlanTransaction?.approvedMealsMatchManifest ?? null,
+      lastSuccessfulMealPlanRevisionVersion:
+        mealPlanTransaction?.lastSuccessfulRegeneration?.revisedPlanVersion ?? null,
+      lastSuccessfulMealPlanRegeneratedCount:
+        mealPlanTransaction?.lastSuccessfulRegeneration?.replacedMealCount ?? 0,
       WalmartWorkStartedBeforeMealApproval:
         Boolean(session?.mealPlanApprovalRequired && !mealPlan?.approvedPlanHash) &&
         Boolean(manifest || catalog || session?.shoppingJob),
@@ -2582,52 +2880,123 @@ function catalogRecordHasFreshProposalEvidence(
   );
 }
 
-function validateMealPlanRevision(prior: MealPlanDraft, next: MealPlanDraft): string | null {
-  if (prior.servingContext !== next.servingContext) {
-    return "MEAL_PLAN_SERVING_CONTEXT_CHANGED";
+interface NormalizedMealPlanRevision {
+  draft: MealPlanDraft;
+  preservedMealCount: number;
+  replacedMealCount: number;
+  removedMealCount: number;
+}
+
+type MealPlanRevisionValidation =
+  | { ok: true; value: NormalizedMealPlanRevision }
+  | { ok: false; code: string };
+
+function normalizeMealPlanRevision(
+  prior: MealPlanDraft,
+  modelDraft: MealPlanDraft,
+  modelMeals: ModelMealPlanDraft["meals"] = [],
+): MealPlanRevisionValidation {
+  if (prior.servingContext !== modelDraft.servingContext) {
+    return { ok: false, code: "MEAL_PLAN_SERVING_CONTEXT_CHANGED" };
   }
-  if (prior.constraintsSummary !== next.constraintsSummary) {
-    return "MEAL_PLAN_CONSTRAINTS_CHANGED";
+  if (prior.constraintsSummary !== modelDraft.constraintsSummary) {
+    return { ok: false, code: "MEAL_PLAN_CONSTRAINTS_CHANGED" };
   }
-  const priorByMealId = new Map(prior.meals.map((meal) => [meal.mealId, meal]));
-  const nextByMealId = new Map(next.meals.map((meal) => [meal.mealId, meal]));
+  const nextByMealId = new Map(modelDraft.meals.map((meal) => [meal.mealId, meal]));
+  if (nextByMealId.size !== modelDraft.meals.length) {
+    return { ok: false, code: "MEAL_PLAN_DUPLICATE_MEAL_ID" };
+  }
+  const modelByMealId = new Map(modelMeals.map((meal) => [meal.mealId, meal]));
   const keepMeals = prior.meals.filter((meal) => meal.selectionStatus === "keep");
   const replaceMeals = prior.meals.filter((meal) => meal.selectionStatus === "replace");
   const removeMeals = prior.meals.filter((meal) => meal.selectionStatus === "remove");
+  const normalizedMeals: MealPlanItem[] = [];
+  const usedModelMealIds = new Set<string>();
   for (const meal of keepMeals) {
     const revised = nextByMealId.get(meal.mealId);
     if (!revised) {
-      return "MEAL_PLAN_KEEP_MEAL_REMOVED";
+      return { ok: false, code: "MEAL_PLAN_KEEP_MEAL_REMOVED" };
     }
     if (mealSubstantiveSnapshot(meal) !== mealSubstantiveSnapshot(revised)) {
-      return "MEAL_PLAN_KEEP_MEAL_CHANGED";
+      return { ok: false, code: "MEAL_PLAN_KEEP_MEAL_CHANGED" };
     }
+    usedModelMealIds.add(revised.mealId);
+    normalizedMeals.push({ ...meal, selectionStatus: "keep" });
   }
-  for (const meal of [...replaceMeals, ...removeMeals]) {
+  for (const meal of removeMeals) {
     if (nextByMealId.has(meal.mealId)) {
-      return meal.selectionStatus === "replace"
-        ? "MEAL_PLAN_REPLACE_ID_REUSED"
-        : "MEAL_PLAN_REMOVE_ID_REUSED";
+      return { ok: false, code: "MEAL_PLAN_REMOVE_ID_REUSED" };
     }
   }
-  const newMealIds = next.meals
-    .map((meal) => meal.mealId)
-    .filter((mealId) => !priorByMealId.has(mealId));
-  if (newMealIds.length > replaceMeals.length) {
-    return "MEAL_PLAN_UNEXPECTED_MEAL_ADDED";
+  const explicitReplacementIds = new Set<string>();
+  for (const replaceMeal of replaceMeals) {
+    const sameSlot = nextByMealId.get(replaceMeal.mealId) ?? null;
+    const explicit = modelMeals
+      .filter((meal) => meal.replacesMealId === replaceMeal.mealId)
+      .map((meal) => modelDraft.meals.find((draftMeal) => draftMeal.mealId === meal.mealId))
+      .filter((meal): meal is MealPlanItem => Boolean(meal));
+    if (explicit.length > 1) {
+      return { ok: false, code: "MEAL_PLAN_MULTIPLE_REPLACEMENTS_FOR_SLOT" };
+    }
+    const replacement = explicit[0] ?? sameSlot;
+    if (!replacement) {
+      return { ok: false, code: "MEAL_PLAN_REPLACEMENT_MISSING" };
+    }
+    if (usedModelMealIds.has(replacement.mealId)) {
+      return { ok: false, code: "MEAL_PLAN_DUPLICATE_REPLACEMENT" };
+    }
+    if (mealSubstantiveSnapshot(replaceMeal) === mealSubstantiveSnapshot(replacement)) {
+      return { ok: false, code: "MEAL_PLAN_REPLACEMENT_UNCHANGED" };
+    }
+    const modelReplacement = modelByMealId.get(replacement.mealId);
+    if (
+      modelReplacement?.replacesMealId &&
+      modelReplacement.replacesMealId !== replaceMeal.mealId
+    ) {
+      return { ok: false, code: "MEAL_PLAN_REPLACEMENT_SLOT_MISMATCH" };
+    }
+    explicitReplacementIds.add(replacement.mealId);
+    usedModelMealIds.add(replacement.mealId);
+    normalizedMeals.push({
+      ...replacement,
+      mealId: replaceMeal.mealId,
+      selectionStatus: "keep",
+    });
   }
-  if (next.meals.length !== keepMeals.length + replaceMeals.length) {
-    return "MEAL_PLAN_UNEXPECTED_MEAL_COUNT";
+
+  const allowedOutputSlots = new Set([
+    ...keepMeals.map((meal) => meal.mealId),
+    ...replaceMeals.map((meal) => meal.mealId),
+    ...explicitReplacementIds,
+  ]);
+  const unexpectedMeal = modelDraft.meals.find((meal) => !allowedOutputSlots.has(meal.mealId));
+  if (unexpectedMeal) {
+    return { ok: false, code: "MEAL_PLAN_UNEXPECTED_MEAL_ADDED" };
   }
-  if (newMealIds.length !== replaceMeals.length) {
-    return "MEAL_PLAN_REPLACEMENT_MISSING";
+  if (normalizedMeals.length !== keepMeals.length + replaceMeals.length) {
+    return { ok: false, code: "MEAL_PLAN_UNEXPECTED_MEAL_COUNT" };
   }
-  return null;
+
+  const normalizedDraft = MealPlanDraftSchema.parse({
+    ...modelDraft,
+    meals: prior.meals
+      .filter((meal) => meal.selectionStatus !== "remove")
+      .map((priorMeal) => normalizedMeals.find((meal) => meal.mealId === priorMeal.mealId))
+      .filter((meal): meal is MealPlanItem => Boolean(meal)),
+  });
+  return {
+    ok: true,
+    value: {
+      draft: normalizedDraft,
+      preservedMealCount: keepMeals.length,
+      replacedMealCount: replaceMeals.length,
+      removedMealCount: removeMeals.length,
+    },
+  };
 }
 
 function mealSubstantiveSnapshot(meal: MealPlanItem): string {
   return stableStringify({
-    mealId: meal.mealId,
     title: meal.title,
     shortDescription: meal.shortDescription,
     mealType: meal.mealType,
@@ -2645,6 +3014,87 @@ function mealSubstantiveSnapshot(meal: MealPlanItem): string {
     imageAltText: meal.imageAltText,
     visualDescription: meal.visualDescription,
   });
+}
+
+function hashMealPlanDraft(draft: MealPlanDraft): string {
+  return hashStructuredValue(canonicalMealPlanContent(draft));
+}
+
+function stripModelOnlyMealFields(meal: ModelMealPlanDraft["meals"][number]): MealPlanItem {
+  const { replacesMealId: _replacesMealId, ...mealFields } = meal;
+  return MealPlanItemSchema.parse(mealFields);
+}
+
+function sameStringSet(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  const rightSet = new Set(right);
+  return left.every((value) => rightSet.has(value));
+}
+
+function createMealPlanRegenerationPrompt(
+  draft: MealPlanDraft,
+  options: {
+    replaceMealIds: string[];
+    removeMealIds: string[];
+    userInstruction: string | null;
+    validationCode: string | null;
+  },
+): string {
+  const currentPlanJson = stableStringify({
+    planId: draft.planId,
+    version: draft.version,
+    title: draft.title,
+    summary: draft.summary,
+    servingContext: draft.servingContext,
+    constraintsSummary: draft.constraintsSummary,
+    keepMealIds: draft.meals
+      .filter((meal) => meal.selectionStatus === "keep")
+      .map((meal) => meal.mealId),
+    replaceMealIds: options.replaceMealIds,
+    removeMealIds: options.removeMealIds,
+    meals: draft.meals.map((meal) => ({
+      mealId: meal.mealId,
+      title: meal.title,
+      shortDescription: meal.shortDescription,
+      mealType: meal.mealType,
+      cuisine: meal.cuisine,
+      servings: meal.servings,
+      expectedLeftoverServings: meal.expectedLeftoverServings,
+      estimatedPrepMinutes: meal.estimatedPrepMinutes,
+      estimatedCookMinutes: meal.estimatedCookMinutes,
+      difficulty: meal.difficulty,
+      keyIngredients: meal.keyIngredients,
+      dietaryTags: meal.dietaryTags,
+      whyItFits: meal.whyItFits,
+      selectionStatus: meal.selectionStatus,
+      recipeMode: meal.recipeMode,
+      templateId: meal.templateId,
+      imageAltText: meal.imageAltText,
+      visualDescription: meal.visualDescription,
+    })),
+  }).slice(0, 22000);
+  const feedback = options.validationCode
+    ? [
+        "The previous revision was rejected by the server validator.",
+        `Validator feedback code: ${options.validationCode}`,
+        "Repair it now without explaining the failure to the user.",
+      ].join("\n")
+    : "No prior validation feedback.";
+  return [
+    "SmartCart hidden meal-plan regeneration request. Do not quote this instruction.",
+    "Return exactly one present_meal_plan function call and no Walmart/search/cart tools.",
+    "Meal IDs are stable card slots owned by the server.",
+    "Keep meals must retain the same mealId and unchanged substantive content.",
+    "Replace meals may reuse the same mealId when the content is changed, or may use a new mealId with replacesMealId set to the replaced slot.",
+    "Remove meals must be absent from the revised plan.",
+    "Do not add unrelated meals.",
+    "Every replacement slot must receive exactly one changed replacement.",
+    `User optional instruction: ${options.userInstruction || "none"}`,
+    feedback,
+    `Authoritative current meal plan JSON: ${currentPlanJson}`,
+  ].join("\n");
 }
 
 function errorCodeFromError(error: unknown): string {
@@ -2786,6 +3236,7 @@ function messageWithSessionAuthority(
     return [
       "SmartCart draft meal-plan continuation context. This context is server-authoritative and should not be quoted verbatim.",
       "Preserve Keep meals exactly. Replace only meals marked replace. Exclude meals marked remove.",
+      "Meal IDs are stable card slots. A replacement may reuse the same mealId if the meal content changes, or use a new mealId with replacesMealId set to the replaced slot.",
       "Do not add unrelated meals unless the user explicitly asks. Return one complete revised present_meal_plan call.",
       `Current meal-plan JSON: ${draftPlanContext}`,
       "",

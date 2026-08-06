@@ -8,7 +8,9 @@ import type {
   MealPlanCancelResponse,
   MealPlanDraft,
   MealPlanItem,
+  MealPlanRegenerateResponse,
   MealPlanSelectionUpdateResponse,
+  SmartCartApiErrorEnvelope,
   StoreVerificationResult,
   ToolCall,
   ToolOutput,
@@ -185,10 +187,63 @@ async function postJson<TResponse>(path: string, body: unknown): Promise<TRespon
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new Error(await response.text());
+    throw await SmartCartApiError.fromResponse(response);
   }
   return (await response.json()) as TResponse;
 }
+
+class SmartCartApiError extends Error {
+  public constructor(
+    message: string,
+    public readonly envelope: SmartCartApiErrorEnvelope,
+  ) {
+    super(message);
+    this.name = "SmartCartApiError";
+  }
+
+  public static async fromResponse(response: Response): Promise<SmartCartApiError> {
+    const fallback: SmartCartApiErrorEnvelope = {
+      ok: false,
+      code: "SMARTCART_API_ERROR",
+      userMessage: "SmartCart could not complete that action. Try again.",
+      retryable: true,
+      operation: "unknown",
+    };
+    try {
+      const parsed = (await response.json()) as Partial<SmartCartApiErrorEnvelope>;
+      if (
+        parsed.ok === false &&
+        typeof parsed.code === "string" &&
+        typeof parsed.userMessage === "string" &&
+        typeof parsed.retryable === "boolean" &&
+        typeof parsed.operation === "string"
+      ) {
+        return new SmartCartApiError(parsed.userMessage, parsed as SmartCartApiErrorEnvelope);
+      }
+    } catch {
+      // Keep customer output generic for non-JSON server failures.
+    }
+    return new SmartCartApiError(fallback.userMessage, fallback);
+  }
+}
+
+function safeErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof SmartCartApiError ? error.message : fallback;
+}
+
+class RecoverableConnectorPauseError extends Error {
+  public constructor(message = "Walmart needs a refresh. Your approved meal plan is saved.") {
+    super(message);
+    this.name = "RecoverableConnectorPauseError";
+  }
+}
+
+const RECOVERABLE_CONNECTOR_CODES = new Set([
+  "BOOTSTRAP_PING_FAILED",
+  "CONTENT_SCRIPT_MISSING",
+  "STALE_DOCUMENT",
+  "RUNTIME_INITIALIZATION_FAILED",
+]);
 
 function proposalHashFromResponse(response: ChatResponse): string | null {
   const hash = response.diagnostics?.proposalHash;
@@ -271,6 +326,8 @@ export function App() {
     priorPlanHash: null,
     activePlanHash: null,
   });
+  const mealPlanOperationLockedRef = useRef(false);
+  const mealPlanSelectionPromiseRef = useRef<Promise<void> | null>(null);
   const executionReportRef = useRef<CartExecutionReport | null>(null);
   const shoppingProgressRef = useRef<ShoppingProgressUpdate | null>(null);
   const timelineStorageRef = useRef(makeChromeSessionTimelineStorage());
@@ -768,6 +825,51 @@ export function App() {
     return continueBatchJob(snapshot, onProgress, isCanceled);
   }
 
+  async function executeToolWithConnectorRecovery(toolCall: ToolCall): Promise<unknown> {
+    const first = await chrome.runtime.sendMessage({
+      type: "SMARTCART_EXECUTE_TOOL",
+      toolCall,
+    });
+    if (!first?.error) {
+      return first;
+    }
+    const code = typeof first.code === "string" ? first.code : null;
+    if (!code || !RECOVERABLE_CONNECTOR_CODES.has(code)) {
+      throw new Error(connectorUserMessage(code) ?? "SmartCart could not complete the Walmart step.");
+    }
+    const connectorTest = (await chrome.runtime.sendMessage({
+      type: "SMARTCART_TEST_CONNECTOR",
+    })) as ConnectorTestResult;
+    setConnectorTestResult(connectorTest);
+    if (connectorTest.connectorDiagnostics) {
+      setWalmartStatus((current) => ({
+        ...current,
+        connectorStatus: connectorTest.connectorDiagnostics?.status ?? current.connectorStatus,
+        connectorDiagnostics: connectorTest.connectorDiagnostics,
+      }));
+    }
+    if (connectorTest.ok) {
+      const retry = await chrome.runtime.sendMessage({
+        type: "SMARTCART_EXECUTE_TOOL",
+        toolCall,
+      });
+      if (!retry?.error) {
+        return retry;
+      }
+    }
+    commitShoppingProgress((current) => ({
+      phase: "PARTIAL",
+      completed: current?.completed ?? 0,
+      total: current?.total ?? 0,
+      currentWave: null,
+      elapsedMs: current?.elapsedMs ?? 0,
+      failed: current?.failed ?? 0,
+      customerPhase: "paused",
+      customerMessage: "Walmart needs a refresh. Your approved meal plan is saved.",
+    }));
+    throw new RecoverableConnectorPauseError();
+  }
+
   async function continueBatchJob(
     initialSnapshot: BatchJobSnapshot,
     onProgress: (update: ShoppingProgressUpdate) => void,
@@ -877,16 +979,7 @@ export function App() {
         initialConversationId: conversationIdRef.current,
         payload,
         postChat: (request: ChatStepRequest) => postJson<ChatResponse>("/api/chat", request),
-        executeTool: async (toolCall) => {
-          const output = await chrome.runtime.sendMessage({
-            type: "SMARTCART_EXECUTE_TOOL",
-            toolCall,
-          });
-          if (output?.error) {
-            throw new Error(String(output.error));
-          }
-          return output;
-        },
+        executeTool: executeToolWithConnectorRecovery,
         executeBatchTool: async (toolCall, onProgress, isCanceled) => {
           const terminalSnapshot = await executeBatchTool(toolCall, onProgress, isCanceled);
           if (!terminalSnapshot.terminalOutput) {
@@ -896,7 +989,17 @@ export function App() {
           return terminalSnapshot.terminalOutput;
         },
         onResponse: async (response) => {
-          setDiagnostics((current) => [...current.slice(-8), response]);
+          setDiagnostics((current) => [
+            ...current
+              .filter(
+                (entry) =>
+                  typeof entry === "object" &&
+                  entry !== null &&
+                  (entry as { conversationId?: unknown }).conversationId === response.conversationId,
+              )
+              .slice(-8),
+            response,
+          ]);
           conversationIdRef.current = response.conversationId;
           setTimelineConversationId(response.conversationId);
           setTimelinePersistenceReady(true);
@@ -965,17 +1068,14 @@ export function App() {
             commitMealPlanRevision({
               ...mealPlanRevisionRef.current,
               status: "update_failed",
-              message: "SmartCart couldn't regenerate those meals, so your previous meal plan was kept.",
+              message: "Your current meal plan was kept. Choose another replacement or retry.",
             });
           }
-          appendMessage(
-            "error",
-            preservingProposal
-              ? PROPOSAL_UPDATE_FAILED_MESSAGE
-              : preservingMealPlan
-                ? "SmartCart couldn't regenerate those meals, so your previous meal plan was kept."
-                : message,
-          );
+          if (preservingProposal) {
+            appendMessage("error", PROPOSAL_UPDATE_FAILED_MESSAGE);
+          } else if (!preservingMealPlan) {
+            appendMessage("error", message);
+          }
         },
       });
       if (
@@ -999,9 +1099,8 @@ export function App() {
         commitMealPlanRevision({
           ...mealPlanRevisionRef.current,
           status: "update_failed",
-          message: "SmartCart couldn't regenerate those meals, so your previous meal plan was kept.",
+          message: "Your current meal plan was kept. Choose another replacement or retry.",
         });
-        appendMessage("error", "SmartCart couldn't regenerate those meals, so your previous meal plan was kept.");
       }
       if (!conversationLoopError && batchDelivery) {
         await acknowledgeBatchDelivery(
@@ -1010,6 +1109,9 @@ export function App() {
         );
       }
     } catch (error) {
+      if (error instanceof RecoverableConnectorPauseError) {
+        return;
+      }
       const preservingProposal = proposalRevisionRef.current.status === "updating" && Boolean(proposalRef.current);
       if (preservingProposal) {
         commitProposalRevision({
@@ -1043,19 +1145,36 @@ export function App() {
     dispatchTimeline({ type: "reset" });
     proposalRef.current = null;
     activeProposalHashRef.current = null;
+    mealPlanDraftRef.current = null;
+    activeMealPlanHashRef.current = null;
     proposalRevisionRef.current = {
       status: "idle",
       message: null,
       priorProposalHash: null,
       activeProposalHash: null,
     };
+    mealPlanRevisionRef.current = {
+      status: "idle",
+      message: null,
+      priorPlanHash: null,
+      activePlanHash: null,
+    };
+    mealPlanOperationLockedRef.current = false;
+    mealPlanSelectionPromiseRef.current = null;
     shoppingProgressRef.current = null;
     executionReportRef.current = null;
     setProposal(null);
+    setMealPlanDraft(null);
     setProposalRevision(proposalRevisionRef.current);
+    setMealPlanRevision(mealPlanRevisionRef.current);
     setApprovedPlan(null);
     setExecutionReport(null);
     setShoppingProgress(null);
+    setMealPlanSelectionPending(false);
+    setDiagnostics([]);
+    setParserAnalysis(null);
+    setCartParserAnalysis(null);
+    setStoreContinuityAnalysis(null);
     activeBatchSnapshotRef.current = null;
     cancelRequestedRef.current = false;
     if (previousConversationId) {
@@ -1184,173 +1303,293 @@ export function App() {
     });
   }
 
+  async function waitForMealPlanSelectionSync(): Promise<void> {
+    const pending = mealPlanSelectionPromiseRef.current;
+    if (pending) {
+      await pending;
+    }
+  }
+
+  async function runMealPlanOperation(run: () => Promise<void>): Promise<void> {
+    if (mealPlanOperationLockedRef.current) {
+      return;
+    }
+    mealPlanOperationLockedRef.current = true;
+    try {
+      await waitForMealPlanSelectionSync();
+      await run();
+    } finally {
+      mealPlanOperationLockedRef.current = false;
+    }
+  }
+
   async function updateMealSelection(mealId: string, selectionStatus: MealPlanItem["selectionStatus"]) {
     const current = mealPlanDraftRef.current;
     const planHash = activeMealPlanHashRef.current;
     const conversationId = conversationIdRef.current;
-    if (!current || !planHash || !conversationId || busyRef.current || mealPlanSelectionPending) {
+    if (!current || !planHash || !conversationId || busyRef.current || mealPlanSelectionPending || mealPlanOperationLockedRef.current) {
       return;
     }
-    setMealPlanSelectionPending(true);
-    commitMealPlanRevision({
-      status: "updating_selections",
-      message: "Saving meal selections...",
-      priorPlanHash: planHash,
-      activePlanHash: planHash,
-    });
-    try {
-      const response = await postJson<MealPlanSelectionUpdateResponse>(
-        "/api/meal-plans/selections",
-        {
-          conversationId,
-          planId: current.planId,
-          version: current.version,
-          currentPlanHash: planHash,
-          selections: current.meals.map((meal) => ({
-            mealId: meal.mealId,
-            selectionStatus: meal.mealId === mealId ? selectionStatus : meal.selectionStatus,
-          })),
-        },
-      );
-      mealPlanDraftRef.current = response.mealPlanDraft;
-      activeMealPlanHashRef.current = response.planHash;
-      setMealPlanDraft(response.mealPlanDraft);
-      dispatchTimeline({
-        type: "append_meal_plan",
-        mealPlan: response.mealPlanDraft,
-        planHash: response.planHash,
-        now: nowIso(),
-      });
+    const syncPromise = (async () => {
+      setMealPlanSelectionPending(true);
       commitMealPlanRevision({
-        status: "idle",
-        message: null,
-        priorPlanHash: planHash,
-        activePlanHash: response.planHash,
-      });
-    } catch (error) {
-      commitMealPlanRevision({
-        status: "update_failed",
-        message: "SmartCart couldn't save that meal selection, so your previous meal plan was kept.",
+        status: "updating_selections",
+        message: "Saving your selections...",
         priorPlanHash: planHash,
         activePlanHash: planHash,
       });
-      appendMessage(
-        "error",
-        error instanceof Error ? error.message : "SmartCart couldn't save that meal selection.",
-      );
-    } finally {
-      setMealPlanSelectionPending(false);
-    }
+      try {
+        const response = await postJson<MealPlanSelectionUpdateResponse>(
+          "/api/meal-plans/selections",
+          {
+            conversationId,
+            planId: current.planId,
+            version: current.version,
+            currentPlanHash: planHash,
+            selections: current.meals.map((meal) => ({
+              mealId: meal.mealId,
+              selectionStatus: meal.mealId === mealId ? selectionStatus : meal.selectionStatus,
+            })),
+          },
+        );
+        mealPlanDraftRef.current = response.mealPlanDraft;
+        activeMealPlanHashRef.current = response.planHash;
+        setMealPlanDraft(response.mealPlanDraft);
+        dispatchTimeline({
+          type: "append_meal_plan",
+          mealPlan: response.mealPlanDraft,
+          planHash: response.planHash,
+          now: nowIso(),
+        });
+        commitMealPlanRevision({
+          status: "idle",
+          message: null,
+          priorPlanHash: planHash,
+          activePlanHash: response.planHash,
+        });
+      } catch (error) {
+        commitMealPlanRevision({
+          status: "update_failed",
+          message: safeErrorMessage(
+            error,
+            "SmartCart couldn't save that meal selection, so your previous meal plan was kept.",
+          ),
+          priorPlanHash: planHash,
+          activePlanHash: planHash,
+        });
+      } finally {
+        setMealPlanSelectionPending(false);
+        mealPlanSelectionPromiseRef.current = null;
+      }
+    })();
+    mealPlanSelectionPromiseRef.current = syncPromise;
+    await syncPromise;
   }
 
   async function regenerateSelectedMeals() {
-    const current = mealPlanDraftRef.current;
-    if (!current || busy) {
-      return;
-    }
-    const selected = current.meals.filter((meal) => meal.selectionStatus === "replace");
-    if (selected.length === 0) {
-      appendMessage("status", "Mark one or more meals Replace before regenerating.");
-      return;
-    }
-    const labels = selected.map((meal) => `${meal.mealId}: ${meal.title}`).join(", ");
-    await sendMessage(`Regenerate only these meal-plan items and keep all other meals unchanged: ${labels}.`);
+    await runMealPlanOperation(async () => {
+      const current = mealPlanDraftRef.current;
+      const planHash = activeMealPlanHashRef.current;
+      const conversationId = conversationIdRef.current;
+      if (!current || !planHash || !conversationId || busy) {
+        return;
+      }
+      const replaceMealIds = current.meals
+        .filter((meal) => meal.selectionStatus === "replace")
+        .map((meal) => meal.mealId);
+      const removeMealIds = current.meals
+        .filter((meal) => meal.selectionStatus === "remove")
+        .map((meal) => meal.mealId);
+      if (replaceMealIds.length === 0) {
+        commitMealPlanRevision({
+          status: "update_failed",
+          message: "Mark one or more meals Replace before regenerating.",
+          priorPlanHash: planHash,
+          activePlanHash: planHash,
+        });
+        return;
+      }
+      setBusy(true);
+      busyRef.current = true;
+      commitMealPlanRevision({
+        status: "regenerating",
+        message: `Regenerating ${replaceMealIds.length} meal${replaceMealIds.length === 1 ? "" : "s"}...`,
+        priorPlanHash: planHash,
+        activePlanHash: planHash,
+      });
+      try {
+        const response = await postJson<MealPlanRegenerateResponse>("/api/meal-plans/regenerate", {
+          conversationId,
+          planId: current.planId,
+          version: current.version,
+          planHash,
+          replaceMealIds,
+          removeMealIds,
+          userInstruction: null,
+          operationId: `meal-regen-${current.planId}-${current.version}-${Date.now()}`,
+        });
+        mealPlanDraftRef.current = response.mealPlanDraft;
+        activeMealPlanHashRef.current = response.planHash;
+        setMealPlanDraft(response.mealPlanDraft);
+        dispatchTimeline({
+          type: "append_meal_plan",
+          mealPlan: response.mealPlanDraft,
+          planHash: response.planHash,
+          now: nowIso(),
+        });
+        commitMealPlanRevision({
+          status: response.status === "replacement_ready" ? "replacement_ready" : "update_failed",
+          message:
+            response.status === "replacement_ready"
+              ? null
+              : response.message || "Your current meal plan was kept. Choose another replacement or retry.",
+          priorPlanHash: response.priorPlanHash,
+          activePlanHash: response.planHash,
+        });
+      } catch (error) {
+        commitMealPlanRevision({
+          status: "update_failed",
+          message: safeErrorMessage(
+            error,
+            "Your current meal plan was kept. Choose another replacement or retry.",
+          ),
+          priorPlanHash: planHash,
+          activePlanHash: planHash,
+        });
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    });
   }
 
   async function approveMealPlanAndBuildProposal() {
-    const current = mealPlanDraftRef.current;
-    const planHash = activeMealPlanHashRef.current;
-    const conversationId = conversationIdRef.current;
-    if (!current || !planHash || !conversationId || busy) {
-      return;
-    }
-    setBusy(true);
-    try {
-      const approval = await postJson<{
-        ok: true;
-        planId: string;
-        version: number;
-        planHash: string;
-        approvedAt: string;
-        approvedMealIds: string[];
-        status: "approved";
-      }>("/api/meal-plans/approve", {
-        conversationId,
-        planId: current.planId,
-        version: current.version,
-        planHash,
-      });
-      const approved: MealPlanDraft = {
-        ...current,
-        status: "approved",
-        updatedAt: nowIso(),
-        meals: current.meals.map((meal) =>
-          meal.selectionStatus === "remove" ? meal : { ...meal, selectionStatus: "keep" },
-        ),
-      };
-      mealPlanDraftRef.current = approved;
-      setMealPlanDraft(approved);
-      dispatchTimeline({ type: "mark_meal_plan_approved", planHash: approval.planHash, now: nowIso() });
-      commitMealPlanRevision({
-        status: "approved",
-        message: null,
-        priorPlanHash: planHash,
-        activePlanHash: approval.planHash,
-      });
-      appendMessage("status", "Meal plan approved. SmartCart can now calculate quantities and build the proposal.");
-      await runConversation({
-        message:
-          "The meal plan has been approved. Calculate the recipe manifest and build the read-only Walmart proposal from the approved meals.",
-      });
-    } catch (error) {
-      appendMessage(
-        "error",
-        error instanceof Error ? error.message : "SmartCart could not approve the meal plan.",
-      );
-    } finally {
-      setBusy(false);
-    }
+    await runMealPlanOperation(async () => {
+      const current = mealPlanDraftRef.current;
+      const planHash = activeMealPlanHashRef.current;
+      const conversationId = conversationIdRef.current;
+      if (!current || !planHash || !conversationId || busy) {
+        return;
+      }
+      if (current.meals.some((meal) => meal.selectionStatus === "replace")) {
+        commitMealPlanRevision({
+          status: "update_failed",
+          message: "Regenerate meals marked Replace before approval.",
+          priorPlanHash: planHash,
+          activePlanHash: planHash,
+        });
+        return;
+      }
+      if (current.meals.filter((meal) => meal.selectionStatus === "keep").length === 0) {
+        commitMealPlanRevision({
+          status: "update_failed",
+          message: "Keep at least one meal before approval.",
+          priorPlanHash: planHash,
+          activePlanHash: planHash,
+        });
+        return;
+      }
+      setBusy(true);
+      busyRef.current = true;
+      try {
+        const approval = await postJson<{
+          ok: true;
+          planId: string;
+          version: number;
+          planHash: string;
+          approvedAt: string;
+          approvedMealIds: string[];
+          status: "approved";
+          mealPlanDraft: MealPlanDraft;
+        }>("/api/meal-plans/approve", {
+          conversationId,
+          planId: current.planId,
+          version: current.version,
+          planHash,
+        });
+        mealPlanDraftRef.current = approval.mealPlanDraft;
+        activeMealPlanHashRef.current = approval.planHash;
+        setMealPlanDraft(approval.mealPlanDraft);
+        dispatchTimeline({
+          type: "append_meal_plan",
+          mealPlan: approval.mealPlanDraft,
+          planHash: approval.planHash,
+          now: nowIso(),
+        });
+        dispatchTimeline({ type: "mark_meal_plan_approved", planHash: approval.planHash, now: nowIso() });
+        commitMealPlanRevision({
+          status: "approved",
+          message: null,
+          priorPlanHash: planHash,
+          activePlanHash: approval.planHash,
+        });
+        appendMessage("status", "Meal plan approved. SmartCart can now calculate quantities and build the proposal.");
+        await runConversation({
+          message:
+            "The meal plan has been approved. Calculate the recipe manifest and build the read-only Walmart proposal from the approved meals.",
+        });
+      } catch (error) {
+        commitMealPlanRevision({
+          status: "update_failed",
+          message: safeErrorMessage(
+            error,
+            "SmartCart could not approve that meal plan yet. Review the meal card and try again.",
+          ),
+          priorPlanHash: planHash,
+          activePlanHash: planHash,
+        });
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    });
   }
 
   async function cancelMealPlan() {
-    const current = mealPlanDraftRef.current;
-    const planHash = activeMealPlanHashRef.current;
-    const conversationId = conversationIdRef.current;
-    if (!current || !planHash || !conversationId || busy) {
-      return;
-    }
-    setBusy(true);
-    try {
-      await postJson<MealPlanCancelResponse>("/api/meal-plans/cancel", {
-        conversationId,
-        planId: current.planId,
-        version: current.version,
-        planHash,
-      });
-      const canceled: MealPlanDraft = { ...current, status: "superseded", updatedAt: nowIso() };
-      mealPlanDraftRef.current = null;
-      activeMealPlanHashRef.current = null;
-      setMealPlanDraft(null);
-      dispatchTimeline({
-        type: "append_meal_plan",
-        mealPlan: canceled,
-        planHash,
-        now: nowIso(),
-      });
-      commitMealPlanRevision({
-        status: "canceled",
-        message: null,
-        priorPlanHash: planHash,
-        activePlanHash: null,
-      });
-    } catch (error) {
-      appendMessage(
-        "error",
-        error instanceof Error ? error.message : "SmartCart could not cancel the meal plan.",
-      );
-    } finally {
-      setBusy(false);
-    }
+    await runMealPlanOperation(async () => {
+      const current = mealPlanDraftRef.current;
+      const planHash = activeMealPlanHashRef.current;
+      const conversationId = conversationIdRef.current;
+      if (!current || !planHash || !conversationId || busy) {
+        return;
+      }
+      setBusy(true);
+      busyRef.current = true;
+      try {
+        await postJson<MealPlanCancelResponse>("/api/meal-plans/cancel", {
+          conversationId,
+          planId: current.planId,
+          version: current.version,
+          planHash,
+        });
+        const canceled: MealPlanDraft = { ...current, status: "superseded", updatedAt: nowIso() };
+        mealPlanDraftRef.current = null;
+        activeMealPlanHashRef.current = null;
+        setMealPlanDraft(null);
+        dispatchTimeline({
+          type: "append_meal_plan",
+          mealPlan: canceled,
+          planHash,
+          now: nowIso(),
+        });
+        commitMealPlanRevision({
+          status: "canceled",
+          message: null,
+          priorPlanHash: planHash,
+          activePlanHash: null,
+        });
+      } catch (error) {
+        commitMealPlanRevision({
+          status: "update_failed",
+          message: safeErrorMessage(error, "SmartCart could not cancel the meal plan. Try again."),
+          priorPlanHash: planHash,
+          activePlanHash: planHash,
+        });
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    });
   }
 
   async function buildWalmartCart() {
@@ -1760,11 +1999,23 @@ export function App() {
     const isApproved = (entry?.status ?? plan.status) === "approved";
     const isSuperseded = entry?.status === "superseded";
     const replaceCount = plan.meals.filter((meal) => meal.selectionStatus === "replace").length;
+    const keptMealCount = plan.meals.filter((meal) => meal.selectionStatus === "keep").length;
     const planControlsDisabled =
       busy ||
       mealPlanSelectionPending ||
+      mealPlanOperationLockedRef.current ||
       mealPlanRevision.status === "regenerating" ||
       mealPlanRevision.status === "updating_selections";
+    const approvalHelper = mealPlanSelectionPending
+      ? "Saving your selections..."
+      : mealPlanRevision.status === "regenerating"
+        ? "Regenerating selected meals..."
+        : replaceCount > 0
+          ? "Regenerate meals marked Replace before approval."
+          : keptMealCount === 0
+            ? "Keep at least one meal before approval."
+            : null;
+    const approvalDisabled = planControlsDisabled || replaceCount > 0 || keptMealCount === 0;
     return (
       <section className={`meal-plan-card ${isSuperseded ? "superseded" : ""}`}>
         <div className="meal-plan-header">
@@ -1866,11 +2117,12 @@ export function App() {
             <button
               type="button"
               className="primary-button"
-              disabled={planControlsDisabled}
+              disabled={approvalDisabled}
               onClick={() => void approveMealPlanAndBuildProposal()}
             >
               Approve meals & build proposal
             </button>
+            {approvalHelper ? <p className="meal-plan-helper">{approvalHelper}</p> : null}
           </div>
         ) : null}
       </section>
