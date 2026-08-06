@@ -1,5 +1,6 @@
 import type {
   ChatResponse,
+  MealPlanDraft,
   ModelCartProposal,
   SmartCartErrorCode,
   SmartCartToolName,
@@ -7,6 +8,7 @@ import type {
 } from "@smartcart/contracts";
 import {
   getToolInputSchema,
+  MealPlanDraftSchema,
   ModelCartProposalSchema,
   SmartCartToolNameSchema,
   ToolCallSchema
@@ -26,7 +28,10 @@ export interface ResponsesStepResult {
   outputItems: unknown[];
   assistantText: string | null;
   toolCalls: ToolCall[];
+  mealPlanDraft?: MealPlanDraft | null;
   cartProposal: ModelCartProposal | null;
+  terminalMealPlanCallId?: string | null;
+  terminalMealPlanResponseId?: string | null;
   terminalProposalCallId?: string | null;
   terminalProposalResponseId?: string | null;
   terminalProposalHasUnansweredFunctionCall?: boolean;
@@ -124,7 +129,9 @@ export class OpenAiResponsesClient {
 
   private parseResponse(response: any, turnId: string): ResponsesStepResult {
     const toolCalls: ToolCall[] = [];
+    let mealPlanDraft: MealPlanDraft | null = null;
     let cartProposal: ModelCartProposal | null = null;
+    let terminalMealPlanCallId: string | null = null;
     let terminalProposalCallId: string | null = null;
     const responseId = typeof response.id === "string" ? response.id : null;
     if (!responseId) {
@@ -169,6 +176,14 @@ export class OpenAiResponsesClient {
         terminalProposalCallId = item.call_id;
         continue;
       }
+      if (toolName === "present_meal_plan") {
+        if (typeof item.call_id !== "string" || !item.call_id) {
+          throw new Error("OpenAI function_call for present_meal_plan did not include call_id.");
+        }
+        mealPlanDraft = MealPlanDraftSchema.parse(args);
+        terminalMealPlanCallId = item.call_id;
+        continue;
+      }
       if (typeof item.call_id !== "string" || !item.call_id) {
         throw new Error(`OpenAI function_call for ${toolName} did not include call_id.`);
       }
@@ -188,7 +203,10 @@ export class OpenAiResponsesClient {
       outputItems,
       assistantText: extractAssistantText(response),
       toolCalls,
+      mealPlanDraft,
       cartProposal,
+      terminalMealPlanCallId,
+      terminalMealPlanResponseId: terminalMealPlanCallId ? responseId : null,
       terminalProposalCallId,
       terminalProposalResponseId: terminalProposalCallId ? responseId : null,
       terminalProposalHasUnansweredFunctionCall: terminalProposalCallId !== null
@@ -253,6 +271,7 @@ export function makeErrorChatResponse(
     turnId,
     assistantText: null,
     toolCalls: [],
+    mealPlanDraft: null,
     cartProposal: null,
     status: "error",
     error: message,

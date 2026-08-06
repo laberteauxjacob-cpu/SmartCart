@@ -6,6 +6,7 @@ import {
   type BatchSearchWalmartProductsOutput,
   type BatchSearchWalmartRequest,
   type ChatResponse,
+  type MealPlanDraft,
   type ModelRevalidateWalmartCandidatesInput,
   type ProductCandidate,
   type RevalidateWalmartCandidatesInput,
@@ -78,7 +79,8 @@ export interface RecipeCandidateObservation {
 export type ModelLineageStatus =
   | "attached"
   | "detached_after_deterministic_finalization"
-  | "detached_after_terminal_proposal";
+  | "detached_after_terminal_proposal"
+  | "detached_after_terminal_meal_plan";
 
 export type ProposalOrigin = "model_present_cart_proposal" | "deterministic_catalog_backed";
 
@@ -105,6 +107,45 @@ export interface ManifestReconciliationState {
   incompatibleRequirementIds: string[];
   addedRequirementLabels: string[];
   removedRequirementLabels: string[];
+}
+
+export interface ConversationMealPlanState {
+  planId: string;
+  version: number;
+  planHash: string;
+  draft: MealPlanDraft;
+  status: "draft" | "revising" | "approved" | "superseded";
+  approvedMealIds: string[];
+  approvedPlanHash: string | null;
+  approvedAt: string | null;
+  conversationId: string;
+  terminalMealPlanCallIdSuffix: string | null;
+  terminalMealPlanResponseIdSuffix: string | null;
+  terminalMealPlanLineageDetached: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProposalRevisionTransactionState {
+  revisionId: string;
+  status: "started" | "manifest_revised" | "succeeded" | "failed";
+  priorProposalHash: string | null;
+  revisedProposalHash: string | null;
+  priorManifestId: string | null;
+  revisedManifestId: string | null;
+  manifestRevisionAttempted: boolean;
+  manifestRevisionSucceeded: boolean;
+  reusedRequirementIds: string[];
+  quantityChangedRequirementIds: string[];
+  addedRequirementIds: string[];
+  removedRequirementIds: string[];
+  addedRequirementLabels: string[];
+  removedRequirementLabels: string[];
+  catalogWorkRequirementIds: string[];
+  startedAt: string;
+  completedAt: string | null;
+  errorStage: string | null;
+  errorCode: string | null;
 }
 
 export interface RecipeProposalFinalizationState {
@@ -355,6 +396,9 @@ export interface ConversationSession {
   catalogResolution?: ConversationCatalogResolutionState | null;
   catalogLiveSearchBudget?: ConversationCatalogLiveSearchBudgetState | null;
   recipeProposalFinalization?: RecipeProposalFinalizationState | null;
+  mealPlan?: ConversationMealPlanState | null;
+  mealPlanApprovalRequired?: boolean;
+  proposalRevisionTransaction?: ProposalRevisionTransactionState | null;
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
@@ -402,6 +446,9 @@ export class ConversationStore {
       catalogResolution: null,
       catalogLiveSearchBudget: null,
       recipeProposalFinalization: null,
+      mealPlan: null,
+      mealPlanApprovalRequired: false,
+      proposalRevisionTransaction: null,
       manifestRevisionState: null,
       latestConfirmedStore: null,
       shoppingJob: null,

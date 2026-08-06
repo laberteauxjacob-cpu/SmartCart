@@ -2,6 +2,7 @@ import cors from "@fastify/cors";
 import {
   ChatRequestSchema,
   CartExecutionReportSchema,
+  MealPlanApprovalRequestSchema,
   ProposalApprovalRequestSchema,
   type ApprovedCartPlan,
   ApprovedCartPlanSchema,
@@ -105,6 +106,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
         turnId: null,
         assistantText: null,
         toolCalls: [],
+        mealPlanDraft: null,
         cartProposal: null,
         status: "error",
         error: parsed.error.message,
@@ -124,6 +126,19 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
       return { approvedPlan };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Proposal is not approval eligible.";
+      return reply.code(400).send({ error: message.slice(0, 240) });
+    }
+  });
+
+  fastify.post("/api/meal-plans/approve", async (request, reply) => {
+    const parsed = MealPlanApprovalRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.message });
+    }
+    try {
+      return agent.approveMealPlan(parsed.data);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Meal plan was not approved.";
       return reply.code(400).send({ error: message.slice(0, 240) });
     }
   });

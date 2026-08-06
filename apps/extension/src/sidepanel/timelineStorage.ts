@@ -1,9 +1,11 @@
 import {
   CartExecutionReportSchema,
   CartProposalSchema,
+  MealPlanDraftSchema,
   ShoppingJobPhaseSchema,
   type CartExecutionReport,
   type CartProposal,
+  type MealPlanDraft,
 } from "@smartcart/contracts";
 import type { ShoppingProgressUpdate } from "./conversationLoop.js";
 import {
@@ -41,7 +43,6 @@ const MESSAGE_ROLES = new Set<TimelineMessagePayload["role"]>([
 ]);
 const SINGLETON_KINDS = new Set<TimelineEntry["kind"]>([
   "progress",
-  "proposal",
   "proposal_revision",
   "execution_report",
 ]);
@@ -175,7 +176,7 @@ function parseTimelineState(value: unknown): TimelineState | null {
 function parseTimelineEntry(value: unknown): TimelineEntry | null {
   if (
     !isRecord(value) ||
-    !hasExactKeys(value, ["entryId", "sequence", "createdAt", "updatedAt", "kind", "payload"])
+    !hasRequiredKeys(value, ["entryId", "sequence", "createdAt", "updatedAt", "kind", "payload"])
   ) {
     return null;
   }
@@ -215,16 +216,56 @@ function parseTimelineEntry(value: unknown): TimelineEntry | null {
   }
   if (value.kind === "proposal") {
     const payload = parseProposalPayload(value.payload);
-    return payload
-      ? {
-          entryId: value.entryId,
-          sequence: value.sequence,
-          createdAt: value.createdAt,
-          updatedAt: value.updatedAt,
-          kind: "proposal",
-          payload,
-        }
-        : null;
+    if (!payload) {
+      return null;
+    }
+    return {
+      entryId: value.entryId,
+      sequence: value.sequence,
+      createdAt: value.createdAt,
+      updatedAt: value.updatedAt,
+      kind: "proposal",
+      proposalHash: typeof value.proposalHash === "string" ? value.proposalHash : `legacy-${value.sequence}`,
+      proposalRevisionNumber: nonNegativeNumber(value.proposalRevisionNumber) ?? 1,
+      proposalOrigin:
+        value.proposalOrigin === "deterministic_catalog_backed"
+          ? "deterministic_catalog_backed"
+          : "model_present_cart_proposal",
+      manifestId: typeof value.manifestId === "string" ? value.manifestId : null,
+      manifestGeneration: nonNegativeNumber(value.manifestGeneration),
+      status:
+        value.status === "updating" ||
+        value.status === "superseded" ||
+        value.status === "update_failed"
+          ? value.status
+          : "active",
+      supersededByProposalHash:
+        typeof value.supersededByProposalHash === "string" ? value.supersededByProposalHash : null,
+      payload,
+    };
+  }
+  if (value.kind === "meal_plan") {
+    const payload = parseMealPlanPayload(value.payload);
+    if (!payload) {
+      return null;
+    }
+    return {
+      entryId: value.entryId,
+      sequence: value.sequence,
+      createdAt: value.createdAt,
+      updatedAt: value.updatedAt,
+      kind: "meal_plan",
+      planHash: typeof value.planHash === "string" ? value.planHash : `legacy-${value.sequence}`,
+      planId: typeof value.planId === "string" ? value.planId : payload.planId,
+      planVersion: nonNegativeNumber(value.planVersion) ?? payload.version,
+      status:
+        value.status === "revising" || value.status === "approved" || value.status === "superseded"
+          ? value.status
+          : "draft",
+      supersededByPlanHash:
+        typeof value.supersededByPlanHash === "string" ? value.supersededByPlanHash : null,
+      payload,
+    };
   }
   if (value.kind === "proposal_revision") {
     const payload = parseProposalRevisionPayload(value.payload);
@@ -272,7 +313,35 @@ function sanitizeTimelineEntry(entry: TimelineEntry): TimelineEntry | null {
   }
   if (entry.kind === "proposal") {
     const payload = parseProposalPayload(entry.payload);
-    return payload ? { ...base, kind: "proposal", payload } : null;
+    return payload
+      ? {
+          ...base,
+          kind: "proposal",
+          proposalHash: entry.proposalHash,
+          proposalRevisionNumber: entry.proposalRevisionNumber,
+          proposalOrigin: entry.proposalOrigin,
+          manifestId: entry.manifestId,
+          manifestGeneration: entry.manifestGeneration,
+          status: entry.status,
+          supersededByProposalHash: entry.supersededByProposalHash,
+          payload,
+        }
+      : null;
+  }
+  if (entry.kind === "meal_plan") {
+    const payload = parseMealPlanPayload(entry.payload);
+    return payload
+      ? {
+          ...base,
+          kind: "meal_plan",
+          planHash: entry.planHash,
+          planId: entry.planId,
+          planVersion: entry.planVersion,
+          status: entry.status,
+          supersededByPlanHash: entry.supersededByPlanHash,
+          payload,
+        }
+      : null;
   }
   if (entry.kind === "proposal_revision") {
     const payload = parseProposalRevisionPayload(entry.payload);
@@ -375,6 +444,11 @@ function parseProposalPayload(value: unknown): CartProposal | null {
   return parsed.success ? parsed.data : null;
 }
 
+function parseMealPlanPayload(value: unknown): MealPlanDraft | null {
+  const parsed = MealPlanDraftSchema.safeParse(sanitizeJsonValue(value));
+  return parsed.success ? parsed.data : null;
+}
+
 function parseProposalRevisionPayload(value: unknown): ProposalRevisionPayload | null {
   if (!isRecord(value) || !hasExactKeys(value, ["status", "message", "priorProposalHash", "activeProposalHash"])) {
     return null;
@@ -474,4 +548,8 @@ function hasExactKeys(value: Record<string, unknown>, keys: string[]): boolean {
   const expected = [...keys].sort();
   const actual = Object.keys(value).sort();
   return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
+}
+
+function hasRequiredKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
 }

@@ -1,4 +1,4 @@
-import type { CartExecutionReport, CartProposal } from "@smartcart/contracts";
+import type { CartExecutionReport, CartProposal, MealPlanDraft } from "@smartcart/contracts";
 import type { ShoppingProgressUpdate } from "./conversationLoop.js";
 
 export type TimelineMessageRole = "user" | "assistant" | "status" | "error";
@@ -15,6 +15,11 @@ export interface ProposalRevisionPayload {
   priorProposalHash: string | null;
   activeProposalHash: string | null;
 }
+
+export type ProposalTimelineStatus = "active" | "updating" | "superseded" | "update_failed";
+export type ProposalTimelineOrigin = "model_present_cart_proposal" | "deterministic_catalog_backed";
+
+export type MealPlanTimelineStatus = "draft" | "revising" | "approved" | "superseded";
 
 export type TimelineEntry =
   | {
@@ -39,7 +44,27 @@ export type TimelineEntry =
       createdAt: string;
       updatedAt: string;
       kind: "proposal";
+      proposalHash: string;
+      proposalRevisionNumber: number;
+      proposalOrigin: ProposalTimelineOrigin;
+      manifestId: string | null;
+      manifestGeneration: number | null;
+      status: ProposalTimelineStatus;
+      supersededByProposalHash: string | null;
       payload: CartProposal;
+    }
+  | {
+      entryId: string;
+      sequence: number;
+      createdAt: string;
+      updatedAt: string;
+      kind: "meal_plan";
+      planHash: string;
+      planId: string;
+      planVersion: number;
+      status: MealPlanTimelineStatus;
+      supersededByPlanHash: string | null;
+      payload: MealPlanDraft;
     }
   | {
       entryId: string;
@@ -81,6 +106,20 @@ export type TimelineAction =
   | {
       type: "upsert_proposal";
       proposal: CartProposal;
+      now: string;
+      proposalHash?: string | null;
+      proposalOrigin?: ProposalTimelineOrigin;
+      manifestGeneration?: number | null;
+    }
+  | {
+      type: "append_meal_plan";
+      mealPlan: MealPlanDraft;
+      planHash: string;
+      now: string;
+    }
+  | {
+      type: "mark_meal_plan_approved";
+      planHash: string;
       now: string;
     }
   | {
@@ -140,25 +179,15 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
     case "remove_progress":
       return removeKinds(state, new Set(["progress"]));
     case "upsert_proposal":
-      return upsertSingletonEntry(state, "proposal", action.now, {
-        entryId: `proposal-${state.nextSequence}`,
-        sequence: state.nextSequence,
-        createdAt: action.now,
-        updatedAt: action.now,
-        kind: "proposal",
-        payload: action.proposal,
-      });
+      return upsertVersionedProposal(state, action);
+    case "append_meal_plan":
+      return appendVersionedMealPlan(state, action);
+    case "mark_meal_plan_approved":
+      return updateMealPlanStatus(state, action.planHash, "approved", action.now);
     case "set_proposal_revision":
-      return upsertSingletonEntry(state, "proposal_revision", action.now, {
-        entryId: `proposal-revision-${state.nextSequence}`,
-        sequence: state.nextSequence,
-        createdAt: action.now,
-        updatedAt: action.now,
-        kind: "proposal_revision",
-        payload: action.revision,
-      });
+      return setProposalRevisionEntry(state, action);
     case "remove_proposal_revision":
-      return removeKinds(state, new Set(["proposal_revision"]));
+      return restoreActiveProposal(removeKinds(state, new Set(["proposal_revision"])));
     case "remove_proposal":
       return removeKinds(state, new Set(["proposal", "proposal_revision"]));
     case "upsert_execution_report":
@@ -173,7 +202,7 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
     case "remove_execution_report":
       return removeKinds(state, new Set(["execution_report"]));
     case "clear_review_entries":
-      return removeKinds(state, new Set(["progress", "proposal", "proposal_revision", "execution_report"]));
+      return removeKinds(state, new Set(["progress", "proposal", "proposal_revision", "execution_report", "meal_plan"]));
     case "hydrate":
       return normalizeTimelineState(action.state);
     case "reset":
@@ -201,6 +230,167 @@ function appendEntry(state: TimelineState, entry: TimelineEntry): TimelineState 
   return {
     nextSequence: state.nextSequence + 1,
     entries: [...state.entries, entry],
+  };
+}
+
+function setProposalRevisionEntry(
+  state: TimelineState,
+  action: Extract<TimelineAction, { type: "set_proposal_revision" }>,
+): TimelineState {
+  const proposalStatus: ProposalTimelineStatus =
+    action.revision.status === "updating" ? "updating" : "active";
+  const markedState: TimelineState = {
+    ...state,
+    entries: state.entries.map((entry) =>
+      entry.kind === "proposal" && (entry.status === "active" || entry.status === "updating")
+        ? { ...entry, status: proposalStatus, updatedAt: action.now }
+        : entry,
+    ),
+  };
+  return upsertSingletonEntry(markedState, "proposal_revision", action.now, {
+    entryId: `proposal-revision-${markedState.nextSequence}`,
+    sequence: markedState.nextSequence,
+    createdAt: action.now,
+    updatedAt: action.now,
+    kind: "proposal_revision",
+    payload: action.revision,
+  });
+}
+
+function upsertVersionedProposal(
+  state: TimelineState,
+  action: Extract<TimelineAction, { type: "upsert_proposal" }>,
+): TimelineState {
+  const proposalHash = action.proposalHash ?? `proposal-${state.nextSequence}`;
+  const existing = state.entries.find(
+    (entry) => entry.kind === "proposal" && entry.proposalHash === proposalHash,
+  );
+  if (existing?.kind === "proposal") {
+    return {
+      ...state,
+      entries: state.entries.map((entry) =>
+        entry.kind === "proposal" && entry.proposalHash === proposalHash
+          ? {
+              ...entry,
+              updatedAt: action.now,
+              status: "active",
+              payload: action.proposal,
+            }
+          : entry.kind === "proposal" && entry.status === "active"
+            ? { ...entry, status: "superseded", supersededByProposalHash: proposalHash, updatedAt: action.now }
+            : entry,
+      ),
+    };
+  }
+  const activeProposal = [...state.entries]
+    .reverse()
+    .find((entry): entry is Extract<TimelineEntry, { kind: "proposal" }> =>
+      entry.kind === "proposal" && (entry.status === "active" || entry.status === "updating")
+    );
+  const nextRevisionNumber =
+    state.entries.filter((entry) => entry.kind === "proposal").length + 1;
+  const nextState = {
+    ...state,
+    entries: state.entries.map((entry) =>
+      entry.kind === "proposal" && (entry.status === "active" || entry.status === "updating")
+        ? { ...entry, status: "superseded" as const, supersededByProposalHash: proposalHash, updatedAt: action.now }
+        : entry,
+    ),
+  };
+  return appendEntry(nextState, {
+    entryId: `proposal-${state.nextSequence}`,
+    sequence: state.nextSequence,
+    createdAt: action.now,
+    updatedAt: action.now,
+    kind: "proposal",
+    proposalHash,
+    proposalRevisionNumber: activeProposal ? nextRevisionNumber : 1,
+    proposalOrigin: action.proposalOrigin ?? "model_present_cart_proposal",
+    manifestId: action.proposal.manifestId ?? null,
+    manifestGeneration: action.manifestGeneration ?? null,
+    status: "active",
+    supersededByProposalHash: null,
+    payload: action.proposal,
+  });
+}
+
+function appendVersionedMealPlan(
+  state: TimelineState,
+  action: Extract<TimelineAction, { type: "append_meal_plan" }>,
+): TimelineState {
+  const existing = state.entries.find(
+    (entry) => entry.kind === "meal_plan" && entry.planHash === action.planHash,
+  );
+  if (existing) {
+    return {
+      ...state,
+      entries: state.entries.map((entry) =>
+        entry.kind === "meal_plan" && entry.planHash === action.planHash
+          ? { ...entry, payload: action.mealPlan, status: action.mealPlan.status, updatedAt: action.now }
+          : entry,
+      ),
+    };
+  }
+  const supersededState = {
+    ...state,
+    entries: state.entries.map((entry) =>
+      entry.kind === "meal_plan" && entry.status !== "superseded"
+        ? {
+            ...entry,
+            status: "superseded" as const,
+            supersededByPlanHash: action.planHash,
+            updatedAt: action.now,
+          }
+        : entry,
+    ),
+  };
+  return appendEntry(supersededState, {
+    entryId: `meal-plan-${state.nextSequence}`,
+    sequence: state.nextSequence,
+    createdAt: action.now,
+    updatedAt: action.now,
+    kind: "meal_plan",
+    planHash: action.planHash,
+    planId: action.mealPlan.planId,
+    planVersion: action.mealPlan.version,
+    status: action.mealPlan.status,
+    supersededByPlanHash: null,
+    payload: action.mealPlan,
+  });
+}
+
+function updateMealPlanStatus(
+  state: TimelineState,
+  planHash: string,
+  status: MealPlanTimelineStatus,
+  now: string,
+): TimelineState {
+  return {
+    ...state,
+    entries: state.entries.map((entry) =>
+      entry.kind === "meal_plan" && entry.planHash === planHash
+        ? { ...entry, status, payload: { ...entry.payload, status }, updatedAt: now }
+        : entry,
+    ),
+  };
+}
+
+function restoreActiveProposal(state: TimelineState): TimelineState {
+  const latestNonSuperseded = [...state.entries]
+    .reverse()
+    .find((entry): entry is Extract<TimelineEntry, { kind: "proposal" }> =>
+      entry.kind === "proposal" && entry.status !== "superseded"
+    );
+  if (!latestNonSuperseded) {
+    return state;
+  }
+  return {
+    ...state,
+    entries: state.entries.map((entry) =>
+      entry.kind === "proposal" && entry.proposalHash === latestNonSuperseded.proposalHash
+        ? { ...entry, status: "active" as const }
+        : entry,
+    ),
   };
 }
 

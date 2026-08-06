@@ -435,7 +435,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan a wedding buffet.",
+      message: "Use exactly this wedding buffet, skip meal review.",
       toolOutputs: [],
     });
 
@@ -504,7 +504,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const contextStep = await agent.chat({
-      message: "Plan a calibrated wedding buffet.",
+      message: "Use exactly this calibrated wedding buffet, skip meal review.",
       toolOutputs: [],
     });
     expect(contextStep.status).toBe("requires_tools");
@@ -542,7 +542,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan a wedding buffet with fake authority.",
+      message: "Use exactly this wedding buffet with fake authority, skip meal review.",
       toolOutputs: [],
     });
 
@@ -579,7 +579,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan a wedding buffet with a bad template.",
+      message: "Use exactly this wedding buffet with a bad template, skip meal review.",
       toolOutputs: [],
     });
 
@@ -602,7 +602,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan a broken wedding buffet.",
+      message: "Use exactly this broken wedding buffet, skip meal review.",
       toolOutputs: [],
     });
 
@@ -617,7 +617,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Keep revising this broken wedding buffet.",
+      message: "Keep revising this broken wedding buffet, skip meal review.",
       toolOutputs: [],
     });
 

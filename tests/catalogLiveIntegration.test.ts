@@ -133,7 +133,7 @@ describe("catalog live workflow integration", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan hummus for a small party and build a Walmart proposal.",
+      message: "Use exactly this hummus plan for a small party, skip meal review, and build a Walmart proposal.",
       toolOutputs: [],
     });
 

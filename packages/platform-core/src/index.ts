@@ -619,6 +619,16 @@ export const SessionReportInputSchema = z
     proposalResponseReturned: z.boolean().default(false),
     proposalUiAcknowledged: z.boolean().default(false),
     proposalDelivered: z.boolean().default(false),
+    mealPlanStatus: z
+      .enum(["none", "draft", "revising", "approved", "superseded"])
+      .default("none"),
+    mealPlanVersion: z.number().int().nonnegative().nullable().default(null),
+    proposedMealCount: z.number().int().nonnegative().default(0),
+    keptMealCount: z.number().int().nonnegative().default(0),
+    regeneratedMealCount: z.number().int().nonnegative().default(0),
+    mealPlanApproved: z.boolean().default(false),
+    approvalHashSuffix: z.string().max(16).nullable().default(null),
+    WalmartWorkStartedBeforeMealApproval: z.boolean().default(false),
     finalizationDiagnostics: z
       .object({
         postToolOutputAccepted: z.boolean(),
@@ -643,6 +653,7 @@ export const SessionReportInputSchema = z
             "attached",
             "detached_after_deterministic_finalization",
             "detached_after_terminal_proposal",
+            "detached_after_terminal_meal_plan",
           ])
           .nullable(),
         detachedResponseIdSuffix: z.string().max(16).nullable(),
@@ -747,6 +758,14 @@ export interface SanitizedSessionReport {
     proposalResponseReturned: boolean;
     proposalUiAcknowledged: boolean;
     proposalDelivered: boolean;
+    mealPlanStatus: string;
+    mealPlanVersion: number | null;
+    proposedMealCount: number;
+    keptMealCount: number;
+    regeneratedMealCount: number;
+    mealPlanApproved: boolean;
+    approvalHashSuffix: string | null;
+    WalmartWorkStartedBeforeMealApproval: boolean;
     finalizationDiagnostics: ParsedSessionReportInput["finalizationDiagnostics"];
     proposalStatus: string | null;
     executionStatus: string | null;
@@ -807,6 +826,7 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         ? `manifest revision ${parsed.priorManifestId ?? "unknown"} -> ${parsed.revisedManifestId ?? "unknown"}, reused ${parsed.reusedRequirementCount}, added ${parsed.addedRequirementLabels.join(", ") || "none"}, removed ${parsed.removedRequirementLabels.join(", ") || "none"}`
         : "manifest revision not attempted",
       `proposal created: ${String(parsed.proposalCreated)}, response returned: ${String(parsed.proposalResponseReturned)}, UI acknowledged: ${String(parsed.proposalUiAcknowledged)}`,
+      `meal plan: ${parsed.mealPlanStatus}, version ${parsed.mealPlanVersion ?? "none"}, approved: ${String(parsed.mealPlanApproved)}, Walmart before approval: ${String(parsed.WalmartWorkStartedBeforeMealApproval)}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
     ].join("\n"),
@@ -862,6 +882,14 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       proposalResponseReturned: parsed.proposalResponseReturned,
       proposalUiAcknowledged: parsed.proposalUiAcknowledged,
       proposalDelivered: parsed.proposalDelivered,
+      mealPlanStatus: parsed.mealPlanStatus,
+      mealPlanVersion: parsed.mealPlanVersion,
+      proposedMealCount: parsed.proposedMealCount,
+      keptMealCount: parsed.keptMealCount,
+      regeneratedMealCount: parsed.regeneratedMealCount,
+      mealPlanApproved: parsed.mealPlanApproved,
+      approvalHashSuffix: parsed.approvalHashSuffix,
+      WalmartWorkStartedBeforeMealApproval: parsed.WalmartWorkStartedBeforeMealApproval,
       finalizationDiagnostics: parsed.finalizationDiagnostics,
       proposalStatus: parsed.proposalStatus,
       executionStatus: parsed.executionStatus,
