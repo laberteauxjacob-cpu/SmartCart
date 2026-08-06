@@ -587,10 +587,34 @@ export const SessionReportInputSchema = z
         "proposal_created",
         "proposal_response_returned",
         "proposal_ui_acknowledged",
+        "proposal_replaced",
+        "proposal_update_failed",
         "retryable_failure",
       ])
       .nullable()
       .default(null),
+    activeProposalOrigin: z
+      .enum(["model_present_cart_proposal", "deterministic_catalog_backed"])
+      .nullable()
+      .default(null),
+    activeProposalHashSuffix: z.string().max(16).nullable().default(null),
+    activeProposalLifecycle: z.string().max(80).nullable().default(null),
+    proposalRevisionStatus: z
+      .enum(["idle", "updating", "replacement_ready", "update_failed"])
+      .default("idle"),
+    priorProposalPreserved: z.boolean().default(false),
+    priorManifestId: z.string().max(120).nullable().default(null),
+    revisedManifestId: z.string().max(120).nullable().default(null),
+    manifestRevisionAttempted: z.boolean().default(false),
+    manifestRevisionSucceeded: z.boolean().default(false),
+    reusedRequirementCount: z.number().int().nonnegative().default(0),
+    addedRequirementLabels: z.array(z.string().max(160)).max(200).default([]),
+    removedRequirementLabels: z.array(z.string().max(160)).max(200).default([]),
+    terminalProposalCallIdSuffix: z.string().max(16).nullable().default(null),
+    terminalProposalLineageDetached: z.boolean().default(false),
+    followUpPreviousResponseIdUsed: z.boolean().default(false),
+    followUpErrorStage: z.string().max(120).nullable().default(null),
+    followUpErrorCode: z.string().max(120).nullable().default(null),
     proposalCreated: z.boolean().default(false),
     proposalResponseReturned: z.boolean().default(false),
     proposalUiAcknowledged: z.boolean().default(false),
@@ -615,10 +639,36 @@ export const SessionReportInputSchema = z
         modelContinuationAttempted: z.boolean(),
         modelContinuationSucceeded: z.boolean(),
         modelLineageStatus: z
-          .enum(["attached", "detached_after_deterministic_finalization"])
+          .enum([
+            "attached",
+            "detached_after_deterministic_finalization",
+            "detached_after_terminal_proposal",
+          ])
           .nullable(),
         detachedResponseIdSuffix: z.string().max(16).nullable(),
         continuationContextCreated: z.boolean(),
+        proposalOrigin: z
+          .enum(["model_present_cart_proposal", "deterministic_catalog_backed"])
+          .nullable(),
+        supersededProposalHashSuffix: z.string().max(16).nullable(),
+        proposalRevisionStatus: z
+          .enum(["idle", "updating", "replacement_ready", "update_failed"]),
+        priorProposalPreserved: z.boolean(),
+        priorManifestId: z.string().max(120).nullable(),
+        revisedManifestId: z.string().max(120).nullable(),
+        manifestRevisionAttempted: z.boolean(),
+        manifestRevisionSucceeded: z.boolean(),
+        reusedRequirementCount: z.number().int().nonnegative(),
+        quantityChangedCount: z.number().int().nonnegative(),
+        addedRequirementLabels: z.array(z.string().max(160)).max(200),
+        removedRequirementLabels: z.array(z.string().max(160)).max(200),
+        catalogWorkRequirementLabels: z.array(z.string().max(160)).max(200),
+        terminalProposalCallIdSuffix: z.string().max(16).nullable(),
+        terminalProposalResponseIdSuffix: z.string().max(16).nullable(),
+        terminalProposalLineageDetached: z.boolean(),
+        followUpPreviousResponseIdUsed: z.boolean(),
+        followUpErrorStage: z.string().max(120).nullable(),
+        followUpErrorCode: z.string().max(120).nullable(),
         deterministicFinalizationAttempted: z.boolean(),
         deterministicFinalizationSucceeded: z.boolean(),
         proposalCreated: z.boolean(),
@@ -676,6 +726,23 @@ export interface SanitizedSessionReport {
     timing: Record<string, number>;
     catalogResolutionStatus: string | null;
     proposalLifecycleStatus: string | null;
+    activeProposalOrigin: string | null;
+    activeProposalHashSuffix: string | null;
+    activeProposalLifecycle: string | null;
+    proposalRevisionStatus: string;
+    priorProposalPreserved: boolean;
+    priorManifestId: string | null;
+    revisedManifestId: string | null;
+    manifestRevisionAttempted: boolean;
+    manifestRevisionSucceeded: boolean;
+    reusedRequirementCount: number;
+    addedRequirementLabels: string[];
+    removedRequirementLabels: string[];
+    terminalProposalCallIdSuffix: string | null;
+    terminalProposalLineageDetached: boolean;
+    followUpPreviousResponseIdUsed: boolean;
+    followUpErrorStage: string | null;
+    followUpErrorCode: string | null;
     proposalCreated: boolean;
     proposalResponseReturned: boolean;
     proposalUiAcknowledged: boolean;
@@ -730,6 +797,15 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         : "terminal output acceptance not available",
       `catalog resolution: ${parsed.catalogResolutionStatus ?? "unknown"}`,
       `proposal lifecycle: ${parsed.proposalLifecycleStatus ?? "not_created"}`,
+      `active proposal: ${parsed.activeProposalOrigin ?? "none"} ${parsed.activeProposalHashSuffix ?? ""}`.trim(),
+      `proposal revision: ${parsed.proposalRevisionStatus}, prior kept: ${String(parsed.priorProposalPreserved)}`,
+      parsed.terminalProposalCallIdSuffix
+        ? `terminal proposal call ${parsed.terminalProposalCallIdSuffix}, lineage detached: ${String(parsed.terminalProposalLineageDetached)}`
+        : `terminal proposal lineage detached: ${String(parsed.terminalProposalLineageDetached)}`,
+      `follow-up previous response id used: ${String(parsed.followUpPreviousResponseIdUsed)}`,
+      parsed.manifestRevisionAttempted
+        ? `manifest revision ${parsed.priorManifestId ?? "unknown"} -> ${parsed.revisedManifestId ?? "unknown"}, reused ${parsed.reusedRequirementCount}, added ${parsed.addedRequirementLabels.join(", ") || "none"}, removed ${parsed.removedRequirementLabels.join(", ") || "none"}`
+        : "manifest revision not attempted",
       `proposal created: ${String(parsed.proposalCreated)}, response returned: ${String(parsed.proposalResponseReturned)}, UI acknowledged: ${String(parsed.proposalUiAcknowledged)}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
@@ -765,6 +841,23 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       timing: parsed.timing,
       catalogResolutionStatus: parsed.catalogResolutionStatus,
       proposalLifecycleStatus: parsed.proposalLifecycleStatus,
+      activeProposalOrigin: parsed.activeProposalOrigin,
+      activeProposalHashSuffix: parsed.activeProposalHashSuffix,
+      activeProposalLifecycle: parsed.activeProposalLifecycle,
+      proposalRevisionStatus: parsed.proposalRevisionStatus,
+      priorProposalPreserved: parsed.priorProposalPreserved,
+      priorManifestId: parsed.priorManifestId,
+      revisedManifestId: parsed.revisedManifestId,
+      manifestRevisionAttempted: parsed.manifestRevisionAttempted,
+      manifestRevisionSucceeded: parsed.manifestRevisionSucceeded,
+      reusedRequirementCount: parsed.reusedRequirementCount,
+      addedRequirementLabels: parsed.addedRequirementLabels,
+      removedRequirementLabels: parsed.removedRequirementLabels,
+      terminalProposalCallIdSuffix: parsed.terminalProposalCallIdSuffix,
+      terminalProposalLineageDetached: parsed.terminalProposalLineageDetached,
+      followUpPreviousResponseIdUsed: parsed.followUpPreviousResponseIdUsed,
+      followUpErrorStage: parsed.followUpErrorStage,
+      followUpErrorCode: parsed.followUpErrorCode,
       proposalCreated: parsed.proposalCreated,
       proposalResponseReturned: parsed.proposalResponseReturned,
       proposalUiAcknowledged: parsed.proposalUiAcknowledged,

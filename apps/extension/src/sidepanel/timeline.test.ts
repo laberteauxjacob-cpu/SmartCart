@@ -102,6 +102,90 @@ describe("timelineReducer", () => {
     ]);
   });
 
+  it("keeps the current proposal visible while a proposal revision is updating", () => {
+    let state = createTimelineState();
+    state = reduce(state, { type: "upsert_proposal", proposal: proposal("Original proposal."), now: at(1) });
+    state = reduce(state, {
+      type: "set_proposal_revision",
+      revision: {
+        status: "updating",
+        message: "Updating proposal...",
+        priorProposalHash: "hash-old",
+        activeProposalHash: "hash-old",
+      },
+      now: at(2),
+    });
+
+    const entries = selectTimelineEntries(state);
+    expect(entries.map((entry) => entry.kind)).toEqual(["proposal", "proposal_revision"]);
+    expect(entries.find((entry) => entry.kind === "proposal")?.kind).toBe("proposal");
+    expect(
+      entries.find((entry) => entry.kind === "proposal_revision")?.kind === "proposal_revision"
+        ? entries.find((entry) => entry.kind === "proposal_revision")?.payload.status
+        : null,
+    ).toBe("updating");
+  });
+
+  it("atomically replaces the proposal while recording replacement revision state", () => {
+    let state = createTimelineState();
+    state = reduce(state, { type: "upsert_proposal", proposal: proposal("Original proposal."), now: at(1) });
+    const originalProposalId = selectTimelineEntries(state).find((entry) => entry.kind === "proposal")?.entryId;
+    state = reduce(state, {
+      type: "set_proposal_revision",
+      revision: {
+        status: "updating",
+        message: "Updating proposal...",
+        priorProposalHash: "hash-old",
+        activeProposalHash: "hash-old",
+      },
+      now: at(2),
+    });
+    state = reduce(state, { type: "upsert_proposal", proposal: proposal("Updated proposal."), now: at(3) });
+    state = reduce(state, {
+      type: "set_proposal_revision",
+      revision: {
+        status: "replacement_ready",
+        message: "Updated proposal ready.",
+        priorProposalHash: "hash-old",
+        activeProposalHash: "hash-new",
+      },
+      now: at(4),
+    });
+
+    const entries = selectTimelineEntries(state);
+    expect(entries.filter((entry) => entry.kind === "proposal")).toHaveLength(1);
+    expect(entries.find((entry) => entry.kind === "proposal")?.entryId).toBe(originalProposalId);
+    expect(
+      entries.find((entry) => entry.kind === "proposal")?.kind === "proposal"
+        ? entries.find((entry) => entry.kind === "proposal")?.payload.summary
+        : null,
+    ).toBe("Updated proposal.");
+    expect(
+      entries.find((entry) => entry.kind === "proposal_revision")?.kind === "proposal_revision"
+        ? entries.find((entry) => entry.kind === "proposal_revision")?.payload.status
+        : null,
+    ).toBe("replacement_ready");
+  });
+
+  it("removes proposal revision state when the proposal is cleared", () => {
+    let state = createTimelineState();
+    state = reduce(state, { type: "upsert_proposal", proposal: proposal(), now: at(1) });
+    state = reduce(state, {
+      type: "set_proposal_revision",
+      revision: {
+        status: "update_failed",
+        message: "SmartCart couldn't update the proposal, so your previous proposal was kept. Try the change again.",
+        priorProposalHash: "hash-old",
+        activeProposalHash: "hash-old",
+      },
+      now: at(2),
+    });
+
+    state = reduce(state, { type: "remove_proposal" });
+
+    expect(selectTimelineEntries(state)).toEqual([]);
+  });
+
   it("does not insert delayed tool output above newer entries", () => {
     let state = createTimelineState();
     state = reduce(state, { type: "append_message", role: "user", text: "Start", now: at(1) });

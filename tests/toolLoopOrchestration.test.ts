@@ -251,6 +251,153 @@ describe("Responses API tool-loop orchestration", () => {
     });
   });
 
+  it("parses present_cart_proposal as a terminal proposal with unanswered lineage metadata", async () => {
+    const proposal: ModelCartProposal = {
+      summary: "One broccoli item for review.",
+      budget: null,
+      items: [
+        {
+          requestId: "broccoli",
+          requestedItem: "frozen broccoli",
+          candidateId: "cand-broccoli",
+          quantity: 1,
+          reason: "Selected from visible candidates.",
+          confidence: "high",
+          alternativeCandidateIds: [],
+        },
+      ],
+      estimatedSavingsNotes: [],
+      warnings: [],
+    };
+    const client = new OpenAiResponsesClient(
+      { apiKey: "test", model: "test-model" },
+      {
+        async create() {
+          return {
+            id: "resp_terminal_proposal",
+            output: [
+              {
+                id: "fc_internal_item_id",
+                type: "function_call",
+                call_id: "call_present_cart_proposal",
+                name: "present_cart_proposal",
+                arguments: JSON.stringify(proposal),
+                status: "completed",
+              },
+            ],
+            output_text: "",
+          };
+        },
+      },
+    );
+
+    const result = await client.runUserMessage(randomUUID(), "present the proposal", null);
+
+    expect(result.toolCalls).toEqual([]);
+    expect(result.cartProposal).toMatchObject({
+      summary: "One broccoli item for review.",
+      items: [expect.objectContaining({ candidateId: "cand-broccoli" })],
+    });
+    expect(result.terminalProposalCallId).toBe("call_present_cart_proposal");
+    expect(result.terminalProposalResponseId).toBe("resp_terminal_proposal");
+    expect(result.terminalProposalHasUnansweredFunctionCall).toBe(true);
+  });
+
+  it("detaches terminal proposal lineage before a follow-up edit", async () => {
+    const store = new ConversationStore();
+    const broccoliCandidate = mockCandidates.find((candidate) => candidate.candidateId === "cand-broccoli")!;
+    const terminalProposal: ModelCartProposal = {
+      summary: "One broccoli item for review.",
+      budget: null,
+      items: [
+        {
+          requestId: "broccoli",
+          requestedItem: "frozen broccoli",
+          candidateId: broccoliCandidate.candidateId,
+          quantity: 1,
+          reason: "Selected from visible candidates.",
+          confidence: "high",
+          alternativeCandidateIds: [],
+        },
+      ],
+      estimatedSavingsNotes: [],
+      warnings: [],
+    };
+    const fakeClient = new FakeResponsesClient([
+      (call) =>
+        makeResult(call.turnId, "resp_candidates", [
+          {
+            callId: "call_candidates",
+            toolName: "get_visible_product_candidates",
+            arguments: { requestedItem: "frozen broccoli", maximumResults: 3 },
+          },
+        ]),
+      () => ({
+        responseId: "resp_terminal_proposal",
+        outputItems: [
+          {
+            id: "fc_present_item",
+            type: "function_call",
+            call_id: "call_present_cart_proposal",
+            name: "present_cart_proposal",
+            arguments: JSON.stringify(terminalProposal),
+            status: "completed",
+          },
+        ],
+        assistantText: "Review the broccoli proposal.",
+        toolCalls: [],
+        cartProposal: terminalProposal,
+        terminalProposalCallId: "call_present_cart_proposal",
+        terminalProposalResponseId: "resp_terminal_proposal",
+        terminalProposalHasUnansweredFunctionCall: true,
+      }),
+      (call) => makeResult(call.turnId, "resp_follow_up", [], "I could not safely replace it yet."),
+    ]);
+    const agent = makeAgent(fakeClient, store);
+
+    const first = await agent.chat({ message: "Find one frozen broccoli item.", toolOutputs: [] });
+    const proposalResponse = await agent.chat({
+      conversationId: first.conversationId,
+      toolOutputs: [
+        outputFor(first.toolCalls[0]!, {
+          requestedItem: "frozen broccoli",
+          candidates: [broccoliCandidate],
+          challengeDetected: false,
+        }),
+      ],
+    });
+    const proposalHash = String(proposalResponse.diagnostics?.proposalHash);
+    const sessionAfterProposal = store.get(proposalResponse.conversationId)!;
+
+    expect(proposalResponse.status).toBe("proposal_ready");
+    expect(proposalResponse.toolCalls).toEqual([]);
+    expect(proposalResponse.diagnostics).toMatchObject({
+      activeProposalOrigin: "model_present_cart_proposal",
+      terminalProposalLineageDetached: true,
+    });
+    expect(sessionAfterProposal.lastOpenAIResponseId).toBeNull();
+    expect(sessionAfterProposal.modelLineageStatus).toBe("detached_after_terminal_proposal");
+    expect(sessionAfterProposal.detachedResponseIdSuffix).toBe("proposal");
+    expect(sessionAfterProposal.activeProposalHash).toBe(proposalHash);
+    expect(sessionAfterProposal.activeProposalLifecycle).toBe("proposal_response_returned");
+
+    const followUp = await agent.chat({
+      conversationId: proposalResponse.conversationId,
+      message: "Replace it with a smaller bag.",
+      toolOutputs: [],
+    });
+    const followUpCall = fakeClient.calls.at(-1)!;
+    const sessionAfterFollowUp = store.get(proposalResponse.conversationId)!;
+
+    expect(followUp.status).toBe("completed");
+    expect(followUpCall.kind).toBe("user");
+    expect(followUpCall.previousResponseId).toBeNull();
+    expect(followUpCall.message).toContain("SmartCart server-authoritative continuation context");
+    expect(followUpCall.message).toContain("Replace it with a smaller bag.");
+    expect(sessionAfterFollowUp.activeProposalHash).toBe(proposalHash);
+    expect(sessionAfterFollowUp.activeProposalLifecycle).toBe("proposal_update_failed");
+  });
+
   it("uses the replacement conversation ID returned by the server before submitting tool outputs", async () => {
     const staleConversationId = randomUUID();
     const replacementConversationId = randomUUID();

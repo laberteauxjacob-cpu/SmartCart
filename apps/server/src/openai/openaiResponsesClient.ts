@@ -27,6 +27,9 @@ export interface ResponsesStepResult {
   assistantText: string | null;
   toolCalls: ToolCall[];
   cartProposal: ModelCartProposal | null;
+  terminalProposalCallId?: string | null;
+  terminalProposalResponseId?: string | null;
+  terminalProposalHasUnansweredFunctionCall?: boolean;
 }
 
 export interface ValidatedToolOutputForOpenAI {
@@ -122,6 +125,7 @@ export class OpenAiResponsesClient {
   private parseResponse(response: any, turnId: string): ResponsesStepResult {
     const toolCalls: ToolCall[] = [];
     let cartProposal: ModelCartProposal | null = null;
+    let terminalProposalCallId: string | null = null;
     const responseId = typeof response.id === "string" ? response.id : null;
     if (!responseId) {
       throw new Error("OpenAI response did not include a response id.");
@@ -158,7 +162,11 @@ export class OpenAiResponsesClient {
         throw error;
       }
       if (toolName === "present_cart_proposal") {
+        if (typeof item.call_id !== "string" || !item.call_id) {
+          throw new Error("OpenAI function_call for present_cart_proposal did not include call_id.");
+        }
         cartProposal = ModelCartProposalSchema.parse(args);
+        terminalProposalCallId = item.call_id;
         continue;
       }
       if (typeof item.call_id !== "string" || !item.call_id) {
@@ -180,7 +188,10 @@ export class OpenAiResponsesClient {
       outputItems,
       assistantText: extractAssistantText(response),
       toolCalls,
-      cartProposal
+      cartProposal,
+      terminalProposalCallId,
+      terminalProposalResponseId: terminalProposalCallId ? responseId : null,
+      terminalProposalHasUnansweredFunctionCall: terminalProposalCallId !== null
     };
   }
 }

@@ -24,7 +24,7 @@ import type {
   RetailerOffer,
   VerificationRequirement,
 } from "@smartcart/catalog-core";
-import type { RecipeManifestOutput } from "@smartcart/recipe-core";
+import type { RecipeManifestInput, RecipeManifestOutput } from "@smartcart/recipe-core";
 import type {
   CatalogBrowserWorkItem,
   RecipeCatalogResolutionResult,
@@ -75,27 +75,65 @@ export interface RecipeCandidateObservation {
   resultStatus: BatchSearchWalmartProductsOutput["results"][number]["status"];
 }
 
+export type ModelLineageStatus =
+  | "attached"
+  | "detached_after_deterministic_finalization"
+  | "detached_after_terminal_proposal";
+
+export type ProposalOrigin = "model_present_cart_proposal" | "deterministic_catalog_backed";
+
+export type ProposalLifecycleStatus =
+  | "not_ready"
+  | "ready_to_finalize"
+  | "finalizing"
+  | "proposal_created"
+  | "proposal_response_returned"
+  | "proposal_ui_acknowledged"
+  | "proposal_replaced"
+  | "proposal_update_failed"
+  | "retryable_failure";
+
+export type ProposalRevisionStatus = "idle" | "updating" | "replacement_ready" | "update_failed";
+
+export interface ManifestReconciliationState {
+  priorManifestId: string | null;
+  revisedManifestId: string | null;
+  reusedRequirementIds: string[];
+  quantityChangedRequirementIds: string[];
+  addedRequirementIds: string[];
+  removedRequirementIds: string[];
+  incompatibleRequirementIds: string[];
+  addedRequirementLabels: string[];
+  removedRequirementLabels: string[];
+}
+
 export interface RecipeProposalFinalizationState {
   manifestId: string;
   manifestGeneration: number;
   catalogGeneration: number;
-  status:
-    | "not_ready"
-    | "ready_to_finalize"
-    | "finalizing"
-    | "proposal_created"
-    | "proposal_response_returned"
-    | "proposal_ui_acknowledged"
-    | "retryable_failure";
+  status: ProposalLifecycleStatus;
+  proposalOrigin: ProposalOrigin | null;
   attemptCount: number;
   lastStage: string | null;
   lastErrorCode: string | null;
   selectedCandidateIds: string[];
   createdProposalHash: string | null;
+  supersededProposalHashSuffix: string | null;
   proposalCreated: boolean;
   proposalResponseReturned: boolean;
   proposalUiAcknowledged: boolean;
   proposalDelivered: boolean;
+  proposalRevisionStatus: ProposalRevisionStatus;
+  priorProposalPreserved: boolean;
+  priorManifestId: string | null;
+  revisedManifestId: string | null;
+  manifestRevisionAttempted: boolean;
+  manifestRevisionSucceeded: boolean;
+  reusedRequirementCount: number;
+  quantityChangedCount: number;
+  addedRequirementLabels: string[];
+  removedRequirementLabels: string[];
+  catalogWorkRequirementLabels: string[];
   postToolOutputAccepted: boolean;
   revalidationOutputAccepted: boolean;
   revalidationIngestedCount: number;
@@ -113,9 +151,15 @@ export interface RecipeProposalFinalizationState {
   catalogRequiredLiveVerificationCount: number;
   modelContinuationAttempted: boolean;
   modelContinuationSucceeded: boolean;
-  modelLineageStatus: "attached" | "detached_after_deterministic_finalization";
+  modelLineageStatus: ModelLineageStatus;
   detachedResponseIdSuffix: string | null;
   continuationContextCreated: boolean;
+  terminalProposalCallIdSuffix: string | null;
+  terminalProposalResponseIdSuffix: string | null;
+  terminalProposalLineageDetached: boolean;
+  followUpPreviousResponseIdUsed: boolean;
+  followUpErrorStage: string | null;
+  followUpErrorCode: string | null;
   deterministicFinalizationAttempted: boolean;
   deterministicFinalizationSucceeded: boolean;
   sanitizedTechnicalMessage: string | null;
@@ -127,9 +171,19 @@ export interface RecipeProposalFinalizationState {
 export interface AuthoritativeContinuationContext {
   manifestId: string;
   manifestGeneration: number;
+  activeManifestId: string;
+  activeManifestGeneration: number;
+  normalizedManifestInput: RecipeManifestInput | null;
   proposalSummary: string;
   selectedRequirementLabels: string[];
   selectedCandidateLabels: string[];
+  selectedProducts: Array<{
+    requirementId: string | null;
+    requestedItem: string;
+    candidateId: string;
+    title: string;
+    quantity: number;
+  }>;
   storeLabel: string | null;
   storeKey: string | null;
   fulfillmentMode: string | null;
@@ -220,6 +274,7 @@ export interface ConversationRecipeManifestState {
   manifestGeneration: number;
   sourceHash: string;
   normalizedInputHash: string;
+  normalizedInput: RecipeManifestInput | null;
   output: RecipeManifestOutput;
   auditStatus: RecipeManifestOutput["auditStatus"];
   createdAt: string;
@@ -284,9 +339,13 @@ export interface ConversationSession {
   status: ConversationStatus;
   lastOpenAIResponseId: string | null;
   responseHistory: ResponseHistoryItem[];
-  modelLineageStatus: "attached" | "detached_after_deterministic_finalization";
+  modelLineageStatus: ModelLineageStatus;
   detachedResponseIdSuffix: string | null;
   authoritativeContinuationContext: AuthoritativeContinuationContext | null;
+  activeProposalOrigin: ProposalOrigin | null;
+  activeProposalHash: string | null;
+  activeProposalManifestId: string | null;
+  activeProposalLifecycle: ProposalLifecycleStatus | null;
   pendingToolCalls: PendingToolCall[];
   processedToolOutputs: Map<string, ProcessedToolOutput>;
   processedToolOutputBatches: Map<string, ChatResponse>;
@@ -300,6 +359,7 @@ export interface ConversationSession {
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
   terminalOutputAcceptance?: TerminalOutputAcceptanceState | null;
+  manifestReconciliation?: ManifestReconciliationState | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -329,6 +389,10 @@ export class ConversationStore {
       modelLineageStatus: "attached",
       detachedResponseIdSuffix: null,
       authoritativeContinuationContext: null,
+      activeProposalOrigin: null,
+      activeProposalHash: null,
+      activeProposalManifestId: null,
+      activeProposalLifecycle: null,
       pendingToolCalls: [],
       processedToolOutputs: new Map(),
       processedToolOutputBatches: new Map(),
@@ -342,6 +406,7 @@ export class ConversationStore {
       latestConfirmedStore: null,
       shoppingJob: null,
       terminalOutputAcceptance: null,
+      manifestReconciliation: null,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
@@ -588,6 +653,7 @@ export function recordRecipeManifestOutput(
   output: RecipeManifestOutput,
   originatingTurnId: string,
   observedAt = new Date(),
+  normalizedInput: RecipeManifestInput | null = null,
 ): ConversationRecipeManifestState {
   const requiredRequirementIds = output.ingredientRequirements
     .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
@@ -598,30 +664,203 @@ export function recordRecipeManifestOutput(
     existing &&
     existing.originatingTurnId === originatingTurnId &&
     existing.normalizedInputHash === output.normalizedInputHash;
+  const priorManifest = session.recipeManifest ?? null;
   const searchedRequirementIds = sameGeneration ? existing.searchedRequirementIds : [];
   const unresolvedRequirementIds = requiredRequirementIds.filter(
     (requirementId) => !searchedRequirementIds.includes(requirementId),
   );
+  const revisionChangesManifest =
+    priorManifest &&
+    (priorManifest.manifestId !== output.manifestId ||
+      priorManifest.sourceHash !== output.sourceHash ||
+      priorManifest.normalizedInputHash !== output.normalizedInputHash);
+  const reconciliation = !sameGeneration && revisionChangesManifest
+    ? reconcileManifestRevision(session, priorManifest, output)
+    : null;
+  const reconciledSearchedRequirementIds = reconciliation
+    ? uniqueSorted([
+        ...searchedRequirementIds,
+        ...reconciliation.reusedRequirementIds,
+        ...reconciliation.quantityChangedRequirementIds,
+      ])
+    : searchedRequirementIds;
   const state: ConversationRecipeManifestState = {
     manifestId: output.manifestId,
-    manifestGeneration: sameGeneration ? existing.manifestGeneration : (existing?.manifestGeneration ?? 0) + 1,
+    manifestGeneration: sameGeneration
+      ? existing.manifestGeneration
+      : (priorManifest?.manifestGeneration ?? 0) + 1,
     sourceHash: output.sourceHash,
     normalizedInputHash: output.normalizedInputHash,
+    normalizedInput: normalizedInput ?? existing?.normalizedInput ?? null,
     output,
     auditStatus: output.auditStatus,
     createdAt: sameGeneration ? existing.createdAt : observedAt.toISOString(),
     originatingTurnId,
-    searchedRequirementIds,
-    unresolvedRequirementIds,
-    candidateCoverageState: sameGeneration ? existing.candidateCoverageState : {},
+    searchedRequirementIds: reconciledSearchedRequirementIds,
+    unresolvedRequirementIds: reconciliation
+      ? requiredRequirementIds.filter(
+          (requirementId) => !new Set(reconciledSearchedRequirementIds).has(requirementId),
+        )
+      : unresolvedRequirementIds,
+    candidateCoverageState: sameGeneration
+      ? existing.candidateCoverageState
+      : reconciliation?.candidateCoverageState ?? {},
   };
   session.recipeManifest = state;
   if (!sameGeneration) {
     session.catalogResolution = null;
     session.catalogLiveSearchBudget = null;
     session.recipeProposalFinalization = null;
+    session.manifestReconciliation =
+      revisionChangesManifest && priorManifest
+        ? reconciliation?.summary ?? {
+            priorManifestId: priorManifest.manifestId,
+            revisedManifestId: output.manifestId,
+            reusedRequirementIds: [],
+            quantityChangedRequirementIds: [],
+            addedRequirementIds: requiredRequirementIds,
+            removedRequirementIds: [],
+            incompatibleRequirementIds: [],
+            addedRequirementLabels: output.ingredientRequirements
+              .filter((requirement) => requiredRequirementIds.includes(requirement.requirementId))
+              .map((requirement) => requirement.displayName),
+            removedRequirementLabels: [],
+          }
+        : null;
   }
   return state;
+}
+
+function reconcileManifestRevision(
+  session: ConversationSession,
+  prior: ConversationRecipeManifestState,
+  output: RecipeManifestOutput,
+): {
+  candidateCoverageState: Record<string, RecipeCandidateCoverageRecord>;
+  summary: ManifestReconciliationState;
+  reusedRequirementIds: string[];
+  quantityChangedRequirementIds: string[];
+} {
+  const priorRequirementsByKey = new Map(
+    prior.output.ingredientRequirements.map((requirement) => [
+      manifestRequirementSemanticKey(requirement),
+      requirement,
+    ]),
+  );
+  const revisedKeys = new Set<string>();
+  const candidateCoverageState: Record<string, RecipeCandidateCoverageRecord> = {};
+  const reusedRequirementIds: string[] = [];
+  const quantityChangedRequirementIds: string[] = [];
+  const addedRequirementIds: string[] = [];
+  const incompatibleRequirementIds: string[] = [];
+  const nextGeneration = prior.manifestGeneration + 1;
+
+  for (const requirement of output.ingredientRequirements) {
+    const semanticKey = manifestRequirementSemanticKey(requirement);
+    revisedKeys.add(semanticKey);
+    const previousRequirement = priorRequirementsByKey.get(semanticKey);
+    if (!previousRequirement) {
+      addedRequirementIds.push(requirement.requirementId);
+      continue;
+    }
+    const previousCoverage = prior.candidateCoverageState[previousRequirement.requirementId];
+    if (!previousCoverage || previousCoverage.candidateIds.length === 0) {
+      incompatibleRequirementIds.push(requirement.requirementId);
+      continue;
+    }
+    const quantityChanged = stableStringify(previousRequirement.remainingQuantity) !== stableStringify(requirement.remainingQuantity);
+    if (quantityChanged) {
+      quantityChangedRequirementIds.push(requirement.requirementId);
+    } else {
+      reusedRequirementIds.push(requirement.requirementId);
+    }
+    candidateCoverageState[requirement.requirementId] = {
+      ...previousCoverage,
+      manifestId: output.manifestId,
+      manifestGeneration: nextGeneration,
+      requirementId: requirement.requirementId,
+      requestId: requirement.requirementId,
+      selectedCandidateId: previousCoverage.selectedCandidateId,
+      manifestCartCoverage: quantityChanged ? null : previousCoverage.manifestCartCoverage,
+    };
+    relinkRecipeCandidateObservations(session, prior, {
+      previousRequirementId: previousRequirement.requirementId,
+      revisedManifestId: output.manifestId,
+      revisedManifestGeneration: nextGeneration,
+      revisedRequirementId: requirement.requirementId,
+    });
+  }
+
+  const removedRequirementIds = prior.output.ingredientRequirements
+    .filter((requirement) => !revisedKeys.has(manifestRequirementSemanticKey(requirement)))
+    .map((requirement) => requirement.requirementId);
+  const addedRequirementLabels = output.ingredientRequirements
+    .filter((requirement) => addedRequirementIds.includes(requirement.requirementId))
+    .map((requirement) => requirement.displayName);
+  const removedRequirementLabels = prior.output.ingredientRequirements
+    .filter((requirement) => removedRequirementIds.includes(requirement.requirementId))
+    .map((requirement) => requirement.displayName);
+
+  return {
+    candidateCoverageState,
+    summary: {
+      priorManifestId: prior.manifestId,
+      revisedManifestId: output.manifestId,
+      reusedRequirementIds: uniqueSorted(reusedRequirementIds),
+      quantityChangedRequirementIds: uniqueSorted(quantityChangedRequirementIds),
+      addedRequirementIds: uniqueSorted(addedRequirementIds),
+      removedRequirementIds: uniqueSorted(removedRequirementIds),
+      incompatibleRequirementIds: uniqueSorted(incompatibleRequirementIds),
+      addedRequirementLabels: uniqueSorted(addedRequirementLabels),
+      removedRequirementLabels: uniqueSorted(removedRequirementLabels),
+    },
+    reusedRequirementIds: uniqueSorted(reusedRequirementIds),
+    quantityChangedRequirementIds: uniqueSorted(quantityChangedRequirementIds),
+  };
+}
+
+function manifestRequirementSemanticKey(
+  requirement: RecipeManifestOutput["ingredientRequirements"][number],
+): string {
+  return [
+    requirement.ingredientId,
+    requirement.displayName.toLowerCase().replace(/\s+/g, " ").trim(),
+    requirement.form ?? "",
+    requirement.dimension,
+    requirement.required ? "required" : "optional",
+  ].join("::");
+}
+
+function relinkRecipeCandidateObservations(
+  session: ConversationSession,
+  prior: ConversationRecipeManifestState,
+  options: {
+    previousRequirementId: string;
+    revisedManifestId: string;
+    revisedManifestGeneration: number;
+    revisedRequirementId: string;
+  },
+): void {
+  const observations = session.recipeCandidateObservations
+    ? [...session.recipeCandidateObservations.values()]
+    : [];
+  for (const observation of observations) {
+    if (
+      observation.manifestId !== prior.manifestId ||
+      observation.manifestGeneration !== prior.manifestGeneration ||
+      observation.requirementId !== options.previousRequirementId
+    ) {
+      continue;
+    }
+    recordRecipeCandidateObservation(session, {
+      ...observation,
+      manifestId: options.revisedManifestId,
+      manifestGeneration: options.revisedManifestGeneration,
+      requirementId: options.revisedRequirementId,
+      requestId: options.revisedRequirementId,
+      observedAt: observation.observedAt,
+    });
+  }
 }
 
 export function recordCatalogResolutionState(
