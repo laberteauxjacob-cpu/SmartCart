@@ -3,6 +3,14 @@ import type { ShoppingProgressUpdate } from "./conversationLoop.js";
 
 export type TimelineMessageRole = "user" | "assistant" | "status" | "error";
 export type ProposalRevisionStatus = "idle" | "updating" | "replacement_ready" | "update_failed";
+export type MealPlanRevisionStatus =
+  | "idle"
+  | "updating_selections"
+  | "regenerating"
+  | "replacement_ready"
+  | "update_failed"
+  | "approved"
+  | "canceled";
 
 export interface TimelineMessagePayload {
   role: TimelineMessageRole;
@@ -14,6 +22,13 @@ export interface ProposalRevisionPayload {
   message: string | null;
   priorProposalHash: string | null;
   activeProposalHash: string | null;
+}
+
+export interface MealPlanRevisionPayload {
+  status: MealPlanRevisionStatus;
+  message: string | null;
+  priorPlanHash: string | null;
+  activePlanHash: string | null;
 }
 
 export type ProposalTimelineStatus = "active" | "updating" | "superseded" | "update_failed";
@@ -79,6 +94,14 @@ export type TimelineEntry =
       sequence: number;
       createdAt: string;
       updatedAt: string;
+      kind: "meal_plan_revision";
+      payload: MealPlanRevisionPayload;
+    }
+  | {
+      entryId: string;
+      sequence: number;
+      createdAt: string;
+      updatedAt: string;
       kind: "execution_report";
       payload: CartExecutionReport;
     };
@@ -129,6 +152,14 @@ export type TimelineAction =
     }
   | {
       type: "remove_proposal_revision";
+    }
+  | {
+      type: "set_meal_plan_revision";
+      revision: MealPlanRevisionPayload;
+      now: string;
+    }
+  | {
+      type: "remove_meal_plan_revision";
     }
   | {
       type: "remove_proposal";
@@ -188,6 +219,10 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
       return setProposalRevisionEntry(state, action);
     case "remove_proposal_revision":
       return restoreActiveProposal(removeKinds(state, new Set(["proposal_revision"])));
+    case "set_meal_plan_revision":
+      return setMealPlanRevisionEntry(state, action);
+    case "remove_meal_plan_revision":
+      return removeKinds(state, new Set(["meal_plan_revision"]));
     case "remove_proposal":
       return removeKinds(state, new Set(["proposal", "proposal_revision"]));
     case "upsert_execution_report":
@@ -202,7 +237,7 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
     case "remove_execution_report":
       return removeKinds(state, new Set(["execution_report"]));
     case "clear_review_entries":
-      return removeKinds(state, new Set(["progress", "proposal", "proposal_revision", "execution_report", "meal_plan"]));
+      return removeKinds(state, new Set(["progress", "proposal", "proposal_revision", "meal_plan_revision", "execution_report", "meal_plan"]));
     case "hydrate":
       return normalizeTimelineState(action.state);
     case "reset":
@@ -231,6 +266,20 @@ function appendEntry(state: TimelineState, entry: TimelineEntry): TimelineState 
     nextSequence: state.nextSequence + 1,
     entries: [...state.entries, entry],
   };
+}
+
+function setMealPlanRevisionEntry(
+  state: TimelineState,
+  action: Extract<TimelineAction, { type: "set_meal_plan_revision" }>,
+): TimelineState {
+  return upsertSingletonEntry(state, "meal_plan_revision", action.now, {
+    entryId: `meal-plan-revision-${state.nextSequence}`,
+    sequence: state.nextSequence,
+    createdAt: action.now,
+    updatedAt: action.now,
+    kind: "meal_plan_revision",
+    payload: action.revision,
+  });
 }
 
 function setProposalRevisionEntry(

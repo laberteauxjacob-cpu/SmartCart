@@ -1,5 +1,5 @@
-import type { MealPlanDraft, ModelRecipeManifestInput, ToolCall } from "@smartcart/contracts";
-import { MealPlanApprovalResponseSchema } from "@smartcart/contracts";
+import type { MealPlanDraft, ModelMealPlanDraft, ModelRecipeManifestInput, ToolCall } from "@smartcart/contracts";
+import { MealPlanApprovalResponseSchema, RecipeManifestOutputSchema } from "@smartcart/contracts";
 import { SmartCartAgent } from "../apps/server/src/agent/smartCartAgent.js";
 import type { SmartCartConfig } from "../apps/server/src/config.js";
 import type {
@@ -21,18 +21,25 @@ const config: SmartCartConfig = {
 };
 
 class MealPlanClient {
-  public constructor(private readonly draft: MealPlanDraft) {}
+  public readonly messages: string[] = [];
 
-  public async runUserMessage(): Promise<ResponsesStepResult> {
+  public constructor(private readonly draft: ModelMealPlanDraft) {}
+
+  public async runUserMessage(
+    _turnId: string,
+    message: string,
+  ): Promise<ResponsesStepResult> {
+    this.messages.push(message);
+    const version = "version" in this.draft && typeof this.draft.version === "number" ? this.draft.version : 1;
     return {
-      responseId: `resp-meal-plan-${this.draft.version}`,
+      responseId: `resp-meal-plan-${version}`,
       outputItems: [],
       assistantText: "Review this meal plan first.",
       toolCalls: [],
       mealPlanDraft: this.draft,
       cartProposal: null,
-      terminalMealPlanCallId: `call-meal-plan-${this.draft.version}`,
-      terminalMealPlanResponseId: `resp-meal-plan-${this.draft.version}`,
+      terminalMealPlanCallId: `call-meal-plan-${version}`,
+      terminalMealPlanResponseId: `resp-meal-plan-${version}`,
     };
   }
 
@@ -144,6 +151,39 @@ const manifestInput: ModelRecipeManifestInput = {
       },
       required: true,
     },
+    {
+      dishId: "broccoli-pasta",
+      name: "Broccoli Pasta",
+      recipeId: "broccoli-pasta",
+      demand: {
+        mode: "fixed",
+        target: { value: 2, unit: "serving" },
+        roundingPolicy: "none",
+      },
+      required: true,
+    },
+    {
+      dishId: "bean-tacos",
+      name: "Bean Tacos",
+      recipeId: "bean-tacos",
+      demand: {
+        mode: "fixed",
+        target: { value: 2, unit: "serving" },
+        roundingPolicy: "none",
+      },
+      required: true,
+    },
+    {
+      dishId: "vegetable-soup",
+      name: "Vegetable Soup",
+      recipeId: "vegetable-soup",
+      demand: {
+        mode: "fixed",
+        target: { value: 2, unit: "serving" },
+        roundingPolicy: "none",
+      },
+      required: true,
+    },
   ],
   recipes: [
     {
@@ -166,6 +206,66 @@ const manifestInput: ModelRecipeManifestInput = {
       components: [],
       notes: "Benchmark recipe.",
     },
+    {
+      mode: "generated",
+      recipeId: "broccoli-pasta",
+      name: "Broccoli Pasta",
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 2, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId: "custom:vegetables",
+          quantity: { value: 1, unit: "pound" },
+          required: true,
+          displayName: "Vegetables",
+          form: "mixed",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "Benchmark recipe.",
+    },
+    {
+      mode: "generated",
+      recipeId: "bean-tacos",
+      name: "Bean Tacos",
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 2, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId: "custom:beans",
+          quantity: { value: 1, unit: "pound" },
+          required: true,
+          displayName: "Beans",
+          form: "canned",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "Benchmark recipe.",
+    },
+    {
+      mode: "generated",
+      recipeId: "vegetable-soup",
+      name: "Vegetable Soup",
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 2, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId: "custom:vegetables",
+          quantity: { value: 1, unit: "pound" },
+          required: true,
+          displayName: "Vegetables",
+          form: "mixed",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "Benchmark recipe.",
+    },
   ],
   pantryInventory: [],
   customIngredients: [
@@ -181,6 +281,34 @@ const manifestInput: ModelRecipeManifestInput = {
       preferredSearchQuery: "boneless skinless chicken breast",
       shoppingUnit: "pound",
       packagePreference: "family pack",
+      ambiguousMergeOf: [],
+    },
+    {
+      ingredientId: "custom:vegetables",
+      displayName: "Vegetables",
+      aliases: ["vegetables"],
+      dimension: "mass",
+      form: "mixed",
+      preparation: null,
+      substitutionGroup: null,
+      densityReference: null,
+      preferredSearchQuery: "mixed vegetables",
+      shoppingUnit: "pound",
+      packagePreference: "bag",
+      ambiguousMergeOf: [],
+    },
+    {
+      ingredientId: "custom:beans",
+      displayName: "Beans",
+      aliases: ["beans"],
+      dimension: "mass",
+      form: "canned",
+      preparation: null,
+      substitutionGroup: null,
+      densityReference: null,
+      preferredSearchQuery: "canned beans",
+      shoppingUnit: "pound",
+      packagePreference: "can",
       ambiguousMergeOf: [],
     },
   ],
@@ -234,6 +362,20 @@ const initial = await initialAgent.chat({
   message: "Plan dinners for this week.",
   toolOutputs: [],
 });
+const initialDraft = initial.mealPlanDraft!;
+const initialHash = String(initial.diagnostics?.mealPlanHash);
+const selected = initialAgent.updateMealPlanSelections({
+  conversationId: initial.conversationId,
+  planId: initialDraft.planId,
+  version: initialDraft.version,
+  currentPlanHash: initialHash,
+  selections: [
+    { mealId: "lemon-chicken", selectionStatus: "keep" },
+    { mealId: "pasta-night", selectionStatus: "replace" },
+    { mealId: "fish-tacos", selectionStatus: "replace" },
+    { mealId: "vegetable-soup", selectionStatus: "keep" },
+  ],
+});
 
 const revisionAgent = new SmartCartAgent(config, {
   conversationStore: store,
@@ -249,8 +391,8 @@ const revisedHash = String(revised.diagnostics?.mealPlanHash);
 const approval = MealPlanApprovalResponseSchema.parse(
   revisionAgent.approveMealPlan({
     conversationId: revised.conversationId,
-    planId: revisedMealPlan.planId,
-    version: revisedMealPlan.version,
+    planId: revised.mealPlanDraft!.planId,
+    version: revised.mealPlanDraft!.version,
     planHash: revisedHash,
   }),
 );
@@ -264,6 +406,11 @@ const afterApproval = await approvedAgent.chat({
   message: "Build the shopping proposal from the approved meals.",
   toolOutputs: [],
 });
+const manifestOutput = RecipeManifestOutputSchema.parse(
+  manifestClient.acceptedOutputs[0]?.[0]?.output,
+);
+const manifestMealIds = manifestOutput.dishTargets.map((target) => target.dishId).sort();
+const approvedMealIds = [...approval.approvedMealIds].sort();
 
 console.log(
   JSON.stringify(
@@ -271,11 +418,26 @@ console.log(
       benchmark: "meal-plan-approval",
       planDraftGenerated: initial.status === "meal_plan_ready",
       initialMealCount: initial.mealPlanDraft?.meals.length ?? 0,
+      serverOwnedPlanId: initial.mealPlanDraft?.planId ?? null,
+      modelLifecycleIgnored:
+        initial.mealPlanDraft?.planId !== initialMealPlan.planId &&
+        initial.mealPlanDraft?.version === 1,
+      selectionSyncSucceeded: selected.planHash !== initialHash,
       rejectedMealIds: ["pasta-night", "fish-tacos"],
       rejectedMealCount: 2,
       regeneratedMealIds: ["broccoli-pasta", "bean-tacos"],
       regeneratedMealCount: 2,
       keptMealIds: ["lemon-chicken", "vegetable-soup"],
+      revisionContextIncludedCurrentDraft:
+        revisedClient.messages[0]?.includes("Current meal-plan JSON") === true &&
+        revisedClient.messages[0]?.includes("pasta-night") === true &&
+        revisedClient.messages[0]?.includes("replaceMealIds") === true,
+      keptMealsUnchanged:
+        JSON.stringify(revised.mealPlanDraft?.meals.find((meal) => meal.mealId === "lemon-chicken")) ===
+          JSON.stringify(initialDraft.meals.find((meal) => meal.mealId === "lemon-chicken")) &&
+        JSON.stringify(revised.mealPlanDraft?.meals.find((meal) => meal.mealId === "vegetable-soup")) ===
+          JSON.stringify(initialDraft.meals.find((meal) => meal.mealId === "vegetable-soup")),
+      versionIncremented: revised.mealPlanDraft?.version === initialDraft.version + 1,
       noWalmartWorkBeforeApproval:
         initial.toolCalls.length === 0 &&
         revised.toolCalls.length === 0 &&
@@ -283,6 +445,9 @@ console.log(
         revised.diagnostics?.WalmartWorkStartedBeforeMealApproval === false,
       planApproved: approval.status === "approved",
       approvedMealIds: approval.approvedMealIds,
+      manifestMealIds,
+      manifestMealIdsEqualApprovedMealIds:
+        JSON.stringify(manifestMealIds) === JSON.stringify(approvedMealIds),
       manifestCalculatedAfterApproval:
         afterApproval.status === "completed" && manifestClient.acceptedOutputs.length === 1,
       catalogResolutionBeginsOnlyAfterApproval:

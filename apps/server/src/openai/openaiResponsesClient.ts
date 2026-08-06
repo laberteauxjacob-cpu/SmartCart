@@ -1,6 +1,6 @@
 import type {
   ChatResponse,
-  MealPlanDraft,
+  ModelMealPlanDraft,
   ModelCartProposal,
   SmartCartErrorCode,
   SmartCartToolName,
@@ -8,7 +8,7 @@ import type {
 } from "@smartcart/contracts";
 import {
   getToolInputSchema,
-  MealPlanDraftSchema,
+  ModelMealPlanDraftSchema,
   ModelCartProposalSchema,
   SmartCartToolNameSchema,
   ToolCallSchema
@@ -28,7 +28,7 @@ export interface ResponsesStepResult {
   outputItems: unknown[];
   assistantText: string | null;
   toolCalls: ToolCall[];
-  mealPlanDraft?: MealPlanDraft | null;
+  mealPlanDraft?: ModelMealPlanDraft | null;
   cartProposal: ModelCartProposal | null;
   terminalMealPlanCallId?: string | null;
   terminalMealPlanResponseId?: string | null;
@@ -129,7 +129,7 @@ export class OpenAiResponsesClient {
 
   private parseResponse(response: any, turnId: string): ResponsesStepResult {
     const toolCalls: ToolCall[] = [];
-    let mealPlanDraft: MealPlanDraft | null = null;
+    let mealPlanDraft: ModelMealPlanDraft | null = null;
     let cartProposal: ModelCartProposal | null = null;
     let terminalMealPlanCallId: string | null = null;
     let terminalProposalCallId: string | null = null;
@@ -180,7 +180,7 @@ export class OpenAiResponsesClient {
         if (typeof item.call_id !== "string" || !item.call_id) {
           throw new Error("OpenAI function_call for present_meal_plan did not include call_id.");
         }
-        mealPlanDraft = MealPlanDraftSchema.parse(args);
+        mealPlanDraft = ModelMealPlanDraftSchema.parse(args);
         terminalMealPlanCallId = item.call_id;
         continue;
       }

@@ -5,6 +5,7 @@ import {
   createTimelineState,
   selectTimelineEntries,
   timelineReducer,
+  type TimelineEntry,
   type TimelineState,
 } from "./timeline.js";
 import { parseStoredTimelineEnvelope, serializeTimelineState } from "./timelineStorage.js";
@@ -341,6 +342,36 @@ describe("timelineReducer", () => {
     expect(entries[0]?.kind === "meal_plan" ? entries[0].supersededByPlanHash : null).toBe("plan-new");
     expect(entries[1]?.kind === "meal_plan" ? entries[1].status : null).toBe("approved");
     expect(entries[1]?.kind === "meal_plan" ? entries[1].payload.status : null).toBe("approved");
+  });
+
+  it("persists meal-plan revision state through storage", () => {
+    let state = createTimelineState();
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: mealPlan(1, "Original dinners"),
+      planHash: "plan-old",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "set_meal_plan_revision",
+      revision: {
+        status: "regenerating",
+        message: "Regenerating selected meals...",
+        priorPlanHash: "plan-old",
+        activePlanHash: "plan-old",
+      },
+      now: at(2),
+    });
+
+    const stored = serializeTimelineState("conversation-1", state, at(3));
+    const restored = parseStoredTimelineEnvelope(stored, "conversation-1");
+    const entries = selectTimelineEntries(restored ?? createTimelineState());
+
+    const revision = entries.find(
+      (entry): entry is Extract<TimelineEntry, { kind: "meal_plan_revision" }> =>
+        entry.kind === "meal_plan_revision",
+    );
+    expect(revision?.payload.status).toBe("regenerating");
   });
 
   it("removes proposal revision state when the proposal is cleared", () => {

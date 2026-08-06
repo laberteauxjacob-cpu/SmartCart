@@ -1,4 +1,4 @@
-import type { MealPlanDraft, ModelRecipeManifestInput } from "@smartcart/contracts";
+import type { MealPlanDraft, ModelMealPlanDraft, ModelRecipeManifestInput } from "@smartcart/contracts";
 import {
   getToolInputSchema,
   MealPlanApprovalResponseSchema,
@@ -86,6 +86,33 @@ const mealPlanDraft: MealPlanDraft = {
   updatedAt: "2026-08-06T00:00:00.000Z",
 };
 
+const revisedMealPlanDraft: MealPlanDraft = {
+  ...mealPlanDraft,
+  planId: "model-reused-plan-id",
+  version: 99,
+  title: "Weeknight Dinner Plan",
+  summary: "A compact plan with the kept chicken dinner and a new vegetarian bowl.",
+  servingContext: mealPlanDraft.servingContext,
+  constraintsSummary: mealPlanDraft.constraintsSummary,
+  status: "approved",
+  meals: [
+    mealPlanDraft.meals[0]!,
+    {
+      ...mealPlanDraft.meals[1]!,
+      mealId: "vegetarian-rice-bowl",
+      title: "Vegetarian Rice Bowl",
+      shortDescription: "A vegetable-forward rice bowl with beans and quick toppings.",
+      keyIngredients: ["rice", "beans", "vegetables"],
+      whyItFits: "It keeps the lighter vegetarian slot while changing the flavor profile.",
+      selectionStatus: "keep",
+      imageAltText: "Placeholder for vegetarian rice bowl",
+      visualDescription: "A colorful rice bowl placeholder.",
+    },
+  ],
+  createdAt: "2099-01-01T00:00:00.000Z",
+  updatedAt: "2099-01-01T00:00:00.000Z",
+};
+
 const simpleManifestInput: ModelRecipeManifestInput = {
   planningMetadata: {
     planId: "weeknight-plan",
@@ -155,7 +182,24 @@ const simpleManifestInput: ModelRecipeManifestInput = {
   ],
 };
 
+const mismatchedManifestInput: ModelRecipeManifestInput = {
+  ...simpleManifestInput,
+  planningMetadata: {
+    ...simpleManifestInput.planningMetadata,
+    planId: "mismatched-plan",
+  },
+  dishes: [
+    {
+      ...simpleManifestInput.dishes[0]!,
+      dishId: "unapproved-dinner",
+      name: "Unapproved Dinner",
+    },
+  ],
+};
+
 class MealPlanOnlyClient {
+  public readonly messages: string[] = [];
+
   public async runUserMessage(): Promise<ResponsesStepResult> {
     return {
       responseId: "resp-meal-plan",
@@ -225,6 +269,50 @@ class ApprovedManifestClient {
   }
 }
 
+class MealPlanRevisionClient {
+  public readonly messages: string[] = [];
+
+  public constructor(private readonly draft: ModelMealPlanDraft = revisedMealPlanDraft) {}
+
+  public async runUserMessage(
+    _turnId: string,
+    message: string,
+  ): Promise<ResponsesStepResult> {
+    this.messages.push(message);
+    return {
+      responseId: "resp-revised-meal-plan",
+      outputItems: [],
+      assistantText: "I regenerated the selected meals.",
+      toolCalls: [],
+      mealPlanDraft: this.draft,
+      cartProposal: null,
+      terminalMealPlanCallId: "call-revised-meal-plan",
+      terminalMealPlanResponseId: "resp-revised-meal-plan",
+    };
+  }
+
+  public async runToolOutputs(): Promise<ResponsesStepResult> {
+    throw new Error("No tools should run during meal-plan regeneration.");
+  }
+}
+
+class MismatchedManifestClient extends ApprovedManifestClient {
+  public async runUserMessage(
+    turnId: string,
+    _message: string,
+    previousResponseId: string | null,
+  ): Promise<ResponsesStepResult> {
+    this.previousResponseIds.push(previousResponseId);
+    return {
+      responseId: "resp-mismatched-manifest",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [manifestToolCall(turnId, mismatchedManifestInput)],
+      cartProposal: null,
+    };
+  }
+}
+
 class DirectShoppingClient {
   public async runUserMessage(turnId: string): Promise<ResponsesStepResult> {
     return {
@@ -258,10 +346,14 @@ class DirectShoppingClient {
 describe("meal-plan approval workflow", () => {
   it("exposes present_meal_plan in contracts and OpenAI tool definitions", () => {
     expect(SmartCartToolNameSchema.parse("present_meal_plan")).toBe("present_meal_plan");
-    expect((getToolInputSchema("present_meal_plan").parse(mealPlanDraft) as MealPlanDraft).planId).toBe(
-      "weeknight-plan",
-    );
-    expect(smartCartToolDefinitions.some((tool) => tool.name === "present_meal_plan")).toBe(true);
+    const parsed = getToolInputSchema("present_meal_plan").parse(mealPlanDraft) as ModelMealPlanDraft;
+    expect(parsed).not.toHaveProperty("planId");
+    expect(parsed.meals[0]?.selectionStatus).toBe("keep");
+    const tool = smartCartToolDefinitions.find((definition) => definition.name === "present_meal_plan");
+    expect(tool).toBeTruthy();
+    expect(tool?.parameters.properties).not.toHaveProperty("planId");
+    expect(tool?.parameters.properties).not.toHaveProperty("version");
+    expect(tool?.parameters.properties).not.toHaveProperty("status");
     expect(SMARTCART_SYSTEM_PROMPT).toContain("call present_meal_plan");
   });
 
@@ -280,6 +372,125 @@ describe("meal-plan approval workflow", () => {
     expect(response.toolCalls).toHaveLength(0);
     expect(response.cartProposal).toBeNull();
     expect(response.diagnostics?.WalmartWorkStartedBeforeMealApproval).toBe(false);
+  });
+
+  it("synchronizes Keep/Replace/Remove selections server-side and makes the old hash stale", async () => {
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const response = await agent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = response.mealPlanDraft!;
+    const originalHash = String(response.diagnostics?.mealPlanHash);
+
+    const updated = agent.updateMealPlanSelections({
+      conversationId: response.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: originalHash,
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "replace" },
+      ],
+    });
+
+    expect(updated.status).toBe("revising");
+    expect(updated.planHash).not.toBe(originalHash);
+    expect(updated.mealPlanDraft.meals.map((meal) => meal.selectionStatus)).toEqual([
+      "keep",
+      "replace",
+    ]);
+    expect(() =>
+      agent.approveMealPlan({
+        conversationId: response.conversationId,
+        planId: draft.planId,
+        version: draft.version,
+        planHash: originalHash,
+      }),
+    ).toThrow(/stale/i);
+    expect(() =>
+      agent.updateMealPlanSelections({
+        conversationId: response.conversationId,
+        planId: draft.planId,
+        version: draft.version,
+        currentPlanHash: updated.planHash,
+        selections: [
+          { mealId: "chicken-rice", selectionStatus: "keep" },
+          { mealId: "unknown-meal", selectionStatus: "remove" },
+        ],
+      }),
+    ).toThrow(/unknown/i);
+    expect(() =>
+      agent.approveMealPlan({
+        conversationId: response.conversationId,
+        planId: draft.planId,
+        version: draft.version,
+        planHash: updated.planHash,
+      }),
+    ).toThrow(/Replace/i);
+  });
+
+  it("excludes removed meals from approval and rejects all-removed plans", async () => {
+    const store = new ConversationStore();
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const response = await agent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = response.mealPlanDraft!;
+    const originalHash = String(response.diagnostics?.mealPlanHash);
+    const oneKept = agent.updateMealPlanSelections({
+      conversationId: response.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: originalHash,
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "remove" },
+      ],
+    });
+
+    const approval = MealPlanApprovalResponseSchema.parse(
+      agent.approveMealPlan({
+        conversationId: response.conversationId,
+        planId: draft.planId,
+        version: draft.version,
+        planHash: oneKept.planHash,
+      }),
+    );
+    expect(approval.approvedMealIds).toEqual(["chicken-rice"]);
+
+    const secondAgent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const secondResponse = await secondAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const secondDraft = secondResponse.mealPlanDraft!;
+    const allRemoved = secondAgent.updateMealPlanSelections({
+      conversationId: secondResponse.conversationId,
+      planId: secondDraft.planId,
+      version: secondDraft.version,
+      currentPlanHash: String(secondResponse.diagnostics?.mealPlanHash),
+      selections: secondDraft.meals.map((meal) => ({
+        mealId: meal.mealId,
+        selectionStatus: "remove",
+      })),
+    });
+    expect(() =>
+      secondAgent.approveMealPlan({
+        conversationId: secondResponse.conversationId,
+        planId: secondDraft.planId,
+        version: secondDraft.version,
+        planHash: allRemoved.planHash,
+      }),
+    ).toThrow(/at least one meal|Keep/i);
   });
 
   it("blocks recipe manifest calculation until the meal plan is approved", async () => {
@@ -309,16 +520,28 @@ describe("meal-plan approval workflow", () => {
       toolOutputs: [],
     });
     const planHash = String(mealPlanResponse.diagnostics?.mealPlanHash);
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const edited = firstAgent.updateMealPlanSelections({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: planHash,
+      selections: draft.meals.map((meal) => ({
+        mealId: meal.mealId,
+        selectionStatus: meal.mealId === "vegetarian-pasta" ? "remove" : "keep",
+      })),
+    });
 
     const approval = MealPlanApprovalResponseSchema.parse(
       firstAgent.approveMealPlan({
         conversationId: mealPlanResponse.conversationId,
-        planId: mealPlanDraft.planId,
-        version: mealPlanDraft.version,
-        planHash,
+        planId: edited.mealPlanDraft.planId,
+        version: edited.mealPlanDraft.version,
+        planHash: edited.planHash,
       }),
     );
     expect(approval.status).toBe("approved");
+    expect(approval.approvedMealIds).toEqual(["chicken-rice"]);
 
     const approvedClient = new ApprovedManifestClient();
     const agentWithApprovedClient = new SmartCartAgent(testConfig, {
@@ -334,6 +557,110 @@ describe("meal-plan approval workflow", () => {
     expect(final.status).toBe("completed");
     expect(approvedClient.outputs).toHaveLength(1);
     expect(approvedClient.previousResponseIds).toEqual([null]);
+  });
+
+  it("regenerates selected meals transactionally with authoritative draft context", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const initial = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = initial.mealPlanDraft!;
+    const selected = firstAgent.updateMealPlanSelections({
+      conversationId: initial.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: String(initial.diagnostics?.mealPlanHash),
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "replace" },
+      ],
+    });
+    const revisionClient = new MealPlanRevisionClient();
+    const revisionAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => revisionClient,
+    });
+
+    const revised = await revisionAgent.chat({
+      conversationId: initial.conversationId,
+      message: "Regenerate the selected meals.",
+      toolOutputs: [],
+    });
+
+    expect(revised.status).toBe("meal_plan_ready");
+    expect(revisionClient.messages[0]).toContain("Current meal-plan JSON");
+    expect(revisionClient.messages[0]).toContain("vegetarian-pasta");
+    expect(revisionClient.messages[0]).toContain("replaceMealIds");
+    expect(revised.mealPlanDraft?.version).toBe(draft.version + 1);
+    expect(revised.mealPlanDraft?.planId).toBe(draft.planId);
+    expect(revised.mealPlanDraft?.createdAt).not.toBe("2099-01-01T00:00:00.000Z");
+    expect(revised.mealPlanDraft?.meals.map((meal) => meal.mealId)).toEqual([
+      "chicken-rice",
+      "vegetarian-rice-bowl",
+    ]);
+    expect(revised.mealPlanDraft?.meals[0]).toMatchObject(draft.meals[0]!);
+    expect(revised.diagnostics?.mealPlanHash).not.toBe(selected.planHash);
+  });
+
+  it("rejects invalid model revisions and preserves the previous meal plan", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const initial = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = initial.mealPlanDraft!;
+    const selected = firstAgent.updateMealPlanSelections({
+      conversationId: initial.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: String(initial.diagnostics?.mealPlanHash),
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "replace" },
+      ],
+    });
+    const invalidDraft: MealPlanDraft = {
+      ...revisedMealPlanDraft,
+      meals: [
+        {
+          ...revisedMealPlanDraft.meals[0]!,
+          title: "Changed Kept Chicken",
+        },
+        revisedMealPlanDraft.meals[1]!,
+      ],
+    };
+    const revisionAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanRevisionClient(invalidDraft),
+    });
+
+    const response = await revisionAgent.chat({
+      conversationId: initial.conversationId,
+      message: "Regenerate the selected meals.",
+      toolOutputs: [],
+    });
+    const report = revisionAgent.createSessionReport({
+      conversationId: initial.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(response.status).toBe("error");
+    expect(response.error).toContain("previous meal plan was kept");
+    expect(report.json.activeMealPlanHashSuffix).toBe(selected.planHash.slice(-8));
+    expect(report.json.mealPlanRevisionStatus).toBe("update_failed");
+    expect(report.json.currentMealPlanVersion).toBe(draft.version);
   });
 
   it("creates an internally approved plan when exact meals explicitly skip review", async () => {
@@ -358,6 +685,7 @@ describe("meal-plan approval workflow", () => {
     expect(report.json.mealPlanApproved).toBe(true);
     expect(report.json.proposedMealCount).toBe(1);
     expect(report.json.WalmartWorkStartedBeforeMealApproval).toBe(false);
+    expect(report.json.approvedMealIds).toEqual(["user-supplied-meals"]);
   });
 
   it("does not force meal-plan review for direct grocery requests", async () => {
@@ -366,6 +694,97 @@ describe("meal-plan approval workflow", () => {
     });
 
     const response = await agent.chat({
+      message: "Add bread and eggs to my cart.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("requires_tools");
+    expect(response.toolCalls[0]?.toolName).toBe("get_walmart_context");
+  });
+
+  it("blocks calculate_recipe_manifest without approval even when wording misses intent classification", async () => {
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => new PrematureManifestClient(),
+    });
+
+    const response = await agent.chat({
+      message: "Food ideas please.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("error");
+    expect(response.errorCode).toBe("INVALID_REQUEST");
+    expect(response.diagnostics?.blockedToolName).toBe("calculate_recipe_manifest");
+  });
+
+  it("rejects recipe manifests containing unapproved meal IDs", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const mealPlanResponse = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const edited = firstAgent.updateMealPlanSelections({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "remove" },
+      ],
+    });
+    firstAgent.approveMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: edited.planHash,
+    });
+
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MismatchedManifestClient(),
+    });
+    const response = await agent.chat({
+      conversationId: mealPlanResponse.conversationId,
+      message: "Build the proposal from the approved meals.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("error");
+    expect(response.errorCode).toBe("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
+    expect(response.diagnostics?.manifestApprovalError).toBe("MANIFEST_MEAL_ID_MISMATCH");
+  });
+
+  it("canceling a meal plan clears the gate and permits later direct shopping", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const mealPlanResponse = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const canceled = firstAgent.cancelMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+    });
+    expect(canceled.status).toBe("superseded");
+
+    const directAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new DirectShoppingClient(),
+    });
+    const response = await directAgent.chat({
+      conversationId: mealPlanResponse.conversationId,
       message: "Add bread and eggs to my cart.",
       toolOutputs: [],
     });
@@ -431,6 +850,24 @@ describe("meal-plan approval workflow", () => {
       regeneratedMealCount: 1,
       mealPlanApproved: true,
       approvalHashSuffix: "abc123",
+      activeMealPlanHashSuffix: "def456",
+      mealPlanRevisionStatus: "replacement_ready",
+      priorMealPlanVersion: 1,
+      currentMealPlanVersion: 2,
+      selectedKeepMealIds: ["chicken-rice"],
+      selectedReplaceMealIds: ["vegetarian-pasta"],
+      selectedRemoveMealIds: ["fish-tacos"],
+      mealSelectionSyncSucceeded: true,
+      mealPlanRevisionAttempted: true,
+      mealPlanRevisionSucceeded: true,
+      preservedMealCount: 1,
+      replacedMealCount: 1,
+      removedMealCount: 1,
+      mealPlanCanceled: false,
+      approvalBlockedReason: null,
+      approvedMealIds: ["chicken-rice", "vegetarian-rice-bowl"],
+      manifestMealIds: ["chicken-rice", "vegetarian-rice-bowl"],
+      approvedMealsMatchManifest: true,
       WalmartWorkStartedBeforeMealApproval: false,
       zeroWriteActions: true,
       checkoutInvoked: false,
@@ -441,6 +878,10 @@ describe("meal-plan approval workflow", () => {
     expect(report.json.reusedRequirementCount).toBe(5);
     expect(report.json.addedRequirementLabels).toEqual(["Fresh broccoli"]);
     expect(report.json.removedRequirementLabels).toEqual(["Fresh green beans"]);
+    expect(report.json.mealPlanRevisionStatus).toBe("replacement_ready");
+    expect(report.json.replacedMealCount).toBe(1);
+    expect(report.json.removedMealCount).toBe(1);
+    expect(report.json.approvedMealsMatchManifest).toBe(true);
     expect(report.json.browserBroadSearchAttempts).toBe(1);
     expect(report.json.WalmartWorkStartedBeforeMealApproval).toBe(false);
     expect(report.readableSummary).toContain("manifest revision manifest-before -> manifest-after");
@@ -455,11 +896,14 @@ const buildIdentity = {
   buildMode: "test",
 };
 
-function manifestToolCall(turnId: string): ToolCall {
+function manifestToolCall(
+  turnId: string,
+  input: ModelRecipeManifestInput = simpleManifestInput,
+): ToolCall {
   return {
     callId: "call-manifest",
     toolName: "calculate_recipe_manifest",
-    arguments: simpleManifestInput as unknown as Record<string, unknown>,
+    arguments: input as unknown as Record<string, unknown>,
     turnId,
     openAIResponseId: "resp-manifest",
   };

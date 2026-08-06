@@ -684,6 +684,25 @@ button:disabled {
   color: #1f6a43;
 }
 
+.meal-plan-revision {
+  padding: 9px 14px;
+  border: 1px solid #e5dfd6;
+  background: #eef6ff;
+  color: #20527c;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.meal-plan-revision.update_failed {
+  background: #fff1ed;
+  color: #9f2c18;
+}
+
+.meal-plan-revision.replacement_ready {
+  background: #f2fbf6;
+  color: #1f6a43;
+}
+
 .proposal-header,
 .report-header {
   display: flex;

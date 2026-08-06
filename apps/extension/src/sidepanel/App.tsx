@@ -5,8 +5,10 @@ import type {
   CartProposalAlternative,
   CartProposalItem,
   ChatResponse,
+  MealPlanCancelResponse,
   MealPlanDraft,
   MealPlanItem,
+  MealPlanSelectionUpdateResponse,
   StoreVerificationResult,
   ToolCall,
   ToolOutput,
@@ -57,6 +59,7 @@ import {
   selectTimelineEntries,
   timelineReducer,
   type TimelineMessageRole,
+  type MealPlanRevisionPayload,
   type ProposalRevisionPayload,
   type TimelineEntry,
   type TimelineState,
@@ -225,6 +228,13 @@ export function App() {
     priorProposalHash: null,
     activeProposalHash: null,
   });
+  const [mealPlanRevision, setMealPlanRevision] = useState<MealPlanRevisionPayload>({
+    status: "idle",
+    message: null,
+    priorPlanHash: null,
+    activePlanHash: null,
+  });
+  const [mealPlanSelectionPending, setMealPlanSelectionPending] = useState(false);
   const [timelineConversationId, setTimelineConversationId] = useState<string | null>(null);
   const [timelinePersistenceReady, setTimelinePersistenceReady] = useState(false);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
@@ -254,6 +264,12 @@ export function App() {
     message: null,
     priorProposalHash: null,
     activeProposalHash: null,
+  });
+  const mealPlanRevisionRef = useRef<MealPlanRevisionPayload>({
+    status: "idle",
+    message: null,
+    priorPlanHash: null,
+    activePlanHash: null,
   });
   const executionReportRef = useRef<CartExecutionReport | null>(null);
   const shoppingProgressRef = useRef<ShoppingProgressUpdate | null>(null);
@@ -459,6 +475,7 @@ export function App() {
     const restoredProposal = latestTimelinePayload(nextTimeline, "proposal");
     const restoredMealPlan = latestTimelinePayload(nextTimeline, "meal_plan");
     const restoredProposalRevision = latestTimelinePayload(nextTimeline, "proposal_revision");
+    const restoredMealPlanRevision = latestTimelinePayload(nextTimeline, "meal_plan_revision");
     const restoredExecutionReport = latestTimelinePayload(nextTimeline, "execution_report");
     const restoredActiveProposalEntry = selectTimelineEntries(nextTimeline)
       .filter((entry) => entry.kind === "proposal" && entry.status === "active")
@@ -479,11 +496,18 @@ export function App() {
       priorProposalHash: null,
       activeProposalHash: null,
     };
+    mealPlanRevisionRef.current = restoredMealPlanRevision ?? {
+      status: "idle",
+      message: null,
+      priorPlanHash: null,
+      activePlanHash: null,
+    };
     executionReportRef.current = restoredExecutionReport;
     setShoppingProgress(restoredProgress);
     setProposal(restoredProposal);
     setMealPlanDraft(restoredMealPlan);
     setProposalRevision(proposalRevisionRef.current);
+    setMealPlanRevision(mealPlanRevisionRef.current);
     setExecutionReport(restoredExecutionReport);
     setApprovedPlan(null);
   }
@@ -572,6 +596,14 @@ export function App() {
       planHash,
       now: nowIso(),
     });
+    if (mealPlanRevisionRef.current.status === "regenerating") {
+      commitMealPlanRevision({
+        status: "replacement_ready",
+        message: null,
+        priorPlanHash: mealPlanRevisionRef.current.priorPlanHash,
+        activePlanHash: planHash,
+      });
+    }
   }
 
   function commitProposalRevision(revision: ProposalRevisionPayload) {
@@ -581,6 +613,16 @@ export function App() {
       dispatchTimeline({ type: "remove_proposal_revision" });
     } else {
       dispatchTimeline({ type: "set_proposal_revision", revision, now: nowIso() });
+    }
+  }
+
+  function commitMealPlanRevision(revision: MealPlanRevisionPayload) {
+    mealPlanRevisionRef.current = revision;
+    setMealPlanRevision(revision);
+    if (revision.status === "idle") {
+      dispatchTimeline({ type: "remove_meal_plan_revision" });
+    } else {
+      dispatchTimeline({ type: "set_meal_plan_revision", revision, now: nowIso() });
     }
   }
 
@@ -605,6 +647,12 @@ export function App() {
       priorProposalHash: null,
       activeProposalHash: null,
     };
+    mealPlanRevisionRef.current = {
+      status: "idle",
+      message: null,
+      priorPlanHash: null,
+      activePlanHash: null,
+    };
     executionReportRef.current = null;
     shoppingProgressRef.current = null;
     mealPlanDraftRef.current = null;
@@ -612,6 +660,7 @@ export function App() {
     setProposal(null);
     setMealPlanDraft(null);
     setProposalRevision(proposalRevisionRef.current);
+    setMealPlanRevision(mealPlanRevisionRef.current);
     setApprovedPlan(null);
     setExecutionReport(null);
     setShoppingProgress(null);
@@ -681,6 +730,18 @@ export function App() {
         message: "Updating proposal...",
         priorProposalHash: activeProposalHashRef.current,
         activeProposalHash: activeProposalHashRef.current,
+      });
+    } else if (
+      mealPlanDraftRef.current &&
+      activeMealPlanHashRef.current &&
+      mealPlanDraftRef.current.status !== "approved" &&
+      mealPlanDraftRef.current.status !== "superseded"
+    ) {
+      commitMealPlanRevision({
+        status: "regenerating",
+        message: "Regenerating selected meals...",
+        priorPlanHash: activeMealPlanHashRef.current,
+        activePlanHash: activeMealPlanHashRef.current,
       });
     } else {
       clearReviewTimeline();
@@ -890,6 +951,9 @@ export function App() {
         onError: (message) => {
           conversationLoopError = true;
           const preservingProposal = proposalRevisionRef.current.status === "updating" && Boolean(proposalRef.current);
+          const preservingMealPlan =
+            mealPlanRevisionRef.current.status === "regenerating" &&
+            Boolean(mealPlanDraftRef.current);
           if (preservingProposal) {
             commitProposalRevision({
               ...proposalRevisionRef.current,
@@ -897,7 +961,21 @@ export function App() {
               message: PROPOSAL_UPDATE_FAILED_MESSAGE,
             });
           }
-          appendMessage("error", preservingProposal ? PROPOSAL_UPDATE_FAILED_MESSAGE : message);
+          if (preservingMealPlan) {
+            commitMealPlanRevision({
+              ...mealPlanRevisionRef.current,
+              status: "update_failed",
+              message: "SmartCart couldn't regenerate those meals, so your previous meal plan was kept.",
+            });
+          }
+          appendMessage(
+            "error",
+            preservingProposal
+              ? PROPOSAL_UPDATE_FAILED_MESSAGE
+              : preservingMealPlan
+                ? "SmartCart couldn't regenerate those meals, so your previous meal plan was kept."
+                : message,
+          );
         },
       });
       if (
@@ -912,6 +990,18 @@ export function App() {
           message: PROPOSAL_UPDATE_FAILED_MESSAGE,
         });
         appendMessage("error", PROPOSAL_UPDATE_FAILED_MESSAGE);
+      }
+      if (
+        !conversationLoopError &&
+        mealPlanRevisionRef.current.status === "regenerating" &&
+        Boolean(mealPlanDraftRef.current)
+      ) {
+        commitMealPlanRevision({
+          ...mealPlanRevisionRef.current,
+          status: "update_failed",
+          message: "SmartCart couldn't regenerate those meals, so your previous meal plan was kept.",
+        });
+        appendMessage("error", "SmartCart couldn't regenerate those meals, so your previous meal plan was kept.");
       }
       if (!conversationLoopError && batchDelivery) {
         await acknowledgeBatchDelivery(
@@ -1094,28 +1184,62 @@ export function App() {
     });
   }
 
-  function updateMealSelection(mealId: string, selectionStatus: MealPlanItem["selectionStatus"]) {
+  async function updateMealSelection(mealId: string, selectionStatus: MealPlanItem["selectionStatus"]) {
     const current = mealPlanDraftRef.current;
-    if (!current) {
+    const planHash = activeMealPlanHashRef.current;
+    const conversationId = conversationIdRef.current;
+    if (!current || !planHash || !conversationId || busyRef.current || mealPlanSelectionPending) {
       return;
     }
-    const next: MealPlanDraft = {
-      ...current,
-      status: current.status === "approved" ? "approved" : "revising",
-      updatedAt: nowIso(),
-      meals: current.meals.map((meal) =>
-        meal.mealId === mealId ? { ...meal, selectionStatus } : meal,
-      ),
-    };
-    mealPlanDraftRef.current = next;
-    setMealPlanDraft(next);
-    if (activeMealPlanHashRef.current) {
+    setMealPlanSelectionPending(true);
+    commitMealPlanRevision({
+      status: "updating_selections",
+      message: "Saving meal selections...",
+      priorPlanHash: planHash,
+      activePlanHash: planHash,
+    });
+    try {
+      const response = await postJson<MealPlanSelectionUpdateResponse>(
+        "/api/meal-plans/selections",
+        {
+          conversationId,
+          planId: current.planId,
+          version: current.version,
+          currentPlanHash: planHash,
+          selections: current.meals.map((meal) => ({
+            mealId: meal.mealId,
+            selectionStatus: meal.mealId === mealId ? selectionStatus : meal.selectionStatus,
+          })),
+        },
+      );
+      mealPlanDraftRef.current = response.mealPlanDraft;
+      activeMealPlanHashRef.current = response.planHash;
+      setMealPlanDraft(response.mealPlanDraft);
       dispatchTimeline({
         type: "append_meal_plan",
-        mealPlan: next,
-        planHash: activeMealPlanHashRef.current,
+        mealPlan: response.mealPlanDraft,
+        planHash: response.planHash,
         now: nowIso(),
       });
+      commitMealPlanRevision({
+        status: "idle",
+        message: null,
+        priorPlanHash: planHash,
+        activePlanHash: response.planHash,
+      });
+    } catch (error) {
+      commitMealPlanRevision({
+        status: "update_failed",
+        message: "SmartCart couldn't save that meal selection, so your previous meal plan was kept.",
+        priorPlanHash: planHash,
+        activePlanHash: planHash,
+      });
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "SmartCart couldn't save that meal selection.",
+      );
+    } finally {
+      setMealPlanSelectionPending(false);
     }
   }
 
@@ -1142,7 +1266,15 @@ export function App() {
     }
     setBusy(true);
     try {
-      await postJson("/api/meal-plans/approve", {
+      const approval = await postJson<{
+        ok: true;
+        planId: string;
+        version: number;
+        planHash: string;
+        approvedAt: string;
+        approvedMealIds: string[];
+        status: "approved";
+      }>("/api/meal-plans/approve", {
         conversationId,
         planId: current.planId,
         version: current.version,
@@ -1158,7 +1290,13 @@ export function App() {
       };
       mealPlanDraftRef.current = approved;
       setMealPlanDraft(approved);
-      dispatchTimeline({ type: "mark_meal_plan_approved", planHash, now: nowIso() });
+      dispatchTimeline({ type: "mark_meal_plan_approved", planHash: approval.planHash, now: nowIso() });
+      commitMealPlanRevision({
+        status: "approved",
+        message: null,
+        priorPlanHash: planHash,
+        activePlanHash: approval.planHash,
+      });
       appendMessage("status", "Meal plan approved. SmartCart can now calculate quantities and build the proposal.");
       await runConversation({
         message:
@@ -1174,22 +1312,45 @@ export function App() {
     }
   }
 
-  function cancelMealPlan() {
+  async function cancelMealPlan() {
     const current = mealPlanDraftRef.current;
     const planHash = activeMealPlanHashRef.current;
-    if (!current || !planHash) {
+    const conversationId = conversationIdRef.current;
+    if (!current || !planHash || !conversationId || busy) {
       return;
     }
-    const canceled: MealPlanDraft = { ...current, status: "superseded", updatedAt: nowIso() };
-    mealPlanDraftRef.current = null;
-    activeMealPlanHashRef.current = null;
-    setMealPlanDraft(null);
-    dispatchTimeline({
-      type: "append_meal_plan",
-      mealPlan: canceled,
-      planHash,
-      now: nowIso(),
-    });
+    setBusy(true);
+    try {
+      await postJson<MealPlanCancelResponse>("/api/meal-plans/cancel", {
+        conversationId,
+        planId: current.planId,
+        version: current.version,
+        planHash,
+      });
+      const canceled: MealPlanDraft = { ...current, status: "superseded", updatedAt: nowIso() };
+      mealPlanDraftRef.current = null;
+      activeMealPlanHashRef.current = null;
+      setMealPlanDraft(null);
+      dispatchTimeline({
+        type: "append_meal_plan",
+        mealPlan: canceled,
+        planHash,
+        now: nowIso(),
+      });
+      commitMealPlanRevision({
+        status: "canceled",
+        message: null,
+        priorPlanHash: planHash,
+        activePlanHash: null,
+      });
+    } catch (error) {
+      appendMessage(
+        "error",
+        error instanceof Error ? error.message : "SmartCart could not cancel the meal plan.",
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function buildWalmartCart() {
@@ -1599,6 +1760,11 @@ export function App() {
     const isApproved = (entry?.status ?? plan.status) === "approved";
     const isSuperseded = entry?.status === "superseded";
     const replaceCount = plan.meals.filter((meal) => meal.selectionStatus === "replace").length;
+    const planControlsDisabled =
+      busy ||
+      mealPlanSelectionPending ||
+      mealPlanRevision.status === "regenerating" ||
+      mealPlanRevision.status === "updating_selections";
     return (
       <section className={`meal-plan-card ${isSuperseded ? "superseded" : ""}`}>
         <div className="meal-plan-header">
@@ -1658,21 +1824,24 @@ export function App() {
                     <button
                       type="button"
                       className={meal.selectionStatus === "keep" ? "primary-button" : "secondary-button"}
-                      onClick={() => updateMealSelection(meal.mealId, "keep")}
+                      disabled={planControlsDisabled}
+                      onClick={() => void updateMealSelection(meal.mealId, "keep")}
                     >
                       Keep
                     </button>
                     <button
                       type="button"
                       className={meal.selectionStatus === "replace" ? "primary-button" : "secondary-button"}
-                      onClick={() => updateMealSelection(meal.mealId, "replace")}
+                      disabled={planControlsDisabled}
+                      onClick={() => void updateMealSelection(meal.mealId, "replace")}
                     >
                       Replace
                     </button>
                     <button
                       type="button"
                       className="secondary-button"
-                      onClick={() => updateMealSelection(meal.mealId, "remove")}
+                      disabled={planControlsDisabled}
+                      onClick={() => void updateMealSelection(meal.mealId, "remove")}
                     >
                       Remove
                     </button>
@@ -1686,24 +1855,35 @@ export function App() {
             <button
               type="button"
               className="secondary-button"
-              disabled={busy || replaceCount === 0}
+              disabled={planControlsDisabled || replaceCount === 0}
               onClick={() => void regenerateSelectedMeals()}
             >
               Regenerate selected
             </button>
-            <button type="button" className="secondary-button" disabled={busy} onClick={cancelMealPlan}>
+            <button type="button" className="secondary-button" disabled={planControlsDisabled} onClick={() => void cancelMealPlan()}>
               Cancel plan
             </button>
             <button
               type="button"
               className="primary-button"
-              disabled={busy}
+              disabled={planControlsDisabled}
               onClick={() => void approveMealPlanAndBuildProposal()}
             >
               Approve meals & build proposal
             </button>
           </div>
         ) : null}
+      </section>
+    );
+  }
+
+  function renderMealPlanRevisionCard(revision: MealPlanRevisionPayload) {
+    if (revision.status === "idle" || !revision.message) {
+      return null;
+    }
+    return (
+      <section className={`meal-plan-revision ${revision.status}`}>
+        <span>{revision.message}</span>
       </section>
     );
   }
@@ -2126,6 +2306,9 @@ export function App() {
           }
           if (entry.kind === "proposal_revision") {
             return null;
+          }
+          if (entry.kind === "meal_plan_revision") {
+            return <div key={entry.entryId}>{renderMealPlanRevisionCard(entry.payload)}</div>;
           }
           return <div key={entry.entryId}>{renderExecutionReport(entry.payload)}</div>;
         })}
@@ -2674,12 +2857,16 @@ function latestTimelinePayload(
 ): ProposalRevisionPayload | null;
 function latestTimelinePayload(
   state: TimelineState,
+  kind: "meal_plan_revision",
+): MealPlanRevisionPayload | null;
+function latestTimelinePayload(
+  state: TimelineState,
   kind: "execution_report",
 ): CartExecutionReport | null;
 function latestTimelinePayload(
   state: TimelineState,
-  kind: "progress" | "proposal" | "meal_plan" | "proposal_revision" | "execution_report",
-): ShoppingProgressUpdate | CartProposal | MealPlanDraft | ProposalRevisionPayload | CartExecutionReport | null {
+  kind: "progress" | "proposal" | "meal_plan" | "proposal_revision" | "meal_plan_revision" | "execution_report",
+): ShoppingProgressUpdate | CartProposal | MealPlanDraft | ProposalRevisionPayload | MealPlanRevisionPayload | CartExecutionReport | null {
   const entries = selectTimelineEntries(state);
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];

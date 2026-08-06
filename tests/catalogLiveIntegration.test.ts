@@ -179,7 +179,7 @@ describe("catalog live workflow integration", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan five simple recipe ingredients and make a proposal.",
+      message: "Use exactly this five-ingredient recipe plan, skip meal review, and make a proposal.",
       toolOutputs: [],
     });
 
@@ -234,7 +234,7 @@ describe("catalog live workflow integration", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan five simple recipe ingredients and make a proposal.",
+      message: "Use exactly this five-ingredient recipe plan, skip meal review, and make a proposal.",
       toolOutputs: [],
     });
     const batchCall = response.toolCalls[0]!;
@@ -488,7 +488,7 @@ describe("catalog live workflow integration", () => {
     });
 
     const contextResponse = await agent.chat({
-      message: "Make a six-item warm catalog recipe proposal.",
+      message: "Use exactly this six-item warm catalog recipe plan, skip meal review, and make a proposal.",
       toolOutputs: [],
     });
     expect(contextResponse.status).toBe("requires_tools");
@@ -616,7 +616,7 @@ describe("catalog live workflow integration", () => {
     });
 
     const contextResponse = await agent.chat({
-      message: "Make a six-item warm catalog recipe proposal.",
+      message: "Use exactly this six-item warm catalog recipe plan, skip meal review, and make a proposal.",
       toolOutputs: [],
     });
     const revalidationResponse = await agent.chat({
@@ -684,7 +684,7 @@ describe("catalog live workflow integration", () => {
     });
 
     const contextResponse = await agent.chat({
-      message: "Make a six-item warm catalog recipe proposal.",
+      message: "Use exactly this six-item warm catalog recipe plan, skip meal review, and make a proposal.",
       toolOutputs: [],
     });
     const revalidationResponse = await agent.chat({

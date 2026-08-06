@@ -3,6 +3,8 @@ import {
   ChatRequestSchema,
   CartExecutionReportSchema,
   MealPlanApprovalRequestSchema,
+  MealPlanCancelRequestSchema,
+  MealPlanSelectionUpdateRequestSchema,
   ProposalApprovalRequestSchema,
   type ApprovedCartPlan,
   ApprovedCartPlanSchema,
@@ -139,6 +141,32 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
       return agent.approveMealPlan(parsed.data);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Meal plan was not approved.";
+      return reply.code(400).send({ error: message.slice(0, 240) });
+    }
+  });
+
+  fastify.post("/api/meal-plans/selections", async (request, reply) => {
+    const parsed = MealPlanSelectionUpdateRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.message });
+    }
+    try {
+      return agent.updateMealPlanSelections(parsed.data);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Meal plan selections were not updated.";
+      return reply.code(400).send({ error: message.slice(0, 240) });
+    }
+  });
+
+  fastify.post("/api/meal-plans/cancel", async (request, reply) => {
+    const parsed = MealPlanCancelRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.message });
+    }
+    try {
+      return agent.cancelMealPlan(parsed.data);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Meal plan was not canceled.";
       return reply.code(400).send({ error: message.slice(0, 240) });
     }
   });

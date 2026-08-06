@@ -115,6 +115,7 @@ export interface ConversationMealPlanState {
   planHash: string;
   draft: MealPlanDraft;
   status: "draft" | "revising" | "approved" | "superseded";
+  approvalMode: "meal_plan_card" | "exact_meal_bypass";
   approvedMealIds: string[];
   approvedPlanHash: string | null;
   approvedAt: string | null;
@@ -123,6 +124,40 @@ export interface ConversationMealPlanState {
   terminalMealPlanResponseIdSuffix: string | null;
   terminalMealPlanLineageDetached: boolean;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface MealPlanRevisionTransactionState {
+  revisionId: string;
+  status:
+    | "idle"
+    | "updating_selections"
+    | "regenerating"
+    | "replacement_ready"
+    | "update_failed"
+    | "approved"
+    | "canceled";
+  planId: string | null;
+  priorPlanHash: string | null;
+  currentPlanHash: string | null;
+  priorPlanVersion: number | null;
+  currentPlanVersion: number | null;
+  selectedKeepMealIds: string[];
+  selectedReplaceMealIds: string[];
+  selectedRemoveMealIds: string[];
+  mealSelectionSyncSucceeded: boolean;
+  mealPlanRevisionAttempted: boolean;
+  mealPlanRevisionSucceeded: boolean;
+  preservedMealCount: number;
+  replacedMealCount: number;
+  removedMealCount: number;
+  mealPlanCanceled: boolean;
+  approvalBlockedReason: string | null;
+  approvedMealIds: string[];
+  manifestMealIds: string[];
+  approvedMealsMatchManifest: boolean | null;
+  startedAt: string;
+  completedAt: string | null;
   updatedAt: string;
 }
 
@@ -398,6 +433,7 @@ export interface ConversationSession {
   recipeProposalFinalization?: RecipeProposalFinalizationState | null;
   mealPlan?: ConversationMealPlanState | null;
   mealPlanApprovalRequired?: boolean;
+  mealPlanRevisionTransaction?: MealPlanRevisionTransactionState | null;
   proposalRevisionTransaction?: ProposalRevisionTransactionState | null;
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
@@ -448,6 +484,7 @@ export class ConversationStore {
       recipeProposalFinalization: null,
       mealPlan: null,
       mealPlanApprovalRequired: false,
+      mealPlanRevisionTransaction: null,
       proposalRevisionTransaction: null,
       manifestRevisionState: null,
       latestConfirmedStore: null,

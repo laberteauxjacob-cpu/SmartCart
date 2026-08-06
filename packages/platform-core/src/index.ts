@@ -628,6 +628,34 @@ export const SessionReportInputSchema = z
     regeneratedMealCount: z.number().int().nonnegative().default(0),
     mealPlanApproved: z.boolean().default(false),
     approvalHashSuffix: z.string().max(16).nullable().default(null),
+    activeMealPlanHashSuffix: z.string().max(16).nullable().default(null),
+    mealPlanRevisionStatus: z
+      .enum([
+        "idle",
+        "updating_selections",
+        "regenerating",
+        "replacement_ready",
+        "update_failed",
+        "approved",
+        "canceled",
+      ])
+      .default("idle"),
+    priorMealPlanVersion: z.number().int().nonnegative().nullable().default(null),
+    currentMealPlanVersion: z.number().int().nonnegative().nullable().default(null),
+    selectedKeepMealIds: z.array(z.string().max(100)).max(80).default([]),
+    selectedReplaceMealIds: z.array(z.string().max(100)).max(80).default([]),
+    selectedRemoveMealIds: z.array(z.string().max(100)).max(80).default([]),
+    mealSelectionSyncSucceeded: z.boolean().default(false),
+    mealPlanRevisionAttempted: z.boolean().default(false),
+    mealPlanRevisionSucceeded: z.boolean().default(false),
+    preservedMealCount: z.number().int().nonnegative().default(0),
+    replacedMealCount: z.number().int().nonnegative().default(0),
+    removedMealCount: z.number().int().nonnegative().default(0),
+    mealPlanCanceled: z.boolean().default(false),
+    approvalBlockedReason: z.string().max(120).nullable().default(null),
+    approvedMealIds: z.array(z.string().max(100)).max(80).default([]),
+    manifestMealIds: z.array(z.string().max(100)).max(80).default([]),
+    approvedMealsMatchManifest: z.boolean().nullable().default(null),
     WalmartWorkStartedBeforeMealApproval: z.boolean().default(false),
     finalizationDiagnostics: z
       .object({
@@ -765,6 +793,24 @@ export interface SanitizedSessionReport {
     regeneratedMealCount: number;
     mealPlanApproved: boolean;
     approvalHashSuffix: string | null;
+    activeMealPlanHashSuffix: string | null;
+    mealPlanRevisionStatus: string;
+    priorMealPlanVersion: number | null;
+    currentMealPlanVersion: number | null;
+    selectedKeepMealIds: string[];
+    selectedReplaceMealIds: string[];
+    selectedRemoveMealIds: string[];
+    mealSelectionSyncSucceeded: boolean;
+    mealPlanRevisionAttempted: boolean;
+    mealPlanRevisionSucceeded: boolean;
+    preservedMealCount: number;
+    replacedMealCount: number;
+    removedMealCount: number;
+    mealPlanCanceled: boolean;
+    approvalBlockedReason: string | null;
+    approvedMealIds: string[];
+    manifestMealIds: string[];
+    approvedMealsMatchManifest: boolean | null;
     WalmartWorkStartedBeforeMealApproval: boolean;
     finalizationDiagnostics: ParsedSessionReportInput["finalizationDiagnostics"];
     proposalStatus: string | null;
@@ -827,6 +873,8 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         : "manifest revision not attempted",
       `proposal created: ${String(parsed.proposalCreated)}, response returned: ${String(parsed.proposalResponseReturned)}, UI acknowledged: ${String(parsed.proposalUiAcknowledged)}`,
       `meal plan: ${parsed.mealPlanStatus}, version ${parsed.mealPlanVersion ?? "none"}, approved: ${String(parsed.mealPlanApproved)}, Walmart before approval: ${String(parsed.WalmartWorkStartedBeforeMealApproval)}`,
+      `meal-plan revision: ${parsed.mealPlanRevisionStatus}, selections synced: ${String(parsed.mealSelectionSyncSucceeded)}, kept ${parsed.selectedKeepMealIds.length}, replace ${parsed.selectedReplaceMealIds.length}, remove ${parsed.selectedRemoveMealIds.length}, approval blocker: ${parsed.approvalBlockedReason ?? "none"}`,
+      `approved meals match manifest: ${String(parsed.approvedMealsMatchManifest)}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
     ].join("\n"),
@@ -889,6 +937,24 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       regeneratedMealCount: parsed.regeneratedMealCount,
       mealPlanApproved: parsed.mealPlanApproved,
       approvalHashSuffix: parsed.approvalHashSuffix,
+      activeMealPlanHashSuffix: parsed.activeMealPlanHashSuffix,
+      mealPlanRevisionStatus: parsed.mealPlanRevisionStatus,
+      priorMealPlanVersion: parsed.priorMealPlanVersion,
+      currentMealPlanVersion: parsed.currentMealPlanVersion,
+      selectedKeepMealIds: parsed.selectedKeepMealIds,
+      selectedReplaceMealIds: parsed.selectedReplaceMealIds,
+      selectedRemoveMealIds: parsed.selectedRemoveMealIds,
+      mealSelectionSyncSucceeded: parsed.mealSelectionSyncSucceeded,
+      mealPlanRevisionAttempted: parsed.mealPlanRevisionAttempted,
+      mealPlanRevisionSucceeded: parsed.mealPlanRevisionSucceeded,
+      preservedMealCount: parsed.preservedMealCount,
+      replacedMealCount: parsed.replacedMealCount,
+      removedMealCount: parsed.removedMealCount,
+      mealPlanCanceled: parsed.mealPlanCanceled,
+      approvalBlockedReason: parsed.approvalBlockedReason,
+      approvedMealIds: parsed.approvedMealIds,
+      manifestMealIds: parsed.manifestMealIds,
+      approvedMealsMatchManifest: parsed.approvedMealsMatchManifest,
       WalmartWorkStartedBeforeMealApproval: parsed.WalmartWorkStartedBeforeMealApproval,
       finalizationDiagnostics: parsed.finalizationDiagnostics,
       proposalStatus: parsed.proposalStatus,

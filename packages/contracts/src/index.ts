@@ -739,7 +739,7 @@ export type ModelCartProposal = z.infer<typeof ModelCartProposalSchema>;
 const ShortTextSchema = z.string().trim().min(1).max(180);
 const OptionalShortTextSchema = z.string().trim().max(240);
 
-export const MealPlanItemSchema = z
+const MealPlanItemBaseSchema = z
   .object({
     mealId: z.string().trim().min(1).max(100),
     title: ShortTextSchema,
@@ -773,7 +773,66 @@ export const MealPlanItemSchema = z
     visualDescription: OptionalShortTextSchema,
   })
   .strict();
+
+export const MealPlanItemSchema = MealPlanItemBaseSchema.superRefine((item, context) => {
+    if (item.recipeMode === "curated_template") {
+      const parsedTemplateId = ModelRecipeTemplateIdSchema.safeParse(item.templateId);
+      if (!parsedTemplateId.success) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["templateId"],
+          message: "curated_template meals require a valid SmartCart templateId",
+        });
+      }
+    }
+    if (item.recipeMode === "generated" && item.templateId !== null) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["templateId"],
+        message: "generated meals must not claim a curated templateId",
+      });
+    }
+  });
 export type MealPlanItem = z.infer<typeof MealPlanItemSchema>;
+
+export const ModelMealPlanItemSchema = MealPlanItemBaseSchema.omit({
+  selectionStatus: true,
+  imagePresentation: true,
+  imageAssetId: true,
+})
+  .extend({
+    selectionStatus: z.enum(["keep", "replace", "remove"]).optional(),
+    imagePresentation: z.enum(["placeholder", "ready", "unavailable"]).optional(),
+    imageAssetId: z.string().trim().min(1).max(160).nullable().optional(),
+  })
+  .passthrough()
+  .transform((item) =>
+    MealPlanItemSchema.parse({
+      ...item,
+      selectionStatus: item.selectionStatus ?? "keep",
+      imagePresentation: item.imagePresentation ?? "placeholder",
+      imageAssetId: null,
+    }),
+  );
+export type ModelMealPlanItem = z.infer<typeof ModelMealPlanItemSchema>;
+
+export const ModelMealPlanDraftSchema = z
+  .object({
+    title: ShortTextSchema,
+    summary: z.string().trim().min(1).max(600),
+    servingContext: z.string().trim().min(1).max(600),
+    constraintsSummary: z.string().trim().min(1).max(600),
+    meals: z.array(ModelMealPlanItemSchema).min(1).max(40),
+  })
+  .passthrough()
+  .transform((draft) => ({
+    title: draft.title,
+    summary: draft.summary,
+    servingContext: draft.servingContext,
+    constraintsSummary: draft.constraintsSummary,
+    meals: draft.meals,
+  }));
+export type ModelMealPlanDraft = z.infer<typeof ModelMealPlanDraftSchema>;
 
 export const MealPlanDraftSchema = z
   .object({
@@ -813,6 +872,57 @@ export const MealPlanApprovalResponseSchema = z
   })
   .strict();
 export type MealPlanApprovalResponse = z.infer<typeof MealPlanApprovalResponseSchema>;
+
+export const MealPlanSelectionSchema = z
+  .object({
+    mealId: z.string().trim().min(1).max(100),
+    selectionStatus: z.enum(["keep", "replace", "remove"]),
+  })
+  .strict();
+export type MealPlanSelection = z.infer<typeof MealPlanSelectionSchema>;
+
+export const MealPlanSelectionUpdateRequestSchema = z
+  .object({
+    conversationId: z.string().uuid(),
+    planId: z.string().trim().min(1).max(120),
+    version: z.number().int().min(1).max(1000),
+    currentPlanHash: z.string().length(64),
+    selections: z.array(MealPlanSelectionSchema).min(1).max(40),
+  })
+  .strict();
+export type MealPlanSelectionUpdateRequest = z.infer<typeof MealPlanSelectionUpdateRequestSchema>;
+
+export const MealPlanSelectionUpdateResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    mealPlanDraft: MealPlanDraftSchema,
+    planHash: z.string().length(64),
+    status: z.enum(["draft", "revising"]),
+  })
+  .strict();
+export type MealPlanSelectionUpdateResponse = z.infer<typeof MealPlanSelectionUpdateResponseSchema>;
+
+export const MealPlanCancelRequestSchema = z
+  .object({
+    conversationId: z.string().uuid(),
+    planId: z.string().trim().min(1).max(120),
+    version: z.number().int().min(1).max(1000),
+    planHash: z.string().length(64),
+  })
+  .strict();
+export type MealPlanCancelRequest = z.infer<typeof MealPlanCancelRequestSchema>;
+
+export const MealPlanCancelResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    planId: z.string().trim().min(1).max(120),
+    version: z.number().int().min(1).max(1000),
+    planHash: z.string().length(64),
+    status: z.literal("superseded"),
+    canceledAt: z.string().datetime(),
+  })
+  .strict();
+export type MealPlanCancelResponse = z.infer<typeof MealPlanCancelResponseSchema>;
 
 export const CartProposalItemSchema = z.object({
   requestId: z.string().min(1).max(80),
@@ -1164,7 +1274,7 @@ export function getToolInputSchema(toolName: SmartCartToolName): z.ZodTypeAny {
     case "search_walmart_products":
       return SearchWalmartProductsInputSchema.strict();
     case "present_meal_plan":
-      return MealPlanDraftSchema.strict();
+      return ModelMealPlanDraftSchema;
     case "calculate_recipe_manifest":
       return ModelRecipeManifestInputSchema;
     case "get_visible_product_candidates":

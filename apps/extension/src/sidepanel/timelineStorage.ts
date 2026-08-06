@@ -13,6 +13,7 @@ import {
   selectTimelineEntries,
   type TimelineEntry,
   type TimelineMessagePayload,
+  type MealPlanRevisionPayload,
   type ProposalRevisionPayload,
   type TimelineState,
 } from "./timeline.js";
@@ -44,6 +45,7 @@ const MESSAGE_ROLES = new Set<TimelineMessagePayload["role"]>([
 const SINGLETON_KINDS = new Set<TimelineEntry["kind"]>([
   "progress",
   "proposal_revision",
+  "meal_plan_revision",
   "execution_report",
 ]);
 const PROHIBITED_STORAGE_KEY_PATTERN =
@@ -280,6 +282,19 @@ function parseTimelineEntry(value: unknown): TimelineEntry | null {
         }
       : null;
   }
+  if (value.kind === "meal_plan_revision") {
+    const payload = parseMealPlanRevisionPayload(value.payload);
+    return payload
+      ? {
+          entryId: value.entryId,
+          sequence: value.sequence,
+          createdAt: value.createdAt,
+          updatedAt: value.updatedAt,
+          kind: "meal_plan_revision",
+          payload,
+        }
+      : null;
+  }
   if (value.kind === "execution_report") {
     const payload = parseExecutionReportPayload(value.payload);
     return payload
@@ -346,6 +361,10 @@ function sanitizeTimelineEntry(entry: TimelineEntry): TimelineEntry | null {
   if (entry.kind === "proposal_revision") {
     const payload = parseProposalRevisionPayload(entry.payload);
     return payload ? { ...base, kind: "proposal_revision", payload } : null;
+  }
+  if (entry.kind === "meal_plan_revision") {
+    const payload = parseMealPlanRevisionPayload(entry.payload);
+    return payload ? { ...base, kind: "meal_plan_revision", payload } : null;
   }
   const payload = parseExecutionReportPayload(entry.payload);
   return payload ? { ...base, kind: "execution_report", payload } : null;
@@ -466,6 +485,29 @@ function parseProposalRevisionPayload(value: unknown): ProposalRevisionPayload |
     message: typeof value.message === "string" ? truncateText(value.message, 240) : null,
     priorProposalHash: typeof value.priorProposalHash === "string" ? truncateText(value.priorProposalHash, 64) : null,
     activeProposalHash: typeof value.activeProposalHash === "string" ? truncateText(value.activeProposalHash, 64) : null,
+  };
+}
+
+function parseMealPlanRevisionPayload(value: unknown): MealPlanRevisionPayload | null {
+  if (!isRecord(value) || !hasExactKeys(value, ["status", "message", "priorPlanHash", "activePlanHash"])) {
+    return null;
+  }
+  if (
+    value.status !== "idle" &&
+    value.status !== "updating_selections" &&
+    value.status !== "regenerating" &&
+    value.status !== "replacement_ready" &&
+    value.status !== "update_failed" &&
+    value.status !== "approved" &&
+    value.status !== "canceled"
+  ) {
+    return null;
+  }
+  return {
+    status: value.status,
+    message: typeof value.message === "string" ? truncateText(value.message, 240) : null,
+    priorPlanHash: typeof value.priorPlanHash === "string" ? truncateText(value.priorPlanHash, 64) : null,
+    activePlanHash: typeof value.activePlanHash === "string" ? truncateText(value.activePlanHash, 64) : null,
   };
 }
 
