@@ -68,6 +68,7 @@ import {
   startConversationTurn,
   toPendingToolCall,
   toToolCall,
+  type AuthoritativeContinuationContext,
   type ConversationSession,
   type PendingToolCall,
 } from "../sessions/conversationStore.js";
@@ -78,7 +79,11 @@ import {
   type ResponsesStepResult,
   type ValidatedToolOutputForOpenAI,
 } from "../openai/openaiResponsesClient.js";
-import { resolveEditableCartProposal, resolveModelCartProposal } from "./proposalResolver.js";
+import {
+  buildCatalogBackedRecipeProposal,
+  resolveEditableCartProposal,
+  resolveModelCartProposal,
+} from "./proposalResolver.js";
 import { normalizeModelRecipeManifestInput } from "./recipeManifestNormalizer.js";
 
 const LOST_TOOL_STATE_MESSAGE =
@@ -209,13 +214,19 @@ export class SmartCartAgent {
       }
 
       const turnId = startConversationTurn(session);
+      const detachedLineage =
+        session.modelLineageStatus === "detached_after_deterministic_finalization";
+      const messageForModel = detachedLineage
+        ? messageWithAuthoritativeContinuationContext(message, session.authoritativeContinuationContext)
+        : message;
+      const previousResponseId = detachedLineage ? null : session.lastOpenAIResponseId;
       this.conversations.update(session);
 
       try {
         const result = await this.responsesClientFactory().runUserMessage(
           turnId,
-          message,
-          session.lastOpenAIResponseId,
+          messageForModel,
+          previousResponseId,
         );
         return await this.applyOpenAiResult(session, turnId, result);
       } catch (error) {
@@ -276,16 +287,36 @@ export class SmartCartAgent {
       }
 
       let toolOutputsRecorded = false;
+      const hasTargetedRevalidationOutput = validation.acceptedOutputs.some(
+        (accepted) => accepted.pending.toolName === "revalidate_walmart_candidates",
+      );
       try {
         await this.recordAcceptedToolOutputs(session, validation.acceptedOutputs);
         toolOutputsRecorded = true;
+        if (hasTargetedRevalidationOutput) {
+          const deterministicResponse = this.tryCreateDeterministicRecipeProposalResponse(session);
+          if (deterministicResponse) {
+            session.processedToolOutputBatches.set(batchKey, cloneChatResponse(deterministicResponse));
+            this.conversations.update(session);
+            return deterministicResponse;
+          }
+        }
         session.status = "running";
+        this.updateRecipeFinalizationState(session, {
+          modelContinuationAttempted: true,
+          lastStage: "MODEL_CONTINUATION",
+        });
         this.conversations.update(session);
         const result = await this.responsesClientFactory().runToolOutputs(
           session.activeTurnId!,
           validation.previousResponseId,
           validation.openAiOutputs,
         );
+        this.updateRecipeFinalizationState(session, {
+          modelContinuationSucceeded: true,
+          responseIdSuffix: idSuffix(result.responseId),
+          lastStage: "MODEL_CONTINUATION_COMPLETE",
+        });
         const response = await this.applyOpenAiResult(session, session.activeTurnId!, result);
         session.processedToolOutputBatches.set(batchKey, cloneChatResponse(response));
         this.conversations.update(session);
@@ -299,6 +330,14 @@ export class SmartCartAgent {
           );
           this.conversations.update(session);
           return response;
+        }
+        if (hasTargetedRevalidationOutput) {
+          const deterministicResponse = this.tryCreateDeterministicRecipeProposalResponse(session, error);
+          if (deterministicResponse) {
+            session.processedToolOutputBatches.set(batchKey, cloneChatResponse(deterministicResponse));
+            this.conversations.update(session);
+            return deterministicResponse;
+          }
         }
         const response = this.openAiFailureResponse(session, error, session.activeTurnId);
         session.processedToolOutputBatches.set(batchKey, cloneChatResponse(response));
@@ -348,6 +387,11 @@ export class SmartCartAgent {
     this.conversations.update(session);
     const technicalMessage =
       error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+    this.updateRecipeFinalizationState(session, {
+      lastStage: "MODEL_CONTINUATION_FAILED",
+      lastErrorCode: "OPENAI_REQUEST_FAILED",
+      sanitizedTechnicalMessage: technicalMessage,
+    });
     const modelToolDiagnostics =
       error instanceof ModelToolArgumentValidationError
         ? {
@@ -538,19 +582,108 @@ export class SmartCartAgent {
         const revalidationInput = RevalidateWalmartCandidatesInputSchema.parse(
           accepted.pending.arguments,
         );
+        const revalidationRequestsById = new Map(
+          revalidationInput.requests.map((request) => [request.requestId, request]),
+        );
+        const contextConfirmedCount = revalidationOutput.results.filter(
+          (result) => result.status === "complete" && result.contextConfirmed,
+        ).length;
+        const contextUnconfirmedCount = revalidationOutput.results.filter(
+          (result) => result.status === "identity_verified_context_unconfirmed" || !result.contextConfirmed,
+        ).length;
+        const firstRequest = revalidationInput.requests[0] ?? null;
+        const firstObservedStoreKey =
+          revalidationOutput.results.find((result) => result.observedStoreKey)?.observedStoreKey ??
+          revalidationOutput.storeKey ??
+          null;
+        const firstObservedFulfillmentMode =
+          revalidationOutput.results.find((result) => result.observedFulfillmentMode !== "unknown")
+            ?.observedFulfillmentMode ??
+          (revalidationOutput.fulfillmentMode !== "unknown"
+            ? revalidationOutput.fulfillmentMode
+            : null);
         recordRecipeManifestRevalidation(session, revalidationInput, revalidationOutput);
-        await this.catalogResolutionService.ingestRevalidationOutput(
+        const ingestedCount = await this.catalogResolutionService.ingestRevalidationOutput(
           revalidationInput,
           revalidationOutput,
         );
-        if (session.recipeManifest) {
-          await this.resolveCatalogForManifest(session, session.recipeManifest.output);
-        }
+        const catalogResult = session.recipeManifest
+          ? await this.resolveCatalogForManifest(session, session.recipeManifest.output)
+          : null;
+        const observedAt = new Date();
         for (const result of revalidationOutput.results) {
-          if (result.candidate) {
-            registerCandidate(session, result.candidate, "catalog:targeted_revalidation", new Date());
+          if (!result.candidate) {
+            continue;
+          }
+          const request = revalidationRequestsById.get(result.requestId);
+          const requirementId = result.requirementId ?? request?.requirementId ?? null;
+          if (result.status === "complete" && result.contextConfirmed && requirementId) {
+            registerCandidate(
+              session,
+              result.candidate,
+              "catalog:targeted_revalidation",
+              observedAt,
+              {
+                manifestId: result.manifestId ?? revalidationInput.manifestId ?? null,
+                requirementId,
+                originatingRequestId: result.requestId,
+                batchId: "catalog:targeted_revalidation",
+                storeKey:
+                  result.observedStoreKey ??
+                  revalidationOutput.storeKey ??
+                  request?.expectedStoreKey ??
+                  null,
+                fulfillmentMode:
+                  result.observedFulfillmentMode ??
+                  revalidationOutput.fulfillmentMode ??
+                  request?.expectedFulfillmentMode ??
+                  null,
+                extensionBuild: `catalog:${request?.catalogGeneration ?? "unknown"}`,
+                resultStatus: "complete",
+              },
+            );
+          } else {
+            registerCandidate(session, result.candidate, "catalog:targeted_revalidation", observedAt);
           }
         }
+        this.updateRecipeFinalizationState(session, {
+          postToolOutputAccepted: true,
+          revalidationOutputAccepted: true,
+          revalidationIngestedCount: ingestedCount,
+          storeContextConfirmedCount: contextConfirmedCount,
+          contextUnconfirmedCount,
+          expectedStoreKey: firstRequest?.expectedStoreKey ?? session.latestConfirmedStore?.normalizedStoreKey ?? null,
+          observedStoreKey: firstObservedStoreKey,
+          expectedFulfillmentMode:
+            firstRequest?.expectedFulfillmentMode ?? session.latestConfirmedStore?.fulfillmentMode ?? null,
+          observedFulfillmentMode: firstObservedFulfillmentMode,
+          exactContextConfirmedCount: contextConfirmedCount,
+          contextUnconfirmedRequirementLabels: labelsForRequirementIds(
+            session,
+            revalidationOutput.results
+              .filter(
+                (result) =>
+                  result.status === "identity_verified_context_unconfirmed" || !result.contextConfirmed,
+              )
+              .map((result) => result.requirementId)
+              .filter((value): value is string => Boolean(value)),
+          ),
+          contextRetryCount:
+            session.catalogLiveSearchBudget?.targetedRevalidationContextRetryRequirementIds.length ?? 0,
+          manifestCandidatesLinkedCount: countManifestLinkedCandidates(session),
+          catalogResolutionStatus: session.catalogResolution?.resolutionStatus ?? null,
+          catalogRequiredLiveVerificationCount:
+            catalogResult?.browserWorkItems.filter((item) => item.workType === "targeted_revalidation")
+              .length ??
+            session.catalogResolution?.browserWorkItems.filter(
+              (item) => item.workType === "targeted_revalidation",
+            ).length ??
+            0,
+          status: this.isRecipeProposalFinalizationReady(session)
+            ? "ready_to_finalize"
+            : "not_ready",
+          lastStage: "TARGETED_REVALIDATION_ACCEPTED",
+        });
       }
       if (accepted.pending.toolName === "get_walmart_context") {
         recordConfirmedStoreContext(session, RetailerContextSchema.parse(accepted.validatedOutput));
@@ -690,12 +823,238 @@ export class SmartCartAgent {
     }
   }
 
+  private tryCreateDeterministicRecipeProposalResponse(
+    session: ConversationSession,
+    priorError: unknown = null,
+  ): ChatResponse | null {
+    if (!this.isRecipeProposalFinalizationReady(session)) {
+      this.updateRecipeFinalizationState(session, {
+        status: "not_ready",
+        lastStage: "DETERMINISTIC_FINALIZATION_NOT_READY",
+        sanitizedTechnicalMessage:
+          priorError instanceof Error ? sanitizeDiagnosticMessage(priorError.message) : null,
+      });
+      return null;
+    }
+
+    const state = this.updateRecipeFinalizationState(session, {
+      status: "finalizing",
+      deterministicFinalizationAttempted: true,
+      lastStage: "DETERMINISTIC_FINALIZATION",
+      sanitizedTechnicalMessage:
+        priorError instanceof Error ? sanitizeDiagnosticMessage(priorError.message) : null,
+    });
+    if (state) {
+      state.attemptCount += 1;
+      state.updatedAt = new Date().toISOString();
+    }
+
+    try {
+      const resolved = buildCatalogBackedRecipeProposal(session);
+      if (!resolved) {
+        this.updateRecipeFinalizationState(session, {
+          status: "not_ready",
+          lastStage: "DETERMINISTIC_FINALIZATION_NOT_READY",
+        });
+        return null;
+      }
+      const cartProposal = CartProposalSchema.parse({
+        ...resolved,
+        expectedStore: session.latestConfirmedStore,
+      });
+      const writerEligibility = evaluateCurrentWriterEligibility(cartProposal);
+      const proposalHash = hashStructuredValue(cartProposal);
+      const response: ChatResponse = {
+        conversationId: session.id,
+        turnId: session.activeTurnId,
+        assistantText: "I refreshed the known Walmart products and prepared a cart proposal for review.",
+        toolCalls: [],
+        cartProposal,
+        approvedPlan: writerEligibility.eligible
+          ? createApprovedCartPlan(
+              cartProposal,
+              this.config.approvalSecret,
+              session.latestConfirmedStore,
+            )
+          : null,
+        status: "proposal_ready",
+        diagnostics: {
+          proposalHash,
+          proposalFinalization: "deterministic_catalog_backed",
+        },
+      };
+      session.pendingToolCalls = [];
+      session.status = "completed";
+      recordShoppingJobPhase(session, "PROPOSAL_READY");
+      this.detachModelLineageAfterDeterministicFinalization(session, cartProposal);
+      this.updateRecipeFinalizationState(session, {
+        status: "proposal_response_returned",
+        selectedCandidateIds: cartProposal.items.map((item) => item.candidateId),
+        createdProposalHash: proposalHash,
+        proposalCreated: true,
+        proposalResponseReturned: true,
+        proposalUiAcknowledged: false,
+        proposalDelivered: false,
+        deterministicFinalizationSucceeded: true,
+        modelLineageStatus: session.modelLineageStatus,
+        detachedResponseIdSuffix: session.detachedResponseIdSuffix,
+        continuationContextCreated: session.authoritativeContinuationContext !== null,
+        catalogResolutionStatus: session.catalogResolution?.resolutionStatus ?? null,
+        catalogRequiredLiveVerificationCount:
+          session.catalogResolution?.browserWorkItems.filter(
+            (item) => item.workType === "targeted_revalidation",
+          ).length ?? 0,
+        lastStage: "DETERMINISTIC_PROPOSAL_RESPONSE_RETURNED",
+        lastErrorCode: null,
+      });
+      return response;
+    } catch (error) {
+      const technicalMessage =
+        error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+      this.updateRecipeFinalizationState(session, {
+        status: "retryable_failure",
+        lastStage: "DETERMINISTIC_FINALIZATION_FAILED",
+        lastErrorCode: errorCodeFromError(error),
+        sanitizedTechnicalMessage: technicalMessage,
+        deterministicFinalizationSucceeded: false,
+      });
+      return null;
+    }
+  }
+
+  private isRecipeProposalFinalizationReady(session: ConversationSession): boolean {
+    const manifest = session.recipeManifest ?? null;
+    const catalog = session.catalogResolution ?? null;
+    if (!manifest || !catalog) {
+      return false;
+    }
+    if (
+      catalog.manifestId !== manifest.manifestId ||
+      catalog.manifestGeneration !== manifest.manifestGeneration ||
+      catalog.resolutionStatus !== "complete" ||
+      catalog.browserWorkItems.length > 0 ||
+      catalog.unresolvedRequirementIds.length > 0 ||
+      manifest.unresolvedRequirementIds.length > 0
+    ) {
+      return false;
+    }
+    const recordsByRequirementId = new Map(
+      catalog.records.map((record) => [record.requirementId, record]),
+    );
+    const requiredRequirements = manifest.output.ingredientRequirements
+      .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+      .filter(
+        (requirement) =>
+          manifest.candidateCoverageState[requirement.requirementId]?.manifestCartCoverage?.status !==
+          "fully_covered",
+      );
+    if (requiredRequirements.length === 0) {
+      return false;
+    }
+    return requiredRequirements.every((requirement) => {
+      const record = recordsByRequirementId.get(requirement.requirementId);
+      const coverage = manifest.candidateCoverageState[requirement.requirementId];
+      return Boolean(
+        record?.selectedOffer &&
+          catalogRecordHasFreshProposalEvidence(record) &&
+          !record.liveVerificationRequired &&
+          record.verificationRequirements.length === 0 &&
+          coverage?.candidateIds.includes(record.selectedOffer.offerId),
+      );
+    });
+  }
+
+  private detachModelLineageAfterDeterministicFinalization(
+    session: ConversationSession,
+    cartProposal: NonNullable<ChatResponse["cartProposal"]>,
+  ): void {
+    const detachedResponseIdSuffix = idSuffix(session.lastOpenAIResponseId);
+    session.modelLineageStatus = "detached_after_deterministic_finalization";
+    session.detachedResponseIdSuffix = detachedResponseIdSuffix;
+    session.lastOpenAIResponseId = null;
+    session.authoritativeContinuationContext = createAuthoritativeContinuationContext(
+      session,
+      cartProposal,
+      this.config.liveWritesEnabled,
+    );
+  }
+
+  private updateRecipeFinalizationState(
+    session: ConversationSession,
+    patch: Partial<NonNullable<ConversationSession["recipeProposalFinalization"]>>,
+  ): ConversationSession["recipeProposalFinalization"] {
+    const manifest = session.recipeManifest ?? null;
+    const catalog = session.catalogResolution ?? null;
+    if (!manifest || !catalog) {
+      return null;
+    }
+    const existing =
+      session.recipeProposalFinalization?.manifestId === manifest.manifestId &&
+      session.recipeProposalFinalization.manifestGeneration === manifest.manifestGeneration &&
+      session.recipeProposalFinalization.catalogGeneration === catalog.catalogGeneration
+        ? session.recipeProposalFinalization
+        : null;
+    const timestamp = new Date().toISOString();
+    const state = existing ?? {
+      manifestId: manifest.manifestId,
+      manifestGeneration: manifest.manifestGeneration,
+      catalogGeneration: catalog.catalogGeneration,
+      status: "not_ready" as const,
+      attemptCount: 0,
+      lastStage: null,
+      lastErrorCode: null,
+      selectedCandidateIds: [],
+      createdProposalHash: null,
+      proposalCreated: false,
+      proposalResponseReturned: false,
+      proposalUiAcknowledged: false,
+      proposalDelivered: false,
+      postToolOutputAccepted: false,
+      revalidationOutputAccepted: false,
+      revalidationIngestedCount: 0,
+      storeContextConfirmedCount: 0,
+      contextUnconfirmedCount: 0,
+      expectedStoreKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
+      observedStoreKey: null,
+      expectedFulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? null,
+      observedFulfillmentMode: null,
+      exactContextConfirmedCount: 0,
+      contextUnconfirmedRequirementLabels: [],
+      contextRetryCount: 0,
+      manifestCandidatesLinkedCount: 0,
+      catalogResolutionStatus: catalog.resolutionStatus,
+      catalogRequiredLiveVerificationCount: catalog.browserWorkItems.filter(
+        (item) => item.workType === "targeted_revalidation",
+      ).length,
+      modelContinuationAttempted: false,
+      modelContinuationSucceeded: false,
+      modelLineageStatus: session.modelLineageStatus,
+      detachedResponseIdSuffix: session.detachedResponseIdSuffix,
+      continuationContextCreated: session.authoritativeContinuationContext !== null,
+      deterministicFinalizationAttempted: false,
+      deterministicFinalizationSucceeded: false,
+      sanitizedTechnicalMessage: null,
+      responseIdSuffix: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    session.recipeProposalFinalization = {
+      ...state,
+      ...patch,
+      updatedAt: timestamp,
+    };
+    return session.recipeProposalFinalization;
+  }
+
   private async applyOpenAiResult(
     session: ConversationSession,
     turnId: string,
     result: ResponsesStepResult,
   ): Promise<ChatResponse> {
     session.lastOpenAIResponseId = result.responseId;
+    session.modelLineageStatus = "attached";
+    session.detachedResponseIdSuffix = null;
+    session.authoritativeContinuationContext = null;
     recordResponseHistory(session, turnId, result.responseId, result.outputItems);
 
     const internalToolCalls = result.toolCalls.filter(
@@ -900,6 +1259,39 @@ export class SmartCartAgent {
     );
   }
 
+  public acknowledgeProposalDelivery(input: {
+    conversationId: string;
+    manifestId: string;
+    proposalHash: string;
+  }): { ok: true; proposalLifecycleStatus: string } {
+    const session = this.conversations.get(input.conversationId);
+    if (!session?.recipeProposalFinalization) {
+      throw new Error("Proposal finalization was not found.");
+    }
+    const finalization = session.recipeProposalFinalization;
+    if (finalization.manifestId !== input.manifestId) {
+      throw new Error("Proposal acknowledgment manifest mismatch.");
+    }
+    if (!finalization.createdProposalHash || finalization.createdProposalHash !== input.proposalHash) {
+      throw new Error("Proposal acknowledgment hash mismatch.");
+    }
+    if (!finalization.proposalCreated || !finalization.proposalResponseReturned) {
+      throw new Error("Proposal response has not been returned yet.");
+    }
+    if (finalization.proposalUiAcknowledged) {
+      return { ok: true, proposalLifecycleStatus: finalization.status };
+    }
+    this.updateRecipeFinalizationState(session, {
+      status: "proposal_ui_acknowledged",
+      proposalUiAcknowledged: true,
+      proposalDelivered: true,
+      lastStage: "PROPOSAL_UI_ACKNOWLEDGED",
+      lastErrorCode: null,
+    });
+    this.conversations.update(session);
+    return { ok: true, proposalLifecycleStatus: session.recipeProposalFinalization!.status };
+  }
+
   public async ingestCartExecutionReport(input: {
     conversationId?: string | null;
     approvedPlan: unknown;
@@ -939,6 +1331,7 @@ export class SmartCartAgent {
     const session = this.conversations.get(input.conversationId ?? undefined);
     const manifest = session?.recipeManifest ?? null;
     const catalog = session?.catalogResolution ?? null;
+    const finalization = session?.recipeProposalFinalization ?? null;
     const batchTelemetry = makeBrowserTelemetry(input.batchJob);
     return createSanitizedSessionReport({
       buildIdentity: input.extensionBuildIdentity,
@@ -969,7 +1362,51 @@ export class SmartCartAgent {
         catalogGeneration: catalog?.catalogGeneration ?? 0,
         manifestGeneration: manifest?.manifestGeneration ?? 0,
       },
-      proposalStatus: input.proposalStatus ?? catalog?.resolutionStatus ?? null,
+      catalogResolutionStatus: catalog?.resolutionStatus ?? null,
+      proposalLifecycleStatus: finalization?.status ?? null,
+      proposalCreated: finalization?.proposalCreated ?? false,
+      proposalResponseReturned: finalization?.proposalResponseReturned ?? false,
+      proposalUiAcknowledged: finalization?.proposalUiAcknowledged ?? false,
+      proposalDelivered: finalization?.proposalDelivered ?? false,
+      finalizationDiagnostics: finalization
+        ? {
+            postToolOutputAccepted: finalization.postToolOutputAccepted,
+            revalidationOutputAccepted: finalization.revalidationOutputAccepted,
+            revalidationIngestedCount: finalization.revalidationIngestedCount,
+            storeContextConfirmedCount: finalization.storeContextConfirmedCount,
+            contextUnconfirmedCount: finalization.contextUnconfirmedCount,
+            expectedStoreKey: finalization.expectedStoreKey,
+            observedStoreKey: finalization.observedStoreKey,
+            expectedFulfillmentMode: finalization.expectedFulfillmentMode,
+            observedFulfillmentMode: finalization.observedFulfillmentMode,
+            exactContextConfirmedCount: finalization.exactContextConfirmedCount,
+            contextUnconfirmedRequirementLabels: finalization.contextUnconfirmedRequirementLabels,
+            contextRetryCount: finalization.contextRetryCount,
+            manifestCandidatesLinkedCount: finalization.manifestCandidatesLinkedCount,
+            catalogResolutionStatus: finalization.catalogResolutionStatus,
+            catalogRequiredLiveVerificationCount:
+              finalization.catalogRequiredLiveVerificationCount,
+            modelContinuationAttempted: finalization.modelContinuationAttempted,
+            modelContinuationSucceeded: finalization.modelContinuationSucceeded,
+            modelLineageStatus: finalization.modelLineageStatus,
+            detachedResponseIdSuffix: finalization.detachedResponseIdSuffix,
+            continuationContextCreated: finalization.continuationContextCreated,
+            deterministicFinalizationAttempted:
+              finalization.deterministicFinalizationAttempted,
+            deterministicFinalizationSucceeded:
+              finalization.deterministicFinalizationSucceeded,
+            proposalCreated: finalization.proposalCreated,
+            proposalResponseReturned: finalization.proposalResponseReturned,
+            proposalUiAcknowledged: finalization.proposalUiAcknowledged,
+            proposalPersisted: finalization.proposalCreated,
+            proposalDelivered: finalization.proposalDelivered,
+            finalizationStage: finalization.lastStage,
+            finalizationErrorCode: finalization.lastErrorCode,
+            sanitizedTechnicalMessage: finalization.sanitizedTechnicalMessage,
+            responseIdSuffix: finalization.responseIdSuffix,
+          }
+        : null,
+      proposalStatus: input.proposalStatus ?? null,
       executionStatus: input.executionStatus ?? null,
       zeroWriteActions: input.zeroWriteActions ?? true,
       checkoutInvoked: input.checkoutInvoked ?? false,
@@ -998,6 +1435,10 @@ export class SmartCartAgent {
               budget.targetedRevalidationAttemptedRequirementIds,
             targetedRevalidationFailedRequirementIds:
               budget.targetedRevalidationFailedRequirementIds,
+            targetedRevalidationContextUnconfirmedRequirementIds:
+              budget.targetedRevalidationContextUnconfirmedRequirementIds,
+            targetedRevalidationContextBlockedRequirementIds:
+              budget.targetedRevalidationContextBlockedRequirementIds,
           }
         : {}),
     });
@@ -1106,6 +1547,103 @@ function makeModelCatalogResolutionSummary(result: RecipeCatalogResolutionResult
     zeroWriteActions: true,
     checkoutInvoked: false,
   });
+}
+
+function countManifestLinkedCandidates(session: ConversationSession): number {
+  const manifest = session.recipeManifest ?? null;
+  if (!manifest) {
+    return 0;
+  }
+  return manifest.output.ingredientRequirements
+    .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+    .filter((requirement) => {
+      const coverage = manifest.candidateCoverageState[requirement.requirementId];
+      return Boolean(coverage && coverage.candidateIds.length > 0);
+    }).length;
+}
+
+function catalogRecordHasFreshProposalEvidence(
+  record: NonNullable<ConversationSession["catalogResolution"]>["records"][number],
+): boolean {
+  return (
+    record.freshness.identity === "fresh" &&
+    record.freshness.price === "fresh" &&
+    record.freshness.availability === "fresh" &&
+    record.freshness.store === "fresh" &&
+    record.freshness.package === "fresh"
+  );
+}
+
+function errorCodeFromError(error: unknown): string {
+  if (error instanceof Error && /^[A-Z0-9_]{3,80}$/.test(error.message)) {
+    return error.message;
+  }
+  return "DETERMINISTIC_FINALIZATION_FAILED";
+}
+
+function createAuthoritativeContinuationContext(
+  session: ConversationSession,
+  cartProposal: NonNullable<ChatResponse["cartProposal"]>,
+  liveWritesEnabled: boolean,
+): AuthoritativeContinuationContext | null {
+  const manifest = session.recipeManifest;
+  if (!manifest) {
+    return null;
+  }
+  return {
+    manifestId: manifest.manifestId,
+    manifestGeneration: manifest.manifestGeneration,
+    proposalSummary: cartProposal.summary,
+    selectedRequirementLabels: cartProposal.items
+      .map((item) => item.requestedItem)
+      .filter((value): value is string => Boolean(value))
+      .slice(0, 80),
+    selectedCandidateLabels: cartProposal.items.map((item) => item.title).slice(0, 80),
+    storeLabel: session.latestConfirmedStore?.selectedStoreText ?? null,
+    storeKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
+    fulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? null,
+    liveWritesEnabled,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function messageWithAuthoritativeContinuationContext(
+  message: string,
+  context: AuthoritativeContinuationContext | null,
+): string {
+  if (!context) {
+    return message;
+  }
+  const selectedLines = context.selectedRequirementLabels
+    .map((label, index) => {
+      const selected = context.selectedCandidateLabels[index] ?? "selected Walmart product";
+      return `- ${label}: ${selected}`;
+    })
+    .slice(0, 12)
+    .join("\n");
+  return [
+    "SmartCart server-authoritative continuation context. This context is internal and should not be quoted verbatim.",
+    `Prior proposal: ${context.proposalSummary}`,
+    `Manifest generation: ${context.manifestGeneration}`,
+    `Store: ${context.storeLabel ?? "unknown"} (${context.fulfillmentMode ?? "unknown"})`,
+    `Mode: ${context.liveWritesEnabled ? "live writes enabled" : "read-only"}`,
+    selectedLines ? `Selected products:\n${selectedLines}` : "Selected products: not available",
+    "",
+    `User follow-up: ${message}`,
+  ].join("\n");
+}
+
+function labelsForRequirementIds(
+  session: ConversationSession,
+  requirementIds: readonly string[],
+): string[] {
+  const labels = new Map(
+    (session.recipeManifest?.output.ingredientRequirements ?? []).map((requirement) => [
+      requirement.requirementId,
+      requirement.displayName,
+    ]),
+  );
+  return uniqueSorted(requirementIds).map((requirementId) => labels.get(requirementId) ?? requirementId);
 }
 
 function makeCatalogBudgetReport(

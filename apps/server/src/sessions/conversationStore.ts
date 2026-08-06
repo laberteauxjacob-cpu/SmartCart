@@ -75,6 +75,68 @@ export interface RecipeCandidateObservation {
   resultStatus: BatchSearchWalmartProductsOutput["results"][number]["status"];
 }
 
+export interface RecipeProposalFinalizationState {
+  manifestId: string;
+  manifestGeneration: number;
+  catalogGeneration: number;
+  status:
+    | "not_ready"
+    | "ready_to_finalize"
+    | "finalizing"
+    | "proposal_created"
+    | "proposal_response_returned"
+    | "proposal_ui_acknowledged"
+    | "retryable_failure";
+  attemptCount: number;
+  lastStage: string | null;
+  lastErrorCode: string | null;
+  selectedCandidateIds: string[];
+  createdProposalHash: string | null;
+  proposalCreated: boolean;
+  proposalResponseReturned: boolean;
+  proposalUiAcknowledged: boolean;
+  proposalDelivered: boolean;
+  postToolOutputAccepted: boolean;
+  revalidationOutputAccepted: boolean;
+  revalidationIngestedCount: number;
+  storeContextConfirmedCount: number;
+  contextUnconfirmedCount: number;
+  expectedStoreKey: string | null;
+  observedStoreKey: string | null;
+  expectedFulfillmentMode: string | null;
+  observedFulfillmentMode: string | null;
+  exactContextConfirmedCount: number;
+  contextUnconfirmedRequirementLabels: string[];
+  contextRetryCount: number;
+  manifestCandidatesLinkedCount: number;
+  catalogResolutionStatus: string | null;
+  catalogRequiredLiveVerificationCount: number;
+  modelContinuationAttempted: boolean;
+  modelContinuationSucceeded: boolean;
+  modelLineageStatus: "attached" | "detached_after_deterministic_finalization";
+  detachedResponseIdSuffix: string | null;
+  continuationContextCreated: boolean;
+  deterministicFinalizationAttempted: boolean;
+  deterministicFinalizationSucceeded: boolean;
+  sanitizedTechnicalMessage: string | null;
+  responseIdSuffix: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthoritativeContinuationContext {
+  manifestId: string;
+  manifestGeneration: number;
+  proposalSummary: string;
+  selectedRequirementLabels: string[];
+  selectedCandidateLabels: string[];
+  storeLabel: string | null;
+  storeKey: string | null;
+  fulfillmentMode: string | null;
+  liveWritesEnabled: boolean;
+  createdAt: string;
+}
+
 export interface ManifestRevisionState {
   turnId: string;
   count: number;
@@ -206,6 +268,9 @@ export interface ConversationCatalogLiveSearchBudgetState {
   targetedRevalidationAttemptedRequirementIds: string[];
   targetedRevalidationSucceededRequirementIds: string[];
   targetedRevalidationFailedRequirementIds: string[];
+  targetedRevalidationContextUnconfirmedRequirementIds: string[];
+  targetedRevalidationContextBlockedRequirementIds: string[];
+  targetedRevalidationContextRetryRequirementIds: string[];
   catalogExpansionAuthorizationCount: number;
   catalogResolutionRerunCount: number;
   lastResolutionDidNotResetBudget: boolean;
@@ -219,6 +284,9 @@ export interface ConversationSession {
   status: ConversationStatus;
   lastOpenAIResponseId: string | null;
   responseHistory: ResponseHistoryItem[];
+  modelLineageStatus: "attached" | "detached_after_deterministic_finalization";
+  detachedResponseIdSuffix: string | null;
+  authoritativeContinuationContext: AuthoritativeContinuationContext | null;
   pendingToolCalls: PendingToolCall[];
   processedToolOutputs: Map<string, ProcessedToolOutput>;
   processedToolOutputBatches: Map<string, ChatResponse>;
@@ -227,6 +295,7 @@ export interface ConversationSession {
   recipeManifest?: ConversationRecipeManifestState | null;
   catalogResolution?: ConversationCatalogResolutionState | null;
   catalogLiveSearchBudget?: ConversationCatalogLiveSearchBudgetState | null;
+  recipeProposalFinalization?: RecipeProposalFinalizationState | null;
   manifestRevisionState?: ManifestRevisionState | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
@@ -257,6 +326,9 @@ export class ConversationStore {
       status: "idle",
       lastOpenAIResponseId: null,
       responseHistory: [],
+      modelLineageStatus: "attached",
+      detachedResponseIdSuffix: null,
+      authoritativeContinuationContext: null,
       pendingToolCalls: [],
       processedToolOutputs: new Map(),
       processedToolOutputBatches: new Map(),
@@ -265,6 +337,7 @@ export class ConversationStore {
       recipeManifest: null,
       catalogResolution: null,
       catalogLiveSearchBudget: null,
+      recipeProposalFinalization: null,
       manifestRevisionState: null,
       latestConfirmedStore: null,
       shoppingJob: null,
@@ -327,6 +400,11 @@ export function registerCandidate(
     manifestId?: string | null;
     requirementId?: string | null;
     originatingRequestId?: string | null;
+    batchId?: string | null;
+    storeKey?: string | null;
+    fulfillmentMode?: string | null;
+    extensionBuild?: string | null;
+    resultStatus?: RecipeCandidateObservation["resultStatus"];
   } = {},
 ): RegisteredCandidate {
   const record: RegisteredCandidate = {
@@ -356,12 +434,12 @@ export function registerCandidate(
       requirementId: linkage.requirementId,
       candidateId: record.candidateId,
       requestId: linkage.originatingRequestId ?? linkage.requirementId,
-      batchId: "manual",
-      storeKey: "unknown-store",
-      fulfillmentMode: "unknown",
-      extensionBuild: "unknown",
+      batchId: linkage.batchId ?? "manual",
+      storeKey: linkage.storeKey ?? "unknown-store",
+      fulfillmentMode: linkage.fulfillmentMode ?? "unknown",
+      extensionBuild: linkage.extensionBuild ?? "unknown",
       observedAt: record.observedAt,
-      resultStatus: "complete",
+      resultStatus: linkage.resultStatus ?? "complete",
     });
   }
   return record;
@@ -541,6 +619,7 @@ export function recordRecipeManifestOutput(
   if (!sameGeneration) {
     session.catalogResolution = null;
     session.catalogLiveSearchBudget = null;
+    session.recipeProposalFinalization = null;
   }
   return state;
 }
@@ -697,6 +776,9 @@ export function ensureCatalogLiveSearchBudgetState(
     targetedRevalidationAttemptedRequirementIds: [],
     targetedRevalidationSucceededRequirementIds: [],
     targetedRevalidationFailedRequirementIds: [],
+    targetedRevalidationContextUnconfirmedRequirementIds: [],
+    targetedRevalidationContextBlockedRequirementIds: [],
+    targetedRevalidationContextRetryRequirementIds: [],
     catalogExpansionAuthorizationCount: 0,
     catalogResolutionRerunCount: 0,
     lastResolutionDidNotResetBudget: false,
@@ -901,6 +983,21 @@ export function expandRecipeManifestRevalidationInput(
     throw new Error("RECIPE_MANIFEST_STALE");
   }
   const requestedRequirementIds = uniqueSorted(input.requirementIds);
+  const budgetState =
+    session.catalogLiveSearchBudget?.manifestId === manifest.manifestId &&
+    session.catalogLiveSearchBudget.manifestGeneration === manifest.manifestGeneration
+      ? session.catalogLiveSearchBudget
+      : null;
+  const contextRetryRequirementIds = requestedRequirementIds.filter((requirementId) =>
+    budgetState?.targetedRevalidationContextUnconfirmedRequirementIds.includes(requirementId),
+  );
+  if (budgetState && contextRetryRequirementIds.length > 0) {
+    budgetState.targetedRevalidationContextRetryRequirementIds = uniqueSorted([
+      ...budgetState.targetedRevalidationContextRetryRequirementIds,
+      ...contextRetryRequirementIds,
+    ]);
+    budgetState.updatedAt = new Date().toISOString();
+  }
   const workByRequirementId = new Map(
     catalogResolution.browserWorkItems
       .filter((item) => item.workType === "targeted_revalidation")
@@ -926,6 +1023,11 @@ export function expandRecipeManifestRevalidationInput(
       requestId: requirementId.slice(0, 80),
       manifestId: manifest.manifestId,
       requirementId,
+      expectedStore: session.latestConfirmedStore,
+      expectedStoreKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
+      expectedFulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? "unknown",
+      manifestGeneration: manifest.manifestGeneration,
+      catalogGeneration: catalogResolution.catalogGeneration,
       candidate: {
         candidateId: record.selectedOffer.offerId,
         itemId: record.selectedOffer.retailerIdentity.itemId,
@@ -1050,18 +1152,86 @@ export function recordRecipeManifestRevalidation(
     .filter((value): value is string => Boolean(value));
   const succeededRequirementIds: string[] = [];
   const failedRequirementIds: string[] = [];
+  const contextUnconfirmedRequirementIds: string[] = [];
+  const contextBlockedRequirementIds: string[] = [];
+  const linkedRequirementIds: string[] = [];
+  const priorBudget =
+    session.catalogLiveSearchBudget?.manifestId === manifest.manifestId &&
+    session.catalogLiveSearchBudget.manifestGeneration === manifest.manifestGeneration
+      ? session.catalogLiveSearchBudget
+      : null;
+  const priorContextUnconfirmed = new Set(
+    priorBudget?.targetedRevalidationContextUnconfirmedRequirementIds ?? [],
+  );
+  const observedAt = new Date().toISOString();
   for (const result of output.results) {
-    const requirementId = result.requirementId ?? requestById.get(result.requestId)?.requirementId ?? null;
+    const request = requestById.get(result.requestId);
+    const requirementId = result.requirementId ?? request?.requirementId ?? null;
     if (!requirementId) {
       continue;
     }
-    if (result.status === "complete") {
+    if (result.status === "complete" && result.contextConfirmed && result.candidate) {
       succeededRequirementIds.push(requirementId);
+      linkedRequirementIds.push(requirementId);
+      const existing = manifest.candidateCoverageState[requirementId];
+      manifest.candidateCoverageState[requirementId] = {
+        manifestId: manifest.manifestId,
+        manifestGeneration: manifest.manifestGeneration,
+        requirementId,
+        batchId: "catalog:targeted_revalidation",
+        requestId: result.requestId,
+        candidateIds: uniqueSorted([...(existing?.candidateIds ?? []), result.candidate.candidateId]),
+        observedAt,
+        resultStatus: "complete",
+        selectedCandidateId: existing?.selectedCandidateId ?? null,
+        manifestCartCoverage: existing?.manifestCartCoverage ?? null,
+      };
+      recordRecipeCandidateObservation(session, {
+        manifestId: manifest.manifestId,
+        manifestGeneration: manifest.manifestGeneration,
+        requirementId,
+        candidateId: result.candidate.candidateId,
+        requestId: result.requestId,
+        batchId: "catalog:targeted_revalidation",
+        storeKey:
+          result.observedStoreKey ??
+          output.storeKey ??
+          request?.expectedStoreKey ??
+          "unknown-store",
+        fulfillmentMode:
+          result.observedFulfillmentMode ??
+          output.fulfillmentMode ??
+          request?.expectedFulfillmentMode ??
+          "unknown",
+        extensionBuild: `catalog:${request?.catalogGeneration ?? "unknown"}`,
+        observedAt,
+        resultStatus: "complete",
+      });
+      continue;
+    }
+    if (result.status === "identity_verified_context_unconfirmed") {
+      if (
+        result.storeVerificationStatus === "CONFIRMED_DIFFERENT_STORE" ||
+        result.storeVerificationStatus === "FULFILLMENT_CHANGED" ||
+        priorContextUnconfirmed.has(requirementId)
+      ) {
+        contextBlockedRequirementIds.push(requirementId);
+      } else {
+        contextUnconfirmedRequirementIds.push(requirementId);
+      }
       continue;
     }
     if (result.status === "unavailable" || result.status === "failed") {
       failedRequirementIds.push(requirementId);
     }
+  }
+  if (linkedRequirementIds.length > 0) {
+    const required = manifest.output.ingredientRequirements
+      .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+      .map((requirement) => requirement.requirementId);
+    const searched = new Set([...manifest.searchedRequirementIds, ...linkedRequirementIds]);
+    manifest.searchedRequirementIds = [...searched].sort((left, right) => left.localeCompare(right));
+    manifest.unresolvedRequirementIds = required.filter((requirementId) => !searched.has(requirementId));
   }
   const budgetState = recordTargetedRevalidationAttempt(
     session,
@@ -1075,8 +1245,20 @@ export function recordRecipeManifestRevalidation(
   budgetState.targetedRevalidationFailedRequirementIds = uniqueSorted([
     ...budgetState.targetedRevalidationFailedRequirementIds,
     ...failedRequirementIds,
-  ]);
-  budgetState.updatedAt = new Date().toISOString();
+  ]).filter((requirementId) => !succeededRequirementIds.includes(requirementId));
+  budgetState.targetedRevalidationContextUnconfirmedRequirementIds = uniqueSorted([
+    ...budgetState.targetedRevalidationContextUnconfirmedRequirementIds,
+    ...contextUnconfirmedRequirementIds,
+  ]).filter(
+    (requirementId) =>
+      !succeededRequirementIds.includes(requirementId) &&
+      !contextBlockedRequirementIds.includes(requirementId),
+  );
+  budgetState.targetedRevalidationContextBlockedRequirementIds = uniqueSorted([
+    ...budgetState.targetedRevalidationContextBlockedRequirementIds,
+    ...contextBlockedRequirementIds,
+  ]).filter((requirementId) => !succeededRequirementIds.includes(requirementId));
+  budgetState.updatedAt = observedAt;
 }
 
 export function recordShoppingJobPhase(

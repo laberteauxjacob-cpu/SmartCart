@@ -84,6 +84,8 @@ export interface RecipeCatalogResolutionInput {
   broadLiveSearchAttemptedRequirementIds?: readonly string[];
   targetedRevalidationAttemptedRequirementIds?: readonly string[];
   targetedRevalidationFailedRequirementIds?: readonly string[];
+  targetedRevalidationContextUnconfirmedRequirementIds?: readonly string[];
+  targetedRevalidationContextBlockedRequirementIds?: readonly string[];
 }
 
 export interface CatalogResolutionServiceOptions {
@@ -285,6 +287,12 @@ export function createCatalogResolutionService(
           targetedRevalidationFailedRequirementIds: new Set(
             input.targetedRevalidationFailedRequirementIds ?? [],
           ),
+          targetedRevalidationContextUnconfirmedRequirementIds: new Set(
+            input.targetedRevalidationContextUnconfirmedRequirementIds ?? [],
+          ),
+          targetedRevalidationContextBlockedRequirementIds: new Set(
+            input.targetedRevalidationContextBlockedRequirementIds ?? [],
+          ),
         },
       );
       const broadLiveSearchUsed = browserWorkItems.filter(
@@ -360,6 +368,8 @@ export function browserWorkFromCatalogResolution(
     excludedBroadLiveSearchRequirementIds?: ReadonlySet<string>;
     targetedRevalidationAttemptedRequirementIds?: ReadonlySet<string>;
     targetedRevalidationFailedRequirementIds?: ReadonlySet<string>;
+    targetedRevalidationContextUnconfirmedRequirementIds?: ReadonlySet<string>;
+    targetedRevalidationContextBlockedRequirementIds?: ReadonlySet<string>;
   } = {},
 ): CatalogBrowserWorkItem[] {
   const byRequirementId = new Map(requirements.map((requirement) => [requirement.requirementId, requirement]));
@@ -371,12 +381,33 @@ export function browserWorkFromCatalogResolution(
     options.targetedRevalidationAttemptedRequirementIds ?? new Set<string>();
   const targetedRevalidationFailedRequirementIds =
     options.targetedRevalidationFailedRequirementIds ?? new Set<string>();
+  const targetedRevalidationContextUnconfirmedRequirementIds =
+    options.targetedRevalidationContextUnconfirmedRequirementIds ?? new Set<string>();
+  const targetedRevalidationContextBlockedRequirementIds =
+    options.targetedRevalidationContextBlockedRequirementIds ?? new Set<string>();
   for (const resolution of resolutions) {
     const requirement = byRequirementId.get(resolution.requirementId);
     if (!requirement) {
       continue;
     }
     if (resolution.selectedOffer && resolution.liveVerificationRequired) {
+      if (targetedRevalidationContextBlockedRequirementIds.has(requirement.requirementId)) {
+        continue;
+      }
+      if (targetedRevalidationContextUnconfirmedRequirementIds.has(requirement.requirementId)) {
+        work.push({
+          requirementId: requirement.requirementId,
+          label: requirement.displayName,
+          workType: "targeted_revalidation",
+          reason: "refresh Walmart context and retry exact product",
+          query: requirement.preferredSearchQuery ?? requirement.displayName,
+          preferredPackageText: requirement.preferredPackageText ?? "",
+          selectedCandidateId: resolution.selectedOffer.offerId,
+          itemId: resolution.selectedOffer.retailerIdentity.itemId,
+          canonicalProductUrl: resolution.selectedOffer.retailerIdentity.canonicalProductUrl,
+        });
+        continue;
+      }
       if (targetedRevalidationFailedRequirementIds.has(requirement.requirementId)) {
         if (
           broadLiveSearchCount >= broadLiveSearchBudget ||
@@ -527,7 +558,12 @@ async function ingestRevalidationOutput(
   const existingOffers = new Map((await repository.getRetailerOffers()).map((offer) => [offer.offerId, offer]));
   let ingested = 0;
   for (const result of output.results) {
-    if ((result.status !== "complete" && result.status !== "unavailable") || !result.candidate) {
+    if (
+      (result.status !== "complete" &&
+        result.status !== "unavailable" &&
+        result.status !== "identity_verified_context_unconfirmed") ||
+      !result.candidate
+    ) {
       continue;
     }
     const existingOffer = existingOffers.get(result.candidate.candidateId);
@@ -554,11 +590,20 @@ async function ingestRevalidationOutput(
       sponsored: false,
     };
     await repository.upsertRetailerOffer(refreshedOffer);
+    ingested += 1;
+    if (
+      !result.contextConfirmed ||
+      !result.observedStoreKey ||
+      result.observedFulfillmentMode === "unknown" ||
+      (result.status === "complete" && (!result.priceObserved || !result.availabilityObserved))
+    ) {
+      continue;
+    }
     await repository.upsertStoreObservation({
-      observationId: `obs:${result.candidate.candidateId}:${output.storeKey ?? "unknown-store"}:${catalogFulfillmentMode(output.fulfillmentMode)}`,
+      observationId: `obs:${result.candidate.candidateId}:${result.observedStoreKey}:${catalogFulfillmentMode(result.observedFulfillmentMode)}`,
       offerId: result.candidate.candidateId,
-      store: { storeKey: output.storeKey ?? "unknown-store", visibleStoreId: null, label: null },
-      fulfillmentMode: catalogFulfillmentMode(output.fulfillmentMode),
+      store: { storeKey: result.observedStoreKey, visibleStoreId: null, label: null },
+      fulfillmentMode: catalogFulfillmentMode(result.observedFulfillmentMode),
       price: result.candidate.currentPrice,
       availability: result.status === "complete" && result.candidate.inStock ? "in_stock" : "out_of_stock",
       observedPackage: refreshedOffer.package,
@@ -566,7 +611,6 @@ async function ingestRevalidationOutput(
       source: "known_candidate_revalidation",
       schemaVersion: CatalogSchemaVersion,
     });
-    ingested += 1;
   }
   return ingested;
 }

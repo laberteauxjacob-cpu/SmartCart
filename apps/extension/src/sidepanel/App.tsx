@@ -181,6 +181,11 @@ async function postJson<TResponse>(path: string, body: unknown): Promise<TRespon
   return (await response.json()) as TResponse;
 }
 
+function proposalHashFromResponse(response: ChatResponse): string | null {
+  const hash = response.diagnostics?.proposalHash;
+  return typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash) ? hash : null;
+}
+
 export function App() {
   const [timeline, dispatchTimeline] = useReducer(timelineReducer, undefined, createTimelineState);
   const [input, setInput] = useState("");
@@ -684,12 +689,24 @@ export function App() {
         onStatus: (text) => appendMessage("status", text),
         onShoppingProgress: commitShoppingProgress,
         isCanceled: () => cancelRequestedRef.current,
-        onProposalReady: (response) => {
+        onProposalReady: async (response) => {
           commitShoppingProgress((current) =>
             current ? { ...current, phase: "PROPOSAL_READY" } : current,
           );
           commitProposal(response.cartProposal);
           setApprovedPlan(response.approvedPlan ?? null);
+          const proposalHash = proposalHashFromResponse(response);
+          if (proposalHash && response.cartProposal?.manifestId) {
+            try {
+              await postJson("/api/proposals/delivery-ack", {
+                conversationId: response.conversationId,
+                manifestId: response.cartProposal.manifestId,
+                proposalHash,
+              });
+            } catch {
+              // A delivery ack is diagnostic lifecycle state only; the proposal remains visible.
+            }
+          }
         },
         onError: (message) => {
           conversationLoopError = true;

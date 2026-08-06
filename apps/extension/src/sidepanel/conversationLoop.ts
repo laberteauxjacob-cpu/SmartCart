@@ -62,7 +62,7 @@ export interface SmartCartConversationLoopOptions {
   onStatus: (text: string) => void;
   onShoppingProgress?: (update: ShoppingProgressUpdate) => void;
   isCanceled?: () => boolean;
-  onProposalReady: (response: ChatResponse) => void;
+  onProposalReady: (response: ChatResponse) => Promise<void> | void;
   onError: (message: string) => void;
   maxSteps?: number;
 }
@@ -74,6 +74,20 @@ export function toolProgressText(toolCall: ToolCall): string {
   }
   if (toolCall.toolName === "calculate_recipe_manifest") {
     return "Calculating recipe quantities and consolidating ingredients...";
+  }
+  if (toolCall.toolName === "get_walmart_context") {
+    return "Checking your Walmart store...";
+  }
+  if (toolCall.toolName === "revalidate_walmart_candidates") {
+    const requests = Array.isArray(toolCall.arguments.requests)
+      ? toolCall.arguments.requests
+      : Array.isArray(toolCall.arguments.requirementIds)
+        ? toolCall.arguments.requirementIds
+        : [];
+    const count = requests.length;
+    return count > 0
+      ? `Refreshing ${count} known Walmart products...`
+      : "Refreshing known Walmart products...";
   }
   if (toolCall.toolName === "get_visible_product_candidates") {
     const requestedItem = String(toolCall.arguments.requestedItem ?? "products");
@@ -128,7 +142,7 @@ export async function runSmartCartConversationLoop(
       options.onAssistantText(response.assistantText);
     }
     if (response.status === "proposal_ready" && response.cartProposal) {
-      options.onProposalReady(response);
+      await options.onProposalReady(response);
       return;
     }
     if (response.status === "requires_tools") {
@@ -175,6 +189,9 @@ export async function runSmartCartConversationLoop(
         }
       }
       nextPayload = { toolOutputs: outputs };
+      if (outputs.some((output) => output.toolName === "revalidate_walmart_candidates")) {
+        options.onStatus("Preparing your cart proposal...");
+      }
       continue;
     }
     return;

@@ -19,6 +19,7 @@ import {
 import { submitWalmartHeaderSearch } from "./walmart/walmartSearchSubmitter.js";
 import { waitForStablePage } from "./walmart/walmartWaitForStablePage.js";
 import { normalizeWalmartUrl } from "./walmart/walmartUrls.js";
+import { storeVerificationStatusForRevalidation } from "./walmart/revalidationContext.js";
 
 async function executeTool(toolCall: ToolCall, documentId: string): Promise<unknown> {
   await waitForStablePage();
@@ -65,6 +66,26 @@ async function revalidateCurrentProductPage(
   const candidate = (request.candidate ?? {}) as Record<string, unknown>;
   const observed = parseCurrentProductIdentity();
   const context = await getWalmartContext(documentId);
+  const expectedStoreKey =
+    typeof request.expectedStoreKey === "string" ? request.expectedStoreKey : null;
+  const expectedFulfillmentMode =
+    request.expectedFulfillmentMode === "pickup" ||
+    request.expectedFulfillmentMode === "delivery" ||
+    request.expectedFulfillmentMode === "shipping" ||
+    request.expectedFulfillmentMode === "in-store"
+      ? request.expectedFulfillmentMode
+      : null;
+  const observedStoreKey =
+    context.storeContext?.normalizedStoreKey ?? context.normalizedStoreKey ?? null;
+  const observedFulfillmentMode = context.storeContext?.fulfillmentMode ?? context.fulfillmentMode;
+  const storeVerificationStatus = storeVerificationStatusForRevalidation({
+    expectedStoreKey,
+    expectedFulfillmentMode,
+    observedStoreKey,
+    observedFulfillmentMode,
+    selectedStoreConfirmed: context.storeContext?.selectedStoreConfirmed ?? context.selectedStoreConfirmed,
+  });
+  const contextConfirmed = storeVerificationStatus === "CONFIRMED_SAME_STORE";
   const expectedItemId = typeof candidate.itemId === "string" ? candidate.itemId : null;
   const observedItemId = observed.itemId;
   const challengeDetected = context.challengeDetected || detectChallenge();
@@ -82,6 +103,14 @@ async function revalidateCurrentProductPage(
       requirementId,
       status: "challenge",
       candidate: null,
+      identityVerified: false,
+      packageVerified: false,
+      priceObserved: false,
+      availabilityObserved: false,
+      storeVerificationStatus,
+      observedStoreKey,
+      observedFulfillmentMode,
+      contextConfirmed: false,
       challengeDetected: true,
       diagnosticCode: "WALMART_HUMAN_VERIFICATION",
     };
@@ -93,15 +122,33 @@ async function revalidateCurrentProductPage(
       requirementId,
       status: "failed",
       candidate: null,
+      identityVerified: false,
+      packageVerified: false,
+      priceObserved: false,
+      availabilityObserved: false,
+      storeVerificationStatus,
+      observedStoreKey,
+      observedFulfillmentMode,
+      contextConfirmed,
       challengeDetected: false,
       diagnosticCode: "TARGETED_REVALIDATION_IDENTITY_MISMATCH",
     };
   }
+  const packageVerified = Boolean(observed.sizeText ?? candidate.sizeText);
+  const priceObserved = observed.currentPrice !== null;
+  const availabilityObserved = typeof observed.inStock === "boolean";
+  const proposalReady = contextConfirmed && packageVerified && priceObserved && availabilityObserved;
+  const status =
+    proposalReady && observed.inStock
+      ? "complete"
+      : proposalReady && !observed.inStock
+        ? "unavailable"
+        : "identity_verified_context_unconfirmed";
   return {
     requestId,
     manifestId,
     requirementId,
-    status: observed.inStock ? "complete" : "unavailable",
+    status,
     candidate: {
       candidateId:
         typeof candidate.candidateId === "string" ? candidate.candidateId : requestId,
@@ -119,8 +166,16 @@ async function revalidateCurrentProductPage(
       productUrl: observed.canonicalProductUrl,
       addButtonVisible: false,
     },
+    identityVerified: true,
+    packageVerified,
+    priceObserved,
+    availabilityObserved,
+    storeVerificationStatus,
+    observedStoreKey,
+    observedFulfillmentMode,
+    contextConfirmed,
     challengeDetected: false,
-    diagnosticCode: null,
+    diagnosticCode: proposalReady ? null : "TARGETED_REVALIDATION_CONTEXT_UNCONFIRMED",
   };
 }
 
