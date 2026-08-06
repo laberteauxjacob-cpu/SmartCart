@@ -32,14 +32,18 @@ import {
   BatchSearchWalmartProductsInputSchema,
   ModelRecipeManifestInputSchema,
   parseBatchSearchExecutionInput,
+  RevalidateWalmartCandidatesInputSchema,
   toCanonicalBatchSearchInput,
 } from "@smartcart/contracts";
 import {
+  calculateRecipeManifest,
   RecipeManifestOutputSchema,
   type RecipeManifestOutput,
 } from "@smartcart/recipe-core";
 import { sessionReportContainsProhibitedData } from "@smartcart/platform-core";
+import { toolProgressText } from "../apps/extension/src/sidepanel/conversationLoop.js";
 import { SmartCartAgent, type SmartCartResponsesClient } from "../apps/server/src/agent/smartCartAgent.js";
+import { normalizeModelRecipeManifestInput } from "../apps/server/src/agent/recipeManifestNormalizer.js";
 import type { SmartCartConfig } from "../apps/server/src/config.js";
 import {
   FileBackedCatalogRepository,
@@ -392,6 +396,7 @@ describe("catalog live workflow integration", () => {
 
   it("removes browser work after successful targeted revalidation", async () => {
     const { session, manifest, service } = await makeStaleCatalogSession();
+    session.latestConfirmedStore = walmartStore("mesa", "pickup");
     const expanded = expandRecipeManifestRevalidationInput(session, {
       jobId: "revalidate-success",
       manifestId: manifest.manifestId,
@@ -415,8 +420,157 @@ describe("catalog live workflow integration", () => {
     expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
   });
 
+  it("deterministically finalizes a six-item warm targeted-revalidation proposal without a model continuation", async () => {
+    const store = new ConversationStore();
+    const manifestInput = sixRequirementModelManifestInput();
+    const warmManifest = RecipeManifestOutputSchema.parse(
+      calculateRecipeManifest(normalizeModelRecipeManifestInput(manifestInput)),
+    );
+    const requirements = canonicalRequirementsFromManifest(warmManifest);
+    const repository = new InMemoryCatalogRepository(
+      seedCatalogForRequirements(requirements, {
+        warmPercent: 1,
+        now,
+        stalePriceRequirementIds: new Set(requirements.map((requirement) => requirement.requirementId)),
+      }),
+    );
+    const service = createCatalogResolutionService({ repository });
+    const client = new TargetedRevalidationFinalizationClient(manifestInput);
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => client,
+      catalogResolutionService: service,
+    });
+
+    const contextResponse = await agent.chat({
+      message: "Make a six-item warm catalog recipe proposal.",
+      toolOutputs: [],
+    });
+    expect(contextResponse.status).toBe("requires_tools");
+    expect(contextResponse.toolCalls[0]?.toolName).toBe("get_walmart_context");
+
+    const revalidationResponse = await agent.chat({
+      conversationId: contextResponse.conversationId,
+      toolOutputs: [makeToolOutput(contextResponse.toolCalls[0]!, makeRetailerContext("mesa", "pickup"))],
+    });
+    expect(revalidationResponse.status).toBe("requires_tools");
+    const revalidationCall = revalidationResponse.toolCalls[0]!;
+    expect(revalidationCall.toolName).toBe("revalidate_walmart_candidates");
+    const revalidationInput = RevalidateWalmartCandidatesInputSchema.parse(revalidationCall.arguments);
+    expect(revalidationInput.requests).toHaveLength(6);
+    expect(revalidationInput.requests.every((request) => request.expectedStoreKey === "mesa")).toBe(true);
+    expect(revalidationInput.requests.every((request) => request.expectedFulfillmentMode === "pickup")).toBe(true);
+
+    const proposalResponse = await agent.chat({
+      conversationId: revalidationResponse.conversationId,
+      toolOutputs: [makeToolOutput(revalidationCall, makeRevalidationOutput(revalidationInput, "complete"))],
+    });
+    const session = store.get(revalidationResponse.conversationId)!;
+
+    expect(proposalResponse.status).toBe("proposal_ready");
+    expect(proposalResponse.cartProposal?.proposalMode).toBe("recipe_manifest");
+    expect(proposalResponse.cartProposal?.items).toHaveLength(6);
+    expect(proposalResponse.cartProposal?.items.map((item) => item.requirementId)).toEqual(
+      requirements.map((requirement) => requirement.requirementId),
+    );
+    expect(client.revalidationContinuationCalls).toBe(0);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationAttemptedRequirementIds).toHaveLength(6);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationSucceededRequirementIds).toHaveLength(6);
+    expect(session.catalogResolution?.browserWorkItems).toEqual([]);
+    expect(session.catalogResolution?.summary.catalogHits).toBe(6);
+    expect(
+      session.catalogResolution?.records.every(
+        (record) =>
+          record.freshness.identity === "fresh" &&
+          record.freshness.price === "fresh" &&
+          record.freshness.availability === "fresh" &&
+          record.freshness.store === "fresh" &&
+          record.freshness.package === "fresh" &&
+          !record.liveVerificationRequired &&
+          record.verificationRequirements.length === 0,
+      ),
+    ).toBe(true);
+    expect(session.recipeManifest?.unresolvedRequirementIds).toEqual([]);
+    expect(session.recipeProposalFinalization).toMatchObject({
+      status: "proposal_delivered",
+      attemptCount: 1,
+      revalidationOutputAccepted: true,
+      revalidationIngestedCount: 6,
+      storeContextConfirmedCount: 6,
+      contextUnconfirmedCount: 0,
+      manifestCandidatesLinkedCount: 6,
+      deterministicFinalizationAttempted: true,
+      deterministicFinalizationSucceeded: true,
+      proposalCreated: true,
+      proposalDelivered: true,
+    });
+    for (const item of proposalResponse.cartProposal?.items ?? []) {
+      expect(
+        session.recipeManifest?.candidateCoverageState[item.requirementId!]?.candidateIds,
+      ).toContain(item.candidateId);
+    }
+    expect(proposalResponse.cartProposal?.items.every((item) => item.quantity === 1)).toBe(true);
+    expect(proposalResponse.approvedPlan?.items).toHaveLength(6);
+  });
+
+  it("does not treat identity-only targeted revalidation as verified live", async () => {
+    const { session, manifest, service, repository } = await makeStaleCatalogSession();
+    session.latestConfirmedStore = walmartStore("mesa", "pickup");
+    const before = (await repository.exportDiagnostics()).storeObservations.length;
+    const expanded = expandRecipeManifestRevalidationInput(session, {
+      jobId: "revalidate-context-unconfirmed",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+    });
+    const output = makeRevalidationOutput(expanded, "identity_verified_context_unconfirmed");
+
+    recordRecipeManifestRevalidation(session, expanded, output);
+    expect(await service.ingestRevalidationOutput(expanded, output)).toBe(1);
+    const rerun = await resolveAndRecordCatalog(service, session, manifest);
+    const after = (await repository.exportDiagnostics()).storeObservations.length;
+
+    expect(after).toBe(before);
+    expect(rerun.output.resolutions[0]?.proposalState).not.toBe("verified_live");
+    expect(rerun.browserWorkItems[0]).toMatchObject({
+      requirementId: "req-00",
+      workType: "live_search",
+    });
+    expect(session.recipeManifest?.unresolvedRequirementIds).toEqual(["req-00"]);
+  });
+
+  it("does not write current-store observations for mismatched revalidation context", async () => {
+    const { session, manifest, service, repository } = await makeStaleCatalogSession();
+    session.latestConfirmedStore = walmartStore("mesa", "pickup");
+    const before = (await repository.exportDiagnostics()).storeObservations.length;
+    const expanded = expandRecipeManifestRevalidationInput(session, {
+      jobId: "revalidate-store-mismatch",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+    });
+    const output = makeRevalidationOutput(expanded, "identity_verified_context_unconfirmed");
+    output.results[0] = {
+      ...output.results[0]!,
+      storeVerificationStatus: "CONFIRMED_DIFFERENT_STORE",
+      observedStoreKey: "tempe",
+      observedFulfillmentMode: "pickup",
+      contextConfirmed: false,
+      diagnosticCode: "TARGETED_REVALIDATION_STORE_MISMATCH",
+    };
+
+    recordRecipeManifestRevalidation(session, expanded, output);
+    expect(await service.ingestRevalidationOutput(expanded, output)).toBe(1);
+    await resolveAndRecordCatalog(service, session, manifest);
+    const after = (await repository.exportDiagnostics()).storeObservations.length;
+
+    expect(after).toBe(before);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationSucceededRequirementIds).toEqual([]);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationFailedRequirementIds).toEqual(["req-00"]);
+  });
+
   it("allows one bounded broad-search fallback after unavailable targeted revalidation", async () => {
     const { session, manifest, service } = await makeStaleCatalogSession();
+    session.latestConfirmedStore = walmartStore("mesa", "pickup");
     const expanded = expandRecipeManifestRevalidationInput(session, {
       jobId: "revalidate-unavailable",
       manifestId: manifest.manifestId,
@@ -937,6 +1091,27 @@ describe("catalog live workflow integration", () => {
     expect(report.json.checkoutInvoked).toBe(false);
     expect(sessionReportContainsProhibitedData(report)).toBe(false);
   });
+
+  it("uses distinct customer-safe progress labels for store context, revalidation, and finalization", () => {
+    expect(
+      toolProgressText({
+        callId: "call-context",
+        toolName: "get_walmart_context",
+        arguments: {},
+        turnId: "00000000-0000-4000-8000-000000000001",
+        openAIResponseId: "resp-context",
+      }),
+    ).toBe("Checking your Walmart store...");
+    expect(
+      toolProgressText({
+        callId: "call-revalidate",
+        toolName: "revalidate_walmart_candidates",
+        arguments: { requirementIds: ["req-a", "req-b", "req-c", "req-d", "req-e", "req-f"] },
+        turnId: "00000000-0000-4000-8000-000000000002",
+        openAIResponseId: "resp-revalidate",
+      }),
+    ).toBe("Refreshing 6 known Walmart products...");
+  });
 });
 
 class CatalogAwareRecipeClient implements SmartCartResponsesClient {
@@ -1088,6 +1263,78 @@ class TerminalBatchLifecycleClient implements SmartCartResponsesClient {
   }
 }
 
+class TargetedRevalidationFinalizationClient implements SmartCartResponsesClient {
+  public revalidationContinuationCalls = 0;
+
+  public constructor(private readonly manifestInput: ModelRecipeManifestInput) {}
+
+  async runUserMessage(turnId: string): Promise<ResponsesStepResult> {
+    return {
+      responseId: "resp-targeted-context",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [
+        {
+          callId: "call-targeted-context",
+          toolName: "get_walmart_context",
+          arguments: {},
+          turnId,
+          openAIResponseId: "resp-targeted-context",
+        },
+      ],
+      cartProposal: null,
+    };
+  }
+
+  async runToolOutputs(
+    turnId: string,
+    _previousResponseId: string,
+    outputs: ValidatedToolOutputForOpenAI[],
+  ): Promise<ResponsesStepResult> {
+    const output = outputs[0]?.output;
+    if (isRetailerContextOutput(output)) {
+      return {
+        responseId: "resp-targeted-manifest",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          {
+            callId: "call-targeted-manifest",
+            toolName: "calculate_recipe_manifest",
+            arguments: this.manifestInput,
+            turnId,
+            openAIResponseId: "resp-targeted-manifest",
+          },
+        ],
+        cartProposal: null,
+      };
+    }
+    if (isRecipeManifestOutput(output)) {
+      return {
+        responseId: "resp-targeted-revalidation",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          {
+            callId: "call-targeted-revalidation",
+            toolName: "revalidate_walmart_candidates",
+            arguments: {
+              jobId: "job-targeted-revalidation",
+              manifestId: output.manifestId,
+              requirementIds: output.catalogResolution?.targetedRevalidationRequirementIds ?? [],
+            },
+            turnId,
+            openAIResponseId: "resp-targeted-revalidation",
+          },
+        ],
+        cartProposal: null,
+      };
+    }
+    this.revalidationContinuationCalls += 1;
+    throw new Error("model continuation should not be required after targeted revalidation");
+  }
+}
+
 class FreshManifestCatalogService implements CatalogResolutionService {
   readonly repository = new InMemoryCatalogRepository();
   readonly productionProviders = productionCandidateProviders();
@@ -1236,8 +1483,78 @@ function fiveRequirementModelManifestInput(): ModelRecipeManifestInput {
   });
 }
 
+function sixRequirementModelManifestInput(): ModelRecipeManifestInput {
+  const entries = [
+    ["custom:boneless-skinless-chicken-breast", "Boneless skinless chicken breast"],
+    ["custom:bell-pepper", "Bell pepper"],
+    ["custom:fresh-green-beans", "Fresh green beans"],
+    ["custom:large-eggs", "Large eggs"],
+    ["custom:lemon", "Lemon"],
+    ["custom:yellow-onion", "Yellow onion"],
+  ] as const;
+  return ModelRecipeManifestInputSchema.parse({
+    planningMetadata: {
+      planId: "targeted-revalidation-finalization",
+      title: "Targeted revalidation finalization",
+      eventType: "test",
+    },
+    audienceSegments: [{ segmentId: "guests", label: "Guests", count: 6, servingMultiplier: 1 }],
+    serviceGroups: [],
+    dishes: entries.map(([_ingredientId, displayName], index) => ({
+      dishId: `targeted-dish-${index}`,
+      name: `${displayName} dish`,
+      recipeId: `targeted-recipe-${index}`,
+      demand: {
+        mode: "fixed",
+        target: { value: 1, unit: "serving" },
+        roundingPolicy: "none",
+      },
+      required: true,
+    })),
+    recipes: entries.map(([ingredientId, displayName], index) => ({
+      mode: "generated",
+      recipeId: `targeted-recipe-${index}`,
+      name: `${displayName} recipe`,
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 1, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId,
+          displayName,
+          quantity: { value: 1, unit: "each" },
+          required: true,
+          form: "standard",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "",
+    })),
+    pantryInventory: [],
+    customIngredients: entries.map(([ingredientId, displayName]) => ({
+      ingredientId,
+      displayName,
+      aliases: [],
+      dimension: "count",
+      form: "standard",
+      preparation: null,
+      substitutionGroup: null,
+      densityReference: null,
+      preferredSearchQuery: displayName,
+      shoppingUnit: "each",
+      packagePreference: "1 count",
+      ambiguousMergeOf: [],
+    })),
+  });
+}
+
 function isRecipeManifestOutput(value: unknown): value is RecipeManifestOutput {
   return RecipeManifestOutputSchema.safeParse(value).success;
+}
+
+function isRetailerContextOutput(value: unknown): boolean {
+  return Boolean(value && typeof value === "object" && "isWalmart" in value && "storeContext" in value);
 }
 
 function makeToolOutput(toolCall: ToolCall, output: unknown): ToolOutput {
@@ -1247,6 +1564,25 @@ function makeToolOutput(toolCall: ToolCall, output: unknown): ToolOutput {
     turnId: toolCall.turnId,
     openAIResponseId: toolCall.openAIResponseId,
     output,
+  };
+}
+
+function makeRetailerContext(storeKey: string, fulfillmentMode: "pickup" | "delivery") {
+  const store = walmartStore(storeKey, fulfillmentMode);
+  return {
+    isWalmart: true,
+    pageType: "search",
+    fulfillmentMode,
+    selectedStoreText: store.selectedStoreText,
+    selectedStoreConfirmed: true,
+    storeDetectionSource: "test",
+    normalizedStoreKey: store.normalizedStoreKey,
+    visibleStoreId: store.visibleStoreId,
+    storeContext: store,
+    documentNonce: "test-document",
+    signedInHint: true,
+    challengeDetected: false,
+    currentUrl: "https://www.walmart.com/search?q=test",
   };
 }
 
@@ -1594,7 +1930,12 @@ function makeBatchOutputForRequests(input: BatchSearchWalmartProductsInput): Bat
 
 function makeRevalidationOutput(
   input: RevalidateWalmartCandidatesInput,
-  status: "complete" | "unavailable" | "failed" | "challenge",
+  status:
+    | "complete"
+    | "identity_verified_context_unconfirmed"
+    | "unavailable"
+    | "failed"
+    | "challenge",
 ): RevalidateWalmartCandidatesOutput {
   return {
     jobId: input.jobId,
@@ -1606,7 +1947,7 @@ function makeRevalidationOutput(
       requirementId: request.requirementId ?? null,
       status,
       candidate:
-        status === "failed"
+        status === "failed" || status === "challenge"
           ? null
           : {
               ...request.candidate,
@@ -1614,6 +1955,28 @@ function makeRevalidationOutput(
               inStock: status === "complete",
               fulfillmentText: status === "complete" ? "pickup" : "out_of_stock",
             },
+      identityVerified: status !== "failed" && status !== "challenge",
+      packageVerified: status !== "failed" && status !== "challenge",
+      priceObserved: status !== "failed" && status !== "challenge",
+      availabilityObserved: status !== "failed" && status !== "challenge",
+      storeVerificationStatus:
+        status === "identity_verified_context_unconfirmed"
+          ? "STORE_CONTEXT_UNCONFIRMED"
+          : status === "failed" || status === "challenge"
+            ? null
+            : "CONFIRMED_SAME_STORE",
+      observedStoreKey:
+        status === "identity_verified_context_unconfirmed" || status === "failed" || status === "challenge"
+          ? null
+          : "mesa",
+      observedFulfillmentMode:
+        status === "identity_verified_context_unconfirmed" || status === "failed" || status === "challenge"
+          ? "unknown"
+          : "pickup",
+      contextConfirmed:
+        status !== "identity_verified_context_unconfirmed" &&
+        status !== "failed" &&
+        status !== "challenge",
       challengeDetected: status === "challenge",
       diagnosticCode: status === "complete" ? null : `REVALIDATION_${status.toUpperCase()}`,
     })),

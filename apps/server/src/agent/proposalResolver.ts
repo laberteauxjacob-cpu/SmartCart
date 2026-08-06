@@ -384,6 +384,84 @@ export function auditAndResolveRecipeProposal(
   });
 }
 
+export function buildCatalogBackedRecipeProposal(session: ConversationSession): CartProposal | null {
+  const manifest = session.recipeManifest ?? null;
+  const catalog = session.catalogResolution ?? null;
+  if (!manifest || !catalog) {
+    return null;
+  }
+  if (
+    catalog.manifestId !== manifest.manifestId ||
+    catalog.manifestGeneration !== manifest.manifestGeneration ||
+    catalog.resolutionStatus !== "complete" ||
+    catalog.browserWorkItems.length > 0 ||
+    catalog.unresolvedRequirementIds.length > 0 ||
+    manifest.unresolvedRequirementIds.length > 0
+  ) {
+    return null;
+  }
+
+  const recordsByRequirementId = new Map(
+    catalog.records.map((record) => [record.requirementId, record]),
+  );
+  const requiredRequirements = manifest.output.ingredientRequirements
+    .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+    .filter((requirement) => !requirementIsFullyCoveredByCart(manifest, requirement.requirementId));
+  if (requiredRequirements.length === 0) {
+    return null;
+  }
+
+  const items: ProposalItemReference[] = [];
+  for (const requirement of requiredRequirements) {
+    const record = recordsByRequirementId.get(requirement.requirementId);
+    if (
+      !record?.selectedOffer ||
+      record.liveVerificationRequired ||
+      record.verificationRequirements.length > 0 ||
+      !catalogRecordIsProposalReady(record)
+    ) {
+      return null;
+    }
+    const coverage = manifest.candidateCoverageState[requirement.requirementId];
+    if (!coverage?.candidateIds.includes(record.selectedOffer.offerId)) {
+      return null;
+    }
+    getFreshRecipeCandidateObservation(session, {
+      manifestId: manifest.manifestId,
+      manifestGeneration: manifest.manifestGeneration,
+      requirementId: requirement.requirementId,
+      candidateId: record.selectedOffer.offerId,
+      storeKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
+      fulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? null,
+    });
+    const alternativeCandidateIds = coverage.candidateIds
+      .filter((candidateId) => candidateId !== record.selectedOffer!.offerId)
+      .filter((candidateId) => session.candidates.has(candidateId))
+      .slice(0, 8);
+    items.push({
+      requestId: requirement.requirementId.slice(0, 80),
+      requestedItem: requirement.displayName,
+      manifestId: manifest.manifestId,
+      requirementId: requirement.requirementId,
+      candidateId: record.selectedOffer.offerId,
+      quantity: null,
+      reason: deterministicRecipeProposalReason(record.providerSource),
+      confidence: "high",
+      alternativeCandidateIds,
+    });
+  }
+
+  return auditAndResolveRecipeProposal(session, {
+    proposalMode: "recipe_manifest",
+    manifestId: manifest.manifestId,
+    summary: "Review the refreshed Walmart products for this recipe plan.",
+    budget: null,
+    estimatedSavingsNotes: [],
+    warnings: [],
+    items,
+  });
+}
+
 export function resolveModelCartProposal(
   session: ConversationSession,
   modelProposal: ModelCartProposal,
@@ -434,6 +512,28 @@ export function resolveEditableCartProposal(
       alternativeCandidateIds: item.alternatives.map((alternative) => alternative.candidateId),
     })),
   });
+}
+
+function deterministicRecipeProposalReason(source: string): string {
+  if (source === "known_candidate_revalidation") {
+    return "Known product refreshed for the selected store.";
+  }
+  if (source === "live_walmart_search") {
+    return "Live Walmart result matched this recipe requirement.";
+  }
+  return "Catalog-ranked product matched this recipe requirement.";
+}
+
+function catalogRecordIsProposalReady(
+  record: NonNullable<ConversationSession["catalogResolution"]>["records"][number],
+): boolean {
+  return (
+    record.freshness.identity === "fresh" &&
+    record.freshness.price === "fresh" &&
+    record.freshness.availability === "fresh" &&
+    record.freshness.store === "fresh" &&
+    record.freshness.package === "fresh"
+  );
 }
 
 function findDuplicates(values: string[]): string[] {

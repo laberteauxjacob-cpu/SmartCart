@@ -880,6 +880,9 @@ function proposalStatusFromResolutions(resolutions: CatalogResolution[]): Catalo
   if (resolutions.some((resolution) => resolution.status === "blocked")) {
     return "blocked";
   }
+  if (resolutions.some((resolution) => resolution.liveVerificationRequired)) {
+    return "incomplete_review_required";
+  }
   if (resolutions.some((resolution) => resolution.proposalState === "unresolved")) {
     return "incomplete_review_required";
   }
@@ -899,13 +902,40 @@ function proposalStateFor(
   candidate: CatalogCandidate,
   freshness: CatalogFreshness,
 ): ProposalConfidenceState {
-  if (candidate.source === "live_walmart_search" || candidate.source === "known_candidate_revalidation") {
+  const proposalReady =
+    candidate.verificationRequired.length === 0 &&
+    freshness.identity === "fresh" &&
+    freshness.price === "fresh" &&
+    freshness.availability === "fresh" &&
+    freshness.store === "fresh" &&
+    freshness.package === "fresh";
+  if (
+    (candidate.source === "live_walmart_search" ||
+      candidate.source === "known_candidate_revalidation") &&
+    proposalReady
+  ) {
     return "verified_live";
   }
-  if (freshness.identity === "fresh" && freshness.price === "fresh" && freshness.availability === "fresh") {
+  if (
+    freshness.identity === "fresh" &&
+    freshness.price === "fresh" &&
+    freshness.availability === "fresh" &&
+    freshness.store === "fresh" &&
+    freshness.package === "fresh"
+  ) {
     return "recently_observed";
   }
-  if (freshness.identity === "fresh" && freshness.price === "stale") {
+  if (
+    freshness.identity === "fresh" &&
+    (freshness.price === "stale" ||
+      freshness.price === "missing" ||
+      freshness.availability === "stale" ||
+      freshness.availability === "missing" ||
+      freshness.store === "stale" ||
+      freshness.store === "missing" ||
+      freshness.package === "stale" ||
+      freshness.package === "missing")
+  ) {
     return "known_product_price_stale";
   }
   return "estimated_catalog_match";

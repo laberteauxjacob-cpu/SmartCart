@@ -578,6 +578,45 @@ export const SessionReportInputSchema = z
       .nullable()
       .default(null),
     timing: z.record(z.string(), z.number()).default({}),
+    catalogResolutionStatus: CatalogProposalStatusSchema.nullable().default(null),
+    proposalLifecycleStatus: z
+      .enum([
+        "not_ready",
+        "ready_to_finalize",
+        "finalizing",
+        "proposal_created",
+        "proposal_delivered",
+        "retryable_failure",
+      ])
+      .nullable()
+      .default(null),
+    proposalCreated: z.boolean().default(false),
+    proposalDelivered: z.boolean().default(false),
+    finalizationDiagnostics: z
+      .object({
+        postToolOutputAccepted: z.boolean(),
+        revalidationOutputAccepted: z.boolean(),
+        revalidationIngestedCount: z.number().int().nonnegative(),
+        storeContextConfirmedCount: z.number().int().nonnegative(),
+        contextUnconfirmedCount: z.number().int().nonnegative(),
+        manifestCandidatesLinkedCount: z.number().int().nonnegative(),
+        catalogResolutionStatus: z.string().max(80).nullable(),
+        catalogRequiredLiveVerificationCount: z.number().int().nonnegative(),
+        modelContinuationAttempted: z.boolean(),
+        modelContinuationSucceeded: z.boolean(),
+        deterministicFinalizationAttempted: z.boolean(),
+        deterministicFinalizationSucceeded: z.boolean(),
+        proposalCreated: z.boolean(),
+        proposalPersisted: z.boolean(),
+        proposalDelivered: z.boolean(),
+        finalizationStage: z.string().max(120).nullable(),
+        finalizationErrorCode: z.string().max(120).nullable(),
+        sanitizedTechnicalMessage: z.string().max(300).nullable(),
+        responseIdSuffix: z.string().max(16).nullable(),
+      })
+      .strict()
+      .nullable()
+      .default(null),
     proposalStatus: CatalogProposalStatusSchema.nullable().default(null),
     executionStatus: CartJobStatusSchema.nullable().default(null),
     zeroWriteActions: z.boolean(),
@@ -618,6 +657,11 @@ export interface SanitizedSessionReport {
     terminalOutputAcceptanceAttempts: number;
     terminalOutputLastError: string | null;
     timing: Record<string, number>;
+    catalogResolutionStatus: string | null;
+    proposalLifecycleStatus: string | null;
+    proposalCreated: boolean;
+    proposalDelivered: boolean;
+    finalizationDiagnostics: ParsedSessionReportInput["finalizationDiagnostics"];
     proposalStatus: string | null;
     executionStatus: string | null;
     zeroWriteActions: boolean;
@@ -665,7 +709,9 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       terminalAcceptance
         ? `terminal output accepted: ${String(terminalAcceptance.terminalOutputDelivered)}, ingested observations ${terminalAcceptance.ingestedObservationCount}, attempts ${terminalAcceptance.attempts}`
         : "terminal output acceptance not available",
-      `proposal: ${parsed.proposalStatus ?? "unknown"}`,
+      `catalog resolution: ${parsed.catalogResolutionStatus ?? "unknown"}`,
+      `proposal lifecycle: ${parsed.proposalLifecycleStatus ?? "not_created"}`,
+      `proposal created: ${String(parsed.proposalCreated)}, delivered: ${String(parsed.proposalDelivered)}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
     ].join("\n"),
@@ -698,6 +744,11 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       terminalOutputAcceptanceAttempts,
       terminalOutputLastError,
       timing: parsed.timing,
+      catalogResolutionStatus: parsed.catalogResolutionStatus,
+      proposalLifecycleStatus: parsed.proposalLifecycleStatus,
+      proposalCreated: parsed.proposalCreated,
+      proposalDelivered: parsed.proposalDelivered,
+      finalizationDiagnostics: parsed.finalizationDiagnostics,
       proposalStatus: parsed.proposalStatus,
       executionStatus: parsed.executionStatus,
       zeroWriteActions: parsed.zeroWriteActions,

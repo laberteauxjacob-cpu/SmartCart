@@ -1000,6 +1000,14 @@ async function executeWalmartCandidateRevalidation(
         requirementId: request.requirementId ?? null,
         status: "challenge",
         candidate: null,
+        identityVerified: false,
+        packageVerified: false,
+        priceObserved: false,
+        availabilityObserved: false,
+        storeVerificationStatus: null,
+        observedStoreKey: latestContext?.storeContext?.normalizedStoreKey ?? null,
+        observedFulfillmentMode: latestContext?.fulfillmentMode ?? "unknown",
+        contextConfirmed: false,
         challengeDetected: true,
         diagnosticCode: WALMART_HUMAN_VERIFICATION_DIAGNOSTIC,
       });
@@ -1028,7 +1036,12 @@ async function executeWalmartCandidateRevalidation(
   const anyChallenge = results.some((result) => result.status === "challenge");
   const allComplete =
     results.length === input.requests.length &&
-    results.every((result) => result.status === "complete" || result.status === "unavailable");
+    results.every(
+      (result) =>
+        result.status === "complete" ||
+        result.status === "unavailable" ||
+        result.status === "identity_verified_context_unconfirmed",
+    );
   return {
     jobId: input.jobId,
     manifestId: input.manifestId ?? null,

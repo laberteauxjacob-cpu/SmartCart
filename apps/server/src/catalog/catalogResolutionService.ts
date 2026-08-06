@@ -527,7 +527,12 @@ async function ingestRevalidationOutput(
   const existingOffers = new Map((await repository.getRetailerOffers()).map((offer) => [offer.offerId, offer]));
   let ingested = 0;
   for (const result of output.results) {
-    if ((result.status !== "complete" && result.status !== "unavailable") || !result.candidate) {
+    if (
+      (result.status !== "complete" &&
+        result.status !== "unavailable" &&
+        result.status !== "identity_verified_context_unconfirmed") ||
+      !result.candidate
+    ) {
       continue;
     }
     const existingOffer = existingOffers.get(result.candidate.candidateId);
@@ -554,11 +559,20 @@ async function ingestRevalidationOutput(
       sponsored: false,
     };
     await repository.upsertRetailerOffer(refreshedOffer);
+    ingested += 1;
+    if (
+      !result.contextConfirmed ||
+      !result.observedStoreKey ||
+      result.observedFulfillmentMode === "unknown" ||
+      (result.status === "complete" && (!result.priceObserved || !result.availabilityObserved))
+    ) {
+      continue;
+    }
     await repository.upsertStoreObservation({
-      observationId: `obs:${result.candidate.candidateId}:${output.storeKey ?? "unknown-store"}:${catalogFulfillmentMode(output.fulfillmentMode)}`,
+      observationId: `obs:${result.candidate.candidateId}:${result.observedStoreKey}:${catalogFulfillmentMode(result.observedFulfillmentMode)}`,
       offerId: result.candidate.candidateId,
-      store: { storeKey: output.storeKey ?? "unknown-store", visibleStoreId: null, label: null },
-      fulfillmentMode: catalogFulfillmentMode(output.fulfillmentMode),
+      store: { storeKey: result.observedStoreKey, visibleStoreId: null, label: null },
+      fulfillmentMode: catalogFulfillmentMode(result.observedFulfillmentMode),
       price: result.candidate.currentPrice,
       availability: result.status === "complete" && result.candidate.inStock ? "in_stock" : "out_of_stock",
       observedPackage: refreshedOffer.package,
@@ -566,7 +580,6 @@ async function ingestRevalidationOutput(
       source: "known_candidate_revalidation",
       schemaVersion: CatalogSchemaVersion,
     });
-    ingested += 1;
   }
   return ingested;
 }
