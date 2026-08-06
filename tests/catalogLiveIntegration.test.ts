@@ -658,6 +658,135 @@ describe("catalog live workflow integration", () => {
     expect(store.get(proposalResponse.conversationId)?.lastOpenAIResponseId).toBe("resp-follow-up");
   });
 
+  it("revises green beans to broccoli while preserving unchanged proposal context and catalog evidence", async () => {
+    const originalInput = sixRequirementModelManifestInput();
+    const originalManifest = calculateRecipeManifest(
+      normalizeModelRecipeManifestInput(originalInput),
+    );
+    const requirements = canonicalRequirementsFromManifest(originalManifest);
+    const repository = new InMemoryCatalogRepository(
+      seedCatalogForRequirements(requirements, {
+        warmPercent: 1,
+        now,
+        stalePriceRequirementIds: new Set(requirements.map((requirement) => requirement.requirementId)),
+      }),
+    );
+    const service = createCatalogResolutionService({ repository });
+    const store = new ConversationStore();
+    const client = new GreenBeansToBroccoliRevisionClient(
+      originalInput,
+      broccoliRevisionModelManifestInput(),
+    );
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => client,
+      catalogResolutionService: service,
+    });
+
+    const contextResponse = await agent.chat({
+      message: "Make a six-item warm catalog recipe proposal.",
+      toolOutputs: [],
+    });
+    const revalidationResponse = await agent.chat({
+      conversationId: contextResponse.conversationId,
+      toolOutputs: [makeToolOutput(contextResponse.toolCalls[0]!, makeRetailerContext("mesa", "pickup"))],
+    });
+    const revalidationCall = revalidationResponse.toolCalls[0]!;
+    const revalidationInput = RevalidateWalmartCandidatesInputSchema.parse(revalidationCall.arguments);
+    const proposalResponse = await agent.chat({
+      conversationId: revalidationResponse.conversationId,
+      toolOutputs: [makeToolOutput(revalidationCall, makeRevalidationOutput(revalidationInput, "complete"))],
+    });
+    const proposalHash = String(proposalResponse.diagnostics?.proposalHash);
+    agent.acknowledgeProposalDelivery({
+      conversationId: proposalResponse.conversationId,
+      manifestId: proposalResponse.cartProposal!.manifestId!,
+      proposalHash,
+    });
+
+    const followUp = await agent.chat({
+      conversationId: proposalResponse.conversationId,
+      message: "Replace the green beans with broccoli.",
+      toolOutputs: [],
+    });
+    const session = store.get(proposalResponse.conversationId)!;
+    const batchInput = parseBatchSearchExecutionInput(followUp.toolCalls[0]!.arguments);
+
+    expect(followUp.status).toBe("requires_tools");
+    expect(client.userMessageCalls.at(-1)?.previousResponseId).toBeNull();
+    expect(client.userMessageCalls.at(-1)?.message).toContain(
+      "User follow-up: Replace the green beans with broccoli.",
+    );
+    expect(batchInput.requirementIds).toEqual(["req-custom-broccoli"]);
+    expect(batchInput.requests.map((request) => request.ingredient)).toEqual(["Broccoli"]);
+    expect(session.activeProposalHash).toBe(proposalHash);
+    expect(session.activeProposalLifecycle).toBe("finalizing");
+    expect(session.recipeManifest?.manifestGeneration).toBe(2);
+    expect(session.recipeManifest?.unresolvedRequirementIds).toEqual(["req-custom-broccoli"]);
+    expect(session.recipeManifest?.searchedRequirementIds).toEqual([
+      "req-custom-bell-pepper",
+      "req-custom-boneless-skinless-chicken-breast",
+      "req-custom-large-eggs",
+      "req-custom-lemon",
+      "req-custom-yellow-onion",
+    ]);
+    expect(session.manifestReconciliation).toMatchObject({
+      reusedRequirementIds: [
+        "req-custom-bell-pepper",
+        "req-custom-boneless-skinless-chicken-breast",
+        "req-custom-large-eggs",
+        "req-custom-lemon",
+        "req-custom-yellow-onion",
+      ],
+      addedRequirementIds: ["req-custom-broccoli"],
+      removedRequirementIds: ["req-custom-fresh-green-beans"],
+      addedRequirementLabels: ["Broccoli"],
+      removedRequirementLabels: ["Fresh green beans"],
+    });
+    expect(session.recipeProposalFinalization).toMatchObject({
+      proposalRevisionStatus: "updating",
+      priorProposalPreserved: true,
+      manifestRevisionAttempted: true,
+      manifestRevisionSucceeded: true,
+      reusedRequirementCount: 5,
+      addedRequirementLabels: ["Broccoli"],
+      removedRequirementLabels: ["Fresh green beans"],
+      catalogWorkRequirementLabels: ["Broccoli"],
+    });
+    const report = agent.createSessionReport({
+      conversationId: session.id,
+      extensionBuildIdentity: {
+        commit: "4b15e29",
+        buildTime: now,
+        extensionVersion: "0.1.1",
+        buildMode: "production",
+      },
+      backendBuildIdentity: {
+        commit: "4b15e29",
+        buildTime: now,
+        extensionVersion: "0.1.1",
+        buildMode: "production",
+      },
+      proposalStatus: "incomplete_review_required",
+      executionStatus: null,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+    expect(report.json).toMatchObject({
+      activeProposalOrigin: "deterministic_catalog_backed",
+      proposalRevisionStatus: "updating",
+      priorProposalPreserved: true,
+      manifestRevisionAttempted: true,
+      manifestRevisionSucceeded: true,
+      reusedRequirementCount: 5,
+      addedRequirementLabels: ["Broccoli"],
+      removedRequirementLabels: ["Fresh green beans"],
+      followUpPreviousResponseIdUsed: false,
+    });
+    expect(report.readableSummary).toContain("proposal revision: updating");
+    expect(report.readableSummary).toContain("manifest revision");
+  });
+
   it("does not treat identity-only targeted revalidation as verified live", async () => {
     const { session, manifest, service, repository } = await makeStaleCatalogSession();
     session.latestConfirmedStore = walmartStore("mesa", "pickup");
@@ -863,10 +992,17 @@ describe("catalog live workflow integration", () => {
     expect(storeChanged.browserWorkItems.filter((item) => item.workType === "targeted_revalidation")).toHaveLength(13);
   });
 
-  it("gives a new manifest generation a fresh broad-search budget", async () => {
+  it("reuses fresh catalog evidence for unchanged manifest revisions and searches only additions", async () => {
     const store = new ConversationStore();
     const session = store.create();
-    const manifest = makeManifest(61);
+    const manifest = makeNamedManifest([
+      ["req-custom-boneless-skinless-chicken-breast", "Boneless skinless chicken breast"],
+      ["req-custom-flour-tortillas", "Flour tortillas"],
+      ["req-custom-fresh-green-beans", "Fresh green beans"],
+      ["req-custom-large-eggs", "Large eggs"],
+      ["req-custom-lemon", "Lemon"],
+      ["req-custom-yellow-onion", "Yellow onion"],
+    ]);
     const service = createCatalogResolutionService({ repository: new InMemoryCatalogRepository() });
     recordRecipeManifestOutput(session, manifest, "turn-original");
 
@@ -883,17 +1019,72 @@ describe("catalog live workflow integration", () => {
     await service.ingestBatchSearchOutput(expanded, output);
     recordRecipeManifestBatchSearch(session, expanded, output);
     await resolveAndRecordCatalog(service, session, manifest);
+    const originalObservedAt = new Map(
+      [...(session.recipeCandidateObservations?.values() ?? [])].map((observation) => [
+        observation.requirementId,
+        observation.observedAt,
+      ]),
+    );
 
     const nextManifest = RecipeManifestOutputSchema.parse({
-      ...makeManifest(61),
-      manifestId: "manifest-61-next",
+      ...makeNamedManifest([
+        ["req-custom-boneless-skinless-chicken-breast", "Boneless skinless chicken breast"],
+        ["req-custom-flour-tortillas", "Flour tortillas"],
+        ["req-custom-broccoli", "Broccoli"],
+        ["req-custom-large-eggs", "Large eggs"],
+        ["req-custom-lemon", "Lemon"],
+        ["req-custom-yellow-onion", "Yellow onion"],
+      ]),
+      manifestId: "manifest-green-beans-to-broccoli",
       sourceHash: "2".repeat(64),
       normalizedInputHash: "3".repeat(64),
     });
     recordRecipeManifestOutput(session, nextManifest, "turn-next");
     const next = await resolveAndRecordCatalog(service, session, nextManifest);
 
-    expect(next.browserWorkItems.filter((item) => item.workType === "live_search")).toHaveLength(13);
+    expect(session.recipeManifest?.manifestGeneration).toBe(2);
+    expect(session.manifestReconciliation).toMatchObject({
+      priorManifestId: manifest.manifestId,
+      revisedManifestId: nextManifest.manifestId,
+      addedRequirementIds: ["req-custom-broccoli"],
+      removedRequirementIds: ["req-custom-fresh-green-beans"],
+      addedRequirementLabels: ["Broccoli"],
+      removedRequirementLabels: ["Fresh green beans"],
+    });
+    expect(session.manifestReconciliation?.reusedRequirementIds).toEqual([
+      "req-custom-boneless-skinless-chicken-breast",
+      "req-custom-flour-tortillas",
+      "req-custom-large-eggs",
+      "req-custom-lemon",
+      "req-custom-yellow-onion",
+    ]);
+    expect(next.browserWorkItems.filter((item) => item.workType === "live_search")).toEqual([
+      expect.objectContaining({ requirementId: "req-custom-broccoli" }),
+    ]);
+    expect(session.recipeManifest?.searchedRequirementIds).toEqual([
+      "req-custom-boneless-skinless-chicken-breast",
+      "req-custom-flour-tortillas",
+      "req-custom-large-eggs",
+      "req-custom-lemon",
+      "req-custom-yellow-onion",
+    ]);
+    const revisedObservations = [...(session.recipeCandidateObservations?.values() ?? [])].filter(
+      (observation) =>
+        observation.manifestId === nextManifest.manifestId &&
+        observation.manifestGeneration === 2,
+    );
+    expect(revisedObservations.map((observation) => observation.requirementId).sort()).toEqual([
+      "req-custom-boneless-skinless-chicken-breast",
+      "req-custom-flour-tortillas",
+      "req-custom-large-eggs",
+      "req-custom-lemon",
+      "req-custom-yellow-onion",
+    ]);
+    expect(
+      revisedObservations.every(
+        (observation) => observation.observedAt === originalObservedAt.get(observation.requirementId),
+      ),
+    ).toBe(true);
     expect(session.catalogLiveSearchBudget?.manifestId).toBe(nextManifest.manifestId);
     expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
   });
@@ -1537,6 +1728,132 @@ class FollowUpAfterDeterministicFinalizationClient extends TargetedRevalidationF
   }
 }
 
+class GreenBeansToBroccoliRevisionClient implements SmartCartResponsesClient {
+  public userMessageCalls: Array<{ message: string; previousResponseId: string | null }> = [];
+  private initialContextDelivered = false;
+  private initialManifestDelivered = false;
+  private revisionStarted = false;
+
+  public constructor(
+    private readonly initialManifestInput: ModelRecipeManifestInput,
+    private readonly revisedManifestInput: ModelRecipeManifestInput,
+  ) {}
+
+  async runUserMessage(
+    turnId: string,
+    message = "",
+    previousResponseId: string | null = null,
+  ): Promise<ResponsesStepResult> {
+    this.userMessageCalls.push({ message, previousResponseId });
+    if (!this.initialContextDelivered) {
+      this.initialContextDelivered = true;
+      return {
+        responseId: "resp-revision-context",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          {
+            callId: "call-revision-context",
+            toolName: "get_walmart_context",
+            arguments: {},
+            turnId,
+            openAIResponseId: "resp-revision-context",
+          },
+        ],
+        cartProposal: null,
+      };
+    }
+    this.revisionStarted = true;
+    return {
+      responseId: "resp-revision-manifest",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [
+        {
+          callId: "call-revision-manifest",
+          toolName: "calculate_recipe_manifest",
+          arguments: this.revisedManifestInput,
+          turnId,
+          openAIResponseId: "resp-revision-manifest",
+        },
+      ],
+      cartProposal: null,
+    };
+  }
+
+  async runToolOutputs(
+    turnId: string,
+    _previousResponseId: string,
+    outputs: ValidatedToolOutputForOpenAI[],
+  ): Promise<ResponsesStepResult> {
+    const output = outputs[0]?.output;
+    if (isRetailerContextOutput(output)) {
+      return {
+        responseId: "resp-revision-initial-manifest",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          {
+            callId: "call-revision-initial-manifest",
+            toolName: "calculate_recipe_manifest",
+            arguments: this.initialManifestInput,
+            turnId,
+            openAIResponseId: "resp-revision-initial-manifest",
+          },
+        ],
+        cartProposal: null,
+      };
+    }
+    if (isRecipeManifestOutput(output) && !this.initialManifestDelivered) {
+      this.initialManifestDelivered = true;
+      return {
+        responseId: "resp-revision-initial-revalidation",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          {
+            callId: "call-revision-initial-revalidation",
+            toolName: "revalidate_walmart_candidates",
+            arguments: {
+              jobId: "job-revision-initial-revalidation",
+              manifestId: output.manifestId,
+              requirementIds: output.catalogResolution?.targetedRevalidationRequirementIds ?? [],
+            },
+            turnId,
+            openAIResponseId: "resp-revision-initial-revalidation",
+          },
+        ],
+        cartProposal: null,
+      };
+    }
+    if (isRecipeManifestOutput(output) && this.revisionStarted) {
+      return {
+        responseId: "resp-revision-broccoli-batch",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          {
+            callId: "call-revision-broccoli-batch",
+            toolName: "batch_search_walmart_products",
+            arguments: {
+              mode: "recipe_manifest",
+              jobId: "job-revision-broccoli",
+              manifestId: output.manifestId,
+              requirementIds: output.catalogResolution?.liveSearchRequirementIds ?? [],
+              requests: [],
+              refresh: false,
+            },
+            turnId,
+            openAIResponseId: "resp-revision-broccoli-batch",
+          },
+        ],
+        cartProposal: null,
+      };
+    }
+    throw new Error("Unexpected revision client continuation.");
+  }
+}
+
 class FreshManifestCatalogService implements CatalogResolutionService {
   readonly repository = new InMemoryCatalogRepository();
   readonly productionProviders = productionCandidateProviders();
@@ -1690,6 +2007,72 @@ function sixRequirementModelManifestInput(): ModelRecipeManifestInput {
     ["custom:boneless-skinless-chicken-breast", "Boneless skinless chicken breast"],
     ["custom:bell-pepper", "Bell pepper"],
     ["custom:fresh-green-beans", "Fresh green beans"],
+    ["custom:large-eggs", "Large eggs"],
+    ["custom:lemon", "Lemon"],
+    ["custom:yellow-onion", "Yellow onion"],
+  ] as const;
+  return ModelRecipeManifestInputSchema.parse({
+    planningMetadata: {
+      planId: "targeted-revalidation-finalization",
+      title: "Targeted revalidation finalization",
+      eventType: "test",
+    },
+    audienceSegments: [{ segmentId: "guests", label: "Guests", count: 6, servingMultiplier: 1 }],
+    serviceGroups: [],
+    dishes: entries.map(([_ingredientId, displayName], index) => ({
+      dishId: `targeted-dish-${index}`,
+      name: `${displayName} dish`,
+      recipeId: `targeted-recipe-${index}`,
+      demand: {
+        mode: "fixed",
+        target: { value: 1, unit: "serving" },
+        roundingPolicy: "none",
+      },
+      required: true,
+    })),
+    recipes: entries.map(([ingredientId, displayName], index) => ({
+      mode: "generated",
+      recipeId: `targeted-recipe-${index}`,
+      name: `${displayName} recipe`,
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 1, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId,
+          displayName,
+          quantity: { value: 1, unit: "each" },
+          required: true,
+          form: "standard",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "",
+    })),
+    pantryInventory: [],
+    customIngredients: entries.map(([ingredientId, displayName]) => ({
+      ingredientId,
+      displayName,
+      aliases: [],
+      dimension: "count",
+      form: "standard",
+      preparation: null,
+      substitutionGroup: null,
+      densityReference: null,
+      preferredSearchQuery: displayName,
+      shoppingUnit: "each",
+      packagePreference: "1 count",
+      ambiguousMergeOf: [],
+    })),
+  });
+}
+
+function broccoliRevisionModelManifestInput(): ModelRecipeManifestInput {
+  const entries = [
+    ["custom:boneless-skinless-chicken-breast", "Boneless skinless chicken breast"],
+    ["custom:bell-pepper", "Bell pepper"],
+    ["custom:broccoli", "Broccoli"],
     ["custom:large-eggs", "Large eggs"],
     ["custom:lemon", "Lemon"],
     ["custom:yellow-onion", "Yellow onion"],

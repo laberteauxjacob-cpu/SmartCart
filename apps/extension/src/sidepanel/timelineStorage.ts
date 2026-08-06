@@ -11,6 +11,7 @@ import {
   selectTimelineEntries,
   type TimelineEntry,
   type TimelineMessagePayload,
+  type ProposalRevisionPayload,
   type TimelineState,
 } from "./timeline.js";
 
@@ -41,6 +42,7 @@ const MESSAGE_ROLES = new Set<TimelineMessagePayload["role"]>([
 const SINGLETON_KINDS = new Set<TimelineEntry["kind"]>([
   "progress",
   "proposal",
+  "proposal_revision",
   "execution_report",
 ]);
 const PROHIBITED_STORAGE_KEY_PATTERN =
@@ -222,6 +224,19 @@ function parseTimelineEntry(value: unknown): TimelineEntry | null {
           kind: "proposal",
           payload,
         }
+        : null;
+  }
+  if (value.kind === "proposal_revision") {
+    const payload = parseProposalRevisionPayload(value.payload);
+    return payload
+      ? {
+          entryId: value.entryId,
+          sequence: value.sequence,
+          createdAt: value.createdAt,
+          updatedAt: value.updatedAt,
+          kind: "proposal_revision",
+          payload,
+        }
       : null;
   }
   if (value.kind === "execution_report") {
@@ -258,6 +273,10 @@ function sanitizeTimelineEntry(entry: TimelineEntry): TimelineEntry | null {
   if (entry.kind === "proposal") {
     const payload = parseProposalPayload(entry.payload);
     return payload ? { ...base, kind: "proposal", payload } : null;
+  }
+  if (entry.kind === "proposal_revision") {
+    const payload = parseProposalRevisionPayload(entry.payload);
+    return payload ? { ...base, kind: "proposal_revision", payload } : null;
   }
   const payload = parseExecutionReportPayload(entry.payload);
   return payload ? { ...base, kind: "execution_report", payload } : null;
@@ -354,6 +373,26 @@ function sanitizeProgressPayload(value: unknown): ShoppingProgressUpdate | null 
 function parseProposalPayload(value: unknown): CartProposal | null {
   const parsed = CartProposalSchema.safeParse(sanitizeJsonValue(value));
   return parsed.success ? parsed.data : null;
+}
+
+function parseProposalRevisionPayload(value: unknown): ProposalRevisionPayload | null {
+  if (!isRecord(value) || !hasExactKeys(value, ["status", "message", "priorProposalHash", "activeProposalHash"])) {
+    return null;
+  }
+  if (
+    value.status !== "idle" &&
+    value.status !== "updating" &&
+    value.status !== "replacement_ready" &&
+    value.status !== "update_failed"
+  ) {
+    return null;
+  }
+  return {
+    status: value.status,
+    message: typeof value.message === "string" ? truncateText(value.message, 240) : null,
+    priorProposalHash: typeof value.priorProposalHash === "string" ? truncateText(value.priorProposalHash, 64) : null,
+    activeProposalHash: typeof value.activeProposalHash === "string" ? truncateText(value.activeProposalHash, 64) : null,
+  };
 }
 
 function parseExecutionReportPayload(value: unknown): CartExecutionReport | null {

@@ -219,6 +219,33 @@ describe("timeline storage", () => {
     ]);
   });
 
+  it("persists proposal revision state across a side-panel remount", async () => {
+    const storage = new MemoryTimelineStorage();
+    let state = createTimelineState();
+    state = reduce(state, { type: "upsert_proposal", proposal: proposal(), now: at(1) });
+    state = reduce(state, {
+      type: "set_proposal_revision",
+      revision: {
+        status: "update_failed",
+        message: "SmartCart couldn't update the proposal, so your previous proposal was kept. Try the change again.",
+        priorProposalHash: "hash-old",
+        activeProposalHash: "hash-old",
+      },
+      now: at(2),
+    });
+
+    await saveStoredTimeline(storage, "conversation-revision", state);
+    const restored = await loadStoredTimeline(storage, "conversation-revision");
+    const entries = selectTimelineEntries(restored ?? createTimelineState());
+
+    expect(entries.map((entry) => entry.kind)).toEqual(["proposal", "proposal_revision"]);
+    expect(
+      entries.find((entry) => entry.kind === "proposal_revision")?.kind === "proposal_revision"
+        ? entries.find((entry) => entry.kind === "proposal_revision")?.payload.status
+        : null,
+    ).toBe("update_failed");
+  });
+
   it("bounds stored entries and sanitizes private-looking fields", () => {
     let state = createTimelineState();
     for (let index = 0; index < TIMELINE_STORAGE_MAX_ENTRIES + 5; index += 1) {

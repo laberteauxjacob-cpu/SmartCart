@@ -55,6 +55,7 @@ import {
   selectTimelineEntries,
   timelineReducer,
   type TimelineMessageRole,
+  type ProposalRevisionPayload,
   type TimelineState,
 } from "./timeline.js";
 import {
@@ -65,6 +66,8 @@ import {
 } from "./timelineStorage.js";
 
 const SERVER_URL = import.meta.env.VITE_SMARTCART_SERVER_URL ?? "http://127.0.0.1:4317";
+const PROPOSAL_UPDATE_FAILED_MESSAGE =
+  "SmartCart couldn't update the proposal, so your previous proposal was kept. Try the change again.";
 
 type MessageRole = TimelineMessageRole;
 
@@ -212,6 +215,12 @@ export function App() {
   const [approvedPlan, setApprovedPlan] = useState<ApprovedCartPlan | null>(null);
   const [executionReport, setExecutionReport] = useState<CartExecutionReport | null>(null);
   const [shoppingProgress, setShoppingProgress] = useState<ShoppingProgressUpdate | null>(null);
+  const [proposalRevision, setProposalRevision] = useState<ProposalRevisionPayload>({
+    status: "idle",
+    message: null,
+    priorProposalHash: null,
+    activeProposalHash: null,
+  });
   const [timelineConversationId, setTimelineConversationId] = useState<string | null>(null);
   const [timelinePersistenceReady, setTimelinePersistenceReady] = useState(false);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
@@ -220,15 +229,24 @@ export function App() {
   const [connectorTestResult, setConnectorTestResult] = useState<ConnectorTestResult | null>(null);
   const [storeContinuityAnalysis, setStoreContinuityAnalysis] =
     useState<StoreContinuityPreflightAnalysis | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const timelineSentinelRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const diagnosticsCloseButtonRef = useRef<HTMLButtonElement | null>(null);
   const conversationIdRef = useRef<string | null>(null);
   const busyRef = useRef(false);
   const cancelRequestedRef = useRef(false);
   const resumeAttemptedRef = useRef(false);
   const activeBatchSnapshotRef = useRef<BatchJobSnapshot | null>(null);
   const proposalRef = useRef<CartProposal | null>(null);
+  const activeProposalHashRef = useRef<string | null>(null);
+  const proposalRevisionRef = useRef<ProposalRevisionPayload>({
+    status: "idle",
+    message: null,
+    priorProposalHash: null,
+    activeProposalHash: null,
+  });
   const executionReportRef = useRef<CartExecutionReport | null>(null);
   const shoppingProgressRef = useRef<ShoppingProgressUpdate | null>(null);
   const timelineStorageRef = useRef(makeChromeSessionTimelineStorage());
@@ -332,6 +350,20 @@ export function App() {
   }, [input]);
 
   useEffect(() => {
+    if (!diagnosticsOpen) {
+      return undefined;
+    }
+    diagnosticsCloseButtonRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setDiagnosticsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [diagnosticsOpen]);
+
+  useEffect(() => {
     if (!shoppingProgress?.startedAt || isTerminalShoppingPhase(shoppingProgress.phase)) {
       return undefined;
     }
@@ -414,12 +446,20 @@ export function App() {
     dispatchTimeline({ type: "hydrate", state: nextTimeline });
     const restoredProgress = latestTimelinePayload(nextTimeline, "progress");
     const restoredProposal = latestTimelinePayload(nextTimeline, "proposal");
+    const restoredProposalRevision = latestTimelinePayload(nextTimeline, "proposal_revision");
     const restoredExecutionReport = latestTimelinePayload(nextTimeline, "execution_report");
     shoppingProgressRef.current = restoredProgress;
     proposalRef.current = restoredProposal;
+    proposalRevisionRef.current = restoredProposalRevision ?? {
+      status: "idle",
+      message: null,
+      priorProposalHash: null,
+      activeProposalHash: null,
+    };
     executionReportRef.current = restoredExecutionReport;
     setShoppingProgress(restoredProgress);
     setProposal(restoredProposal);
+    setProposalRevision(proposalRevisionRef.current);
     setExecutionReport(restoredExecutionReport);
     setApprovedPlan(null);
   }
@@ -450,7 +490,24 @@ export function App() {
     if (next) {
       dispatchTimeline({ type: "upsert_proposal", proposal: next, now: nowIso() });
     } else {
+      proposalRevisionRef.current = {
+        status: "idle",
+        message: null,
+        priorProposalHash: null,
+        activeProposalHash: null,
+      };
+      setProposalRevision(proposalRevisionRef.current);
       dispatchTimeline({ type: "remove_proposal" });
+    }
+  }
+
+  function commitProposalRevision(revision: ProposalRevisionPayload) {
+    proposalRevisionRef.current = revision;
+    setProposalRevision(revision);
+    if (revision.status === "idle") {
+      dispatchTimeline({ type: "remove_proposal_revision" });
+    } else {
+      dispatchTimeline({ type: "set_proposal_revision", revision, now: nowIso() });
     }
   }
 
@@ -466,9 +523,17 @@ export function App() {
 
   function clearReviewTimeline() {
     proposalRef.current = null;
+    activeProposalHashRef.current = null;
+    proposalRevisionRef.current = {
+      status: "idle",
+      message: null,
+      priorProposalHash: null,
+      activeProposalHash: null,
+    };
     executionReportRef.current = null;
     shoppingProgressRef.current = null;
     setProposal(null);
+    setProposalRevision(proposalRevisionRef.current);
     setApprovedPlan(null);
     setExecutionReport(null);
     setShoppingProgress(null);
@@ -529,7 +594,16 @@ export function App() {
       return;
     }
     setInput("");
-    clearReviewTimeline();
+    if (proposalRef.current) {
+      commitProposalRevision({
+        status: "updating",
+        message: "Updating proposal...",
+        priorProposalHash: activeProposalHashRef.current,
+        activeProposalHash: activeProposalHashRef.current,
+      });
+    } else {
+      clearReviewTimeline();
+    }
     cancelRequestedRef.current = false;
     appendMessage("user", trimmed);
     await runConversation({ message: trimmed });
@@ -655,6 +729,7 @@ export function App() {
     setBusy(true);
     let conversationLoopError = false;
     let batchDelivery = payload.batchDelivery ?? null;
+    let proposalReplacementReceived = false;
     try {
       await runSmartCartConversationLoop({
         initialConversationId: conversationIdRef.current,
@@ -690,18 +765,38 @@ export function App() {
         onShoppingProgress: commitShoppingProgress,
         isCanceled: () => cancelRequestedRef.current,
         onProposalReady: async (response) => {
+          proposalReplacementReceived = true;
           commitShoppingProgress((current) =>
             current ? { ...current, phase: "PROPOSAL_READY" } : current,
           );
+          const previousHash = activeProposalHashRef.current;
+          const proposalHash = proposalHashFromResponse(response);
           commitProposal(response.cartProposal);
           setApprovedPlan(response.approvedPlan ?? null);
-          const proposalHash = proposalHashFromResponse(response);
+          activeProposalHashRef.current = proposalHash;
+          commitProposalRevision({
+            status: previousHash && proposalHash && previousHash !== proposalHash
+              ? "replacement_ready"
+              : "idle",
+            message:
+              previousHash && proposalHash && previousHash !== proposalHash
+                ? "Updated proposal ready."
+                : null,
+            priorProposalHash: previousHash,
+            activeProposalHash: proposalHash,
+          });
           if (proposalHash && response.cartProposal?.manifestId) {
             try {
               await postJson("/api/proposals/delivery-ack", {
                 conversationId: response.conversationId,
                 manifestId: response.cartProposal.manifestId,
                 proposalHash,
+              });
+              commitProposalRevision({
+                status: "idle",
+                message: null,
+                priorProposalHash: previousHash,
+                activeProposalHash: proposalHash,
               });
             } catch {
               // A delivery ack is diagnostic lifecycle state only; the proposal remains visible.
@@ -710,9 +805,30 @@ export function App() {
         },
         onError: (message) => {
           conversationLoopError = true;
-          appendMessage("error", message);
+          const preservingProposal = proposalRevisionRef.current.status === "updating" && Boolean(proposalRef.current);
+          if (preservingProposal) {
+            commitProposalRevision({
+              ...proposalRevisionRef.current,
+              status: "update_failed",
+              message: PROPOSAL_UPDATE_FAILED_MESSAGE,
+            });
+          }
+          appendMessage("error", preservingProposal ? PROPOSAL_UPDATE_FAILED_MESSAGE : message);
         },
       });
+      if (
+        !conversationLoopError &&
+        !proposalReplacementReceived &&
+        proposalRevisionRef.current.status === "updating" &&
+        Boolean(proposalRef.current)
+      ) {
+        commitProposalRevision({
+          ...proposalRevisionRef.current,
+          status: "update_failed",
+          message: PROPOSAL_UPDATE_FAILED_MESSAGE,
+        });
+        appendMessage("error", PROPOSAL_UPDATE_FAILED_MESSAGE);
+      }
       if (!conversationLoopError && batchDelivery) {
         await acknowledgeBatchDelivery(
           (message) => chrome.runtime.sendMessage(message),
@@ -720,9 +836,21 @@ export function App() {
         );
       }
     } catch (error) {
+      const preservingProposal = proposalRevisionRef.current.status === "updating" && Boolean(proposalRef.current);
+      if (preservingProposal) {
+        commitProposalRevision({
+          ...proposalRevisionRef.current,
+          status: "update_failed",
+          message: PROPOSAL_UPDATE_FAILED_MESSAGE,
+        });
+      }
       appendMessage(
         "error",
-        error instanceof Error ? error.message : "Unexpected SmartCart error.",
+        preservingProposal
+          ? PROPOSAL_UPDATE_FAILED_MESSAGE
+          : error instanceof Error
+            ? error.message
+            : "Unexpected SmartCart error.",
       );
     } finally {
       busyRef.current = false;
@@ -740,9 +868,17 @@ export function App() {
     setInput("");
     dispatchTimeline({ type: "reset" });
     proposalRef.current = null;
+    activeProposalHashRef.current = null;
+    proposalRevisionRef.current = {
+      status: "idle",
+      message: null,
+      priorProposalHash: null,
+      activeProposalHash: null,
+    };
     shoppingProgressRef.current = null;
     executionReportRef.current = null;
     setProposal(null);
+    setProposalRevision(proposalRevisionRef.current);
     setApprovedPlan(null);
     setExecutionReport(null);
     setShoppingProgress(null);
@@ -1282,12 +1418,21 @@ export function App() {
     const blockedForCurrentWriter = proposalBlockedForWriter(displayProposal);
     const reviewSummary = proposalReviewSummary(displayProposal, backendHealth.liveWritesEnabled);
     const discoverySummary = proposalDiscoverySummary(displayProposal);
+    const proposalUpdating = proposalRevision.status === "updating";
     const visibleWarnings = displayProposal.warnings.filter(
       (warning) => !/^Package contents could not be resolved conservatively\.?$/i.test(warning),
     );
 
     return (
       <section className="proposal">
+        {proposalRevision.status !== "idle" && proposalRevision.message ? (
+          <div
+            className={`proposal-revision-banner ${proposalRevision.status}`}
+            role={proposalRevision.status === "update_failed" ? "alert" : "status"}
+          >
+            {proposalRevision.message}
+          </div>
+        ) : null}
         <div className="proposal-header">
           <div>
             <h2>Cart Preview</h2>
@@ -1372,7 +1517,7 @@ export function App() {
                       min="1"
                       max="99"
                       value={item.quantity}
-                      disabled={Boolean(item.manifestId)}
+                      disabled={proposalUpdating || Boolean(item.manifestId)}
                       onChange={(event) =>
                         updateProposalItem(item.requestId, {
                           quantity: Math.max(1, Number(event.currentTarget.value) || 1),
@@ -1388,6 +1533,7 @@ export function App() {
                   {item.alternatives.length > 0 ? (
                     <select
                       aria-label={`Alternatives for ${item.requestedItem}`}
+                      disabled={proposalUpdating}
                       onChange={(event) => {
                         const alternative = item.alternatives.find(
                           (entry) => entry.candidateId === event.currentTarget.value,
@@ -1408,11 +1554,16 @@ export function App() {
                       ))}
                     </select>
                   ) : null}
-                  <button type="button" onClick={() => removeProposalItem(item.requestId)}>
+                  <button
+                    type="button"
+                    disabled={proposalUpdating}
+                    onClick={() => removeProposalItem(item.requestId)}
+                  >
                     Remove
                   </button>
                   <button
                     type="button"
+                    disabled={proposalUpdating}
                     onClick={() =>
                       sendMessage(`Find a cheaper replacement for ${item.requestedItem}.`)
                     }
@@ -1464,13 +1615,18 @@ export function App() {
         </div>
 
         <div className="approval-row">
-          <button type="button" className="secondary-button" onClick={() => commitProposal(null)}>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={proposalUpdating}
+            onClick={() => commitProposal(null)}
+          >
             Cancel proposal
           </button>
           <button
             type="button"
             className="primary-button"
-            disabled={busy || blockedForCurrentWriter}
+            disabled={busy || proposalUpdating || blockedForCurrentWriter}
             onClick={buildWalmartCart}
           >
             {backendHealth.liveWritesEnabled ? "Build Walmart Cart" : "Verify Approved Items"}
@@ -1622,6 +1778,9 @@ export function App() {
           if (entry.kind === "proposal") {
             return <div key={entry.entryId}>{renderProposalCard(entry.payload)}</div>;
           }
+          if (entry.kind === "proposal_revision") {
+            return null;
+          }
           return <div key={entry.entryId}>{renderExecutionReport(entry.payload)}</div>;
         })}
         <div ref={timelineSentinelRef} className="timeline-sentinel" aria-hidden="true" />
@@ -1658,8 +1817,36 @@ export function App() {
         </button>
       </form>
 
-      <details className="diagnostics diagnostics-full-height">
-        <summary>Developer diagnostics</summary>
+      <section className="diagnostics-bar" aria-label="Developer diagnostics">
+        <button
+          type="button"
+          className="secondary-button diagnostics-open-button"
+          onClick={() => setDiagnosticsOpen(true)}
+        >
+          Developer diagnostics
+        </button>
+      </section>
+
+      {diagnosticsOpen ? (
+        <div
+          className="diagnostics-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="developer-diagnostics-title"
+        >
+          <section className="diagnostics-drawer">
+            <header className="diagnostics-drawer-header">
+              <h2 id="developer-diagnostics-title">Developer diagnostics</h2>
+              <button
+                ref={diagnosticsCloseButtonRef}
+                type="button"
+                className="secondary-button"
+                onClick={() => setDiagnosticsOpen(false)}
+              >
+                Close
+              </button>
+            </header>
+            <div className="diagnostics-drawer-body">
         <div className="build-diagnostics">
           <dl>
             <div>
@@ -1876,7 +2063,10 @@ export function App() {
           )}
         </div>
         <pre>{JSON.stringify(diagnostics, null, 2)}</pre>
-      </details>
+            </div>
+          </section>
+        </div>
+      ) : null}
     </main>
   );
 }
@@ -2126,12 +2316,16 @@ function latestTimelinePayload(
 function latestTimelinePayload(state: TimelineState, kind: "proposal"): CartProposal | null;
 function latestTimelinePayload(
   state: TimelineState,
+  kind: "proposal_revision",
+): ProposalRevisionPayload | null;
+function latestTimelinePayload(
+  state: TimelineState,
   kind: "execution_report",
 ): CartExecutionReport | null;
 function latestTimelinePayload(
   state: TimelineState,
-  kind: "progress" | "proposal" | "execution_report",
-): ShoppingProgressUpdate | CartProposal | CartExecutionReport | null {
+  kind: "progress" | "proposal" | "proposal_revision" | "execution_report",
+): ShoppingProgressUpdate | CartProposal | ProposalRevisionPayload | CartExecutionReport | null {
   const entries = selectTimelineEntries(state);
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];

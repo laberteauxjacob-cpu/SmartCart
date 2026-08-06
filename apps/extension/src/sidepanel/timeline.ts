@@ -2,10 +2,18 @@ import type { CartExecutionReport, CartProposal } from "@smartcart/contracts";
 import type { ShoppingProgressUpdate } from "./conversationLoop.js";
 
 export type TimelineMessageRole = "user" | "assistant" | "status" | "error";
+export type ProposalRevisionStatus = "idle" | "updating" | "replacement_ready" | "update_failed";
 
 export interface TimelineMessagePayload {
   role: TimelineMessageRole;
   text: string;
+}
+
+export interface ProposalRevisionPayload {
+  status: ProposalRevisionStatus;
+  message: string | null;
+  priorProposalHash: string | null;
+  activeProposalHash: string | null;
 }
 
 export type TimelineEntry =
@@ -32,6 +40,14 @@ export type TimelineEntry =
       updatedAt: string;
       kind: "proposal";
       payload: CartProposal;
+    }
+  | {
+      entryId: string;
+      sequence: number;
+      createdAt: string;
+      updatedAt: string;
+      kind: "proposal_revision";
+      payload: ProposalRevisionPayload;
     }
   | {
       entryId: string;
@@ -66,6 +82,14 @@ export type TimelineAction =
       type: "upsert_proposal";
       proposal: CartProposal;
       now: string;
+    }
+  | {
+      type: "set_proposal_revision";
+      revision: ProposalRevisionPayload;
+      now: string;
+    }
+  | {
+      type: "remove_proposal_revision";
     }
   | {
       type: "remove_proposal";
@@ -124,8 +148,19 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
         kind: "proposal",
         payload: action.proposal,
       });
+    case "set_proposal_revision":
+      return upsertSingletonEntry(state, "proposal_revision", action.now, {
+        entryId: `proposal-revision-${state.nextSequence}`,
+        sequence: state.nextSequence,
+        createdAt: action.now,
+        updatedAt: action.now,
+        kind: "proposal_revision",
+        payload: action.revision,
+      });
+    case "remove_proposal_revision":
+      return removeKinds(state, new Set(["proposal_revision"]));
     case "remove_proposal":
-      return removeKinds(state, new Set(["proposal"]));
+      return removeKinds(state, new Set(["proposal", "proposal_revision"]));
     case "upsert_execution_report":
       return upsertSingletonEntry(state, "execution_report", action.now, {
         entryId: `execution-report-${state.nextSequence}`,
@@ -138,7 +173,7 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
     case "remove_execution_report":
       return removeKinds(state, new Set(["execution_report"]));
     case "clear_review_entries":
-      return removeKinds(state, new Set(["progress", "proposal", "execution_report"]));
+      return removeKinds(state, new Set(["progress", "proposal", "proposal_revision", "execution_report"]));
     case "hydrate":
       return normalizeTimelineState(action.state);
     case "reset":

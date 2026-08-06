@@ -71,6 +71,7 @@ import {
   type AuthoritativeContinuationContext,
   type ConversationSession,
   type PendingToolCall,
+  type ProposalOrigin,
 } from "../sessions/conversationStore.js";
 import {
   makeErrorChatResponse,
@@ -94,6 +95,9 @@ const CONVERSATION_EXPIRED_MESSAGE =
 
 const OPENAI_REQUEST_FAILED_MESSAGE =
   "SmartCart could not complete the model request. No cart changes were made. Try again.";
+
+const PROPOSAL_UPDATE_FAILED_MESSAGE =
+  "SmartCart couldn't update the proposal, so your previous proposal was kept. Try the change again.";
 
 const TOOL_OUTPUT_ACCEPTANCE_FAILED_MESSAGE =
   "SmartCart could not accept the completed Walmart search output. The saved batch result is still available to retry. No cart changes were made.";
@@ -214,12 +218,25 @@ export class SmartCartAgent {
       }
 
       const turnId = startConversationTurn(session);
-      const detachedLineage =
-        session.modelLineageStatus === "detached_after_deterministic_finalization";
+      const detachedLineage = isDetachedModelLineage(session.modelLineageStatus);
       const messageForModel = detachedLineage
         ? messageWithAuthoritativeContinuationContext(message, session.authoritativeContinuationContext)
         : message;
       const previousResponseId = detachedLineage ? null : session.lastOpenAIResponseId;
+      if (session.activeProposalHash || session.recipeProposalFinalization?.proposalCreated) {
+        if (session.activeProposalHash) {
+          session.activeProposalLifecycle = "finalizing";
+        }
+        this.updateRecipeFinalizationState(session, {
+          proposalRevisionStatus: "updating",
+          priorProposalPreserved: true,
+          manifestRevisionAttempted: true,
+          followUpPreviousResponseIdUsed: previousResponseId !== null,
+          followUpErrorStage: null,
+          followUpErrorCode: null,
+          lastStage: "PROPOSAL_REVISION_STARTED",
+        });
+      }
       this.conversations.update(session);
 
       try {
@@ -387,10 +404,21 @@ export class SmartCartAgent {
     this.conversations.update(session);
     const technicalMessage =
       error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
+    const proposalRevisionStatus =
+      session.recipeProposalFinalization?.proposalRevisionStatus === "updating"
+        ? "update_failed"
+        : (session.recipeProposalFinalization?.proposalRevisionStatus ?? "idle");
+    if (session.activeProposalHash) {
+      session.activeProposalLifecycle = "proposal_update_failed";
+    }
     this.updateRecipeFinalizationState(session, {
       lastStage: "MODEL_CONTINUATION_FAILED",
       lastErrorCode: "OPENAI_REQUEST_FAILED",
       sanitizedTechnicalMessage: technicalMessage,
+      proposalRevisionStatus,
+      priorProposalPreserved: Boolean(session.activeProposalHash),
+      followUpErrorStage: "MODEL_CONTINUATION_FAILED",
+      followUpErrorCode: "OPENAI_REQUEST_FAILED",
     });
     const modelToolDiagnostics =
       error instanceof ModelToolArgumentValidationError
@@ -404,7 +432,7 @@ export class SmartCartAgent {
         : {};
     return makeErrorChatResponse(
       session.id,
-      OPENAI_REQUEST_FAILED_MESSAGE,
+      session.activeProposalHash ? PROPOSAL_UPDATE_FAILED_MESSAGE : OPENAI_REQUEST_FAILED_MESSAGE,
       "OPENAI_REQUEST_FAILED",
       {
         ...this.makeDiagnostics(session, "OPENAI_REQUEST_FAILED"),
@@ -862,52 +890,19 @@ export class SmartCartAgent {
         ...resolved,
         expectedStore: session.latestConfirmedStore,
       });
-      const writerEligibility = evaluateCurrentWriterEligibility(cartProposal);
-      const proposalHash = hashStructuredValue(cartProposal);
-      const response: ChatResponse = {
-        conversationId: session.id,
+      return this.createProposalReadyResponse(session, {
         turnId: session.activeTurnId,
-        assistantText: "I refreshed the known Walmart products and prepared a cart proposal for review.",
-        toolCalls: [],
         cartProposal,
-        approvedPlan: writerEligibility.eligible
-          ? createApprovedCartPlan(
-              cartProposal,
-              this.config.approvalSecret,
-              session.latestConfirmedStore,
-            )
-          : null,
-        status: "proposal_ready",
+        assistantText: "I refreshed the known Walmart products and prepared a cart proposal for review.",
+        origin: "deterministic_catalog_backed",
+        lastStage: "DETERMINISTIC_PROPOSAL_RESPONSE_RETURNED",
         diagnostics: {
-          proposalHash,
           proposalFinalization: "deterministic_catalog_backed",
         },
-      };
-      session.pendingToolCalls = [];
-      session.status = "completed";
-      recordShoppingJobPhase(session, "PROPOSAL_READY");
-      this.detachModelLineageAfterDeterministicFinalization(session, cartProposal);
-      this.updateRecipeFinalizationState(session, {
-        status: "proposal_response_returned",
-        selectedCandidateIds: cartProposal.items.map((item) => item.candidateId),
-        createdProposalHash: proposalHash,
-        proposalCreated: true,
-        proposalResponseReturned: true,
-        proposalUiAcknowledged: false,
-        proposalDelivered: false,
-        deterministicFinalizationSucceeded: true,
-        modelLineageStatus: session.modelLineageStatus,
-        detachedResponseIdSuffix: session.detachedResponseIdSuffix,
-        continuationContextCreated: session.authoritativeContinuationContext !== null,
-        catalogResolutionStatus: session.catalogResolution?.resolutionStatus ?? null,
-        catalogRequiredLiveVerificationCount:
-          session.catalogResolution?.browserWorkItems.filter(
-            (item) => item.workType === "targeted_revalidation",
-          ).length ?? 0,
-        lastStage: "DETERMINISTIC_PROPOSAL_RESPONSE_RETURNED",
-        lastErrorCode: null,
+        lifecyclePatch: {
+          deterministicFinalizationSucceeded: true,
+        },
       });
-      return response;
     } catch (error) {
       const technicalMessage =
         error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "Unknown error";
@@ -964,12 +959,100 @@ export class SmartCartAgent {
     });
   }
 
-  private detachModelLineageAfterDeterministicFinalization(
+  private createProposalReadyResponse(
+    session: ConversationSession,
+    options: {
+      turnId: string | null;
+      cartProposal: NonNullable<ChatResponse["cartProposal"]>;
+      assistantText: string;
+      origin: ProposalOrigin;
+      lastStage: string;
+      terminalProposalCallId?: string | null;
+      terminalProposalResponseId?: string | null;
+      diagnostics?: Record<string, unknown>;
+      lifecyclePatch?: Partial<NonNullable<ConversationSession["recipeProposalFinalization"]>>;
+    },
+  ): ChatResponse {
+    const writerEligibility = evaluateCurrentWriterEligibility(options.cartProposal);
+    const proposalHash = hashStructuredValue(options.cartProposal);
+    const priorProposalHash = session.activeProposalHash;
+    const supersededProposalHashSuffix =
+      priorProposalHash && priorProposalHash !== proposalHash ? idSuffix(priorProposalHash) : null;
+    session.pendingToolCalls = [];
+    session.status = "completed";
+    session.activeProposalOrigin = options.origin;
+    session.activeProposalHash = proposalHash;
+    session.activeProposalManifestId = options.cartProposal.manifestId ?? null;
+    session.activeProposalLifecycle = "proposal_response_returned";
+    recordShoppingJobPhase(session, "PROPOSAL_READY");
+    this.detachModelLineageAfterProposal(session, options.cartProposal, options.origin);
+    this.updateRecipeFinalizationState(session, {
+      status: "proposal_response_returned",
+      proposalOrigin: options.origin,
+      selectedCandidateIds: options.cartProposal.items.map((item) => item.candidateId),
+      createdProposalHash: proposalHash,
+      supersededProposalHashSuffix,
+      proposalCreated: true,
+      proposalResponseReturned: true,
+      proposalUiAcknowledged: false,
+      proposalDelivered: false,
+      proposalRevisionStatus: supersededProposalHashSuffix ? "replacement_ready" : "idle",
+      priorProposalPreserved: Boolean(supersededProposalHashSuffix),
+      modelLineageStatus: session.modelLineageStatus,
+      detachedResponseIdSuffix: session.detachedResponseIdSuffix,
+      continuationContextCreated: session.authoritativeContinuationContext !== null,
+      terminalProposalCallIdSuffix: idSuffix(options.terminalProposalCallId),
+      terminalProposalResponseIdSuffix: idSuffix(options.terminalProposalResponseId),
+      terminalProposalLineageDetached:
+        options.origin === "deterministic_catalog_backed" ||
+        Boolean(options.terminalProposalCallId),
+      catalogResolutionStatus: session.catalogResolution?.resolutionStatus ?? null,
+      catalogRequiredLiveVerificationCount:
+        session.catalogResolution?.browserWorkItems.filter(
+          (item) => item.workType === "targeted_revalidation",
+        ).length ?? 0,
+      lastStage: options.lastStage,
+      lastErrorCode: null,
+      ...options.lifecyclePatch,
+    });
+    const response: ChatResponse = {
+      conversationId: session.id,
+      turnId: options.turnId,
+      assistantText: options.assistantText,
+      toolCalls: [],
+      cartProposal: options.cartProposal,
+      approvedPlan: writerEligibility.eligible
+        ? createApprovedCartPlan(
+            options.cartProposal,
+            this.config.approvalSecret,
+            session.latestConfirmedStore,
+          )
+        : null,
+      status: "proposal_ready",
+      diagnostics: {
+        ...options.diagnostics,
+        proposalHash,
+        activeProposalOrigin: options.origin,
+        terminalProposalCallIdSuffix: idSuffix(options.terminalProposalCallId),
+        terminalProposalLineageDetached:
+          options.origin === "deterministic_catalog_backed" ||
+          Boolean(options.terminalProposalCallId),
+      },
+    };
+    this.conversations.update(session);
+    return response;
+  }
+
+  private detachModelLineageAfterProposal(
     session: ConversationSession,
     cartProposal: NonNullable<ChatResponse["cartProposal"]>,
+    origin: ProposalOrigin,
   ): void {
     const detachedResponseIdSuffix = idSuffix(session.lastOpenAIResponseId);
-    session.modelLineageStatus = "detached_after_deterministic_finalization";
+    session.modelLineageStatus =
+      origin === "deterministic_catalog_backed"
+        ? "detached_after_deterministic_finalization"
+        : "detached_after_terminal_proposal";
     session.detachedResponseIdSuffix = detachedResponseIdSuffix;
     session.lastOpenAIResponseId = null;
     session.authoritativeContinuationContext = createAuthoritativeContinuationContext(
@@ -1000,15 +1083,32 @@ export class SmartCartAgent {
       manifestGeneration: manifest.manifestGeneration,
       catalogGeneration: catalog.catalogGeneration,
       status: "not_ready" as const,
+      proposalOrigin: null,
       attemptCount: 0,
       lastStage: null,
       lastErrorCode: null,
       selectedCandidateIds: [],
       createdProposalHash: null,
+      supersededProposalHashSuffix: null,
       proposalCreated: false,
       proposalResponseReturned: false,
       proposalUiAcknowledged: false,
       proposalDelivered: false,
+      proposalRevisionStatus: "idle" as const,
+      priorProposalPreserved: false,
+      priorManifestId: session.manifestReconciliation?.priorManifestId ?? null,
+      revisedManifestId: session.manifestReconciliation?.revisedManifestId ?? manifest.manifestId,
+      manifestRevisionAttempted: false,
+      manifestRevisionSucceeded: false,
+      reusedRequirementCount: session.manifestReconciliation?.reusedRequirementIds.length ?? 0,
+      quantityChangedCount:
+        session.manifestReconciliation?.quantityChangedRequirementIds.length ?? 0,
+      addedRequirementLabels: session.manifestReconciliation?.addedRequirementLabels ?? [],
+      removedRequirementLabels: session.manifestReconciliation?.removedRequirementLabels ?? [],
+      catalogWorkRequirementLabels: labelsForRequirementIds(
+        session,
+        catalog.browserWorkItems.map((item) => item.requirementId),
+      ),
       postToolOutputAccepted: false,
       revalidationOutputAccepted: false,
       revalidationIngestedCount: 0,
@@ -1031,6 +1131,12 @@ export class SmartCartAgent {
       modelLineageStatus: session.modelLineageStatus,
       detachedResponseIdSuffix: session.detachedResponseIdSuffix,
       continuationContextCreated: session.authoritativeContinuationContext !== null,
+      terminalProposalCallIdSuffix: null,
+      terminalProposalResponseIdSuffix: null,
+      terminalProposalLineageDetached: false,
+      followUpPreviousResponseIdUsed: false,
+      followUpErrorStage: null,
+      followUpErrorCode: null,
       deterministicFinalizationAttempted: false,
       deterministicFinalizationSucceeded: false,
       sanitizedTechnicalMessage: null,
@@ -1120,13 +1226,32 @@ export class SmartCartAgent {
         if (output.auditStatus === "blocked") {
           session.manifestRevisionState!.blockedOutputHashes.push(outputHash);
         }
-        recordRecipeManifestOutput(session, output, turnId);
+        recordRecipeManifestOutput(session, output, turnId, new Date(), manifestInput);
         const catalogResult = await this.resolveCatalogForManifest(session, output);
         const outputForModel = RecipeManifestOutputSchema.parse({
           ...output,
           catalogResolution: makeModelCatalogResolutionSummary(catalogResult),
         });
-        recordRecipeManifestOutput(session, outputForModel, turnId);
+        recordRecipeManifestOutput(session, outputForModel, turnId, new Date(), manifestInput);
+        if (session.manifestReconciliation) {
+          this.updateRecipeFinalizationState(session, {
+            proposalRevisionStatus: "updating",
+            priorProposalPreserved: Boolean(session.activeProposalHash),
+            manifestRevisionAttempted: true,
+            manifestRevisionSucceeded: true,
+            priorManifestId: session.manifestReconciliation.priorManifestId,
+            revisedManifestId: session.manifestReconciliation.revisedManifestId,
+            reusedRequirementCount: session.manifestReconciliation.reusedRequirementIds.length,
+            quantityChangedCount:
+              session.manifestReconciliation.quantityChangedRequirementIds.length,
+            addedRequirementLabels: session.manifestReconciliation.addedRequirementLabels,
+            removedRequirementLabels: session.manifestReconciliation.removedRequirementLabels,
+            catalogWorkRequirementLabels: labelsForRequirementIds(
+              session,
+              catalogResult.browserWorkItems.map((item) => item.requirementId),
+            ),
+          });
+        }
         outputs.push({
           callId: toolCall.callId,
           output: outputForModel,
@@ -1146,32 +1271,40 @@ export class SmartCartAgent {
     );
 
     if (result.cartProposal) {
-      session.pendingToolCalls = [];
-      session.status = "completed";
-      recordShoppingJobPhase(session, "PROPOSAL_READY");
-      this.conversations.update(session);
       const cartProposal = CartProposalSchema.parse({
         ...resolveModelCartProposal(session, result.cartProposal),
         expectedStore: session.latestConfirmedStore,
       });
-      const writerEligibility = evaluateCurrentWriterEligibility(cartProposal);
-      return {
-        conversationId: session.id,
+      return this.createProposalReadyResponse(session, {
         turnId,
+        cartProposal,
         assistantText:
           result.assistantText ??
           "I found a Walmart cart for review. Please check the items before approving.",
-        toolCalls: [],
-        cartProposal,
-        approvedPlan: writerEligibility.eligible
-          ? createApprovedCartPlan(
-              cartProposal,
-              this.config.approvalSecret,
-              session.latestConfirmedStore,
-            )
-          : null,
-        status: "proposal_ready",
-      };
+        origin: "model_present_cart_proposal",
+        lastStage: "TERMINAL_PROPOSAL_RESPONSE_RETURNED",
+        terminalProposalCallId: result.terminalProposalCallId ?? null,
+        terminalProposalResponseId: result.terminalProposalResponseId ?? result.responseId,
+        diagnostics: {
+          proposalFinalization: "model_present_cart_proposal",
+        },
+      });
+    }
+
+    if (
+      result.toolCalls.length === 0 &&
+      session.activeProposalHash &&
+      session.activeProposalLifecycle === "finalizing"
+    ) {
+      session.activeProposalLifecycle = "proposal_update_failed";
+      this.updateRecipeFinalizationState(session, {
+        status: "proposal_update_failed",
+        proposalRevisionStatus: "update_failed",
+        priorProposalPreserved: true,
+        followUpErrorStage: "MODEL_CONTINUATION_WITHOUT_REPLACEMENT",
+        followUpErrorCode: "PROPOSAL_UPDATE_MISSING_REPLACEMENT",
+        lastStage: "PROPOSAL_REVISION_WITHOUT_REPLACEMENT",
+      });
     }
 
     session.status = result.toolCalls.length > 0 ? "waiting_for_tools" : "completed";
@@ -1281,10 +1414,12 @@ export class SmartCartAgent {
     if (finalization.proposalUiAcknowledged) {
       return { ok: true, proposalLifecycleStatus: finalization.status };
     }
+    session.activeProposalLifecycle = "proposal_ui_acknowledged";
     this.updateRecipeFinalizationState(session, {
       status: "proposal_ui_acknowledged",
       proposalUiAcknowledged: true,
       proposalDelivered: true,
+      proposalRevisionStatus: "idle",
       lastStage: "PROPOSAL_UI_ACKNOWLEDGED",
       lastErrorCode: null,
     });
@@ -1364,6 +1499,29 @@ export class SmartCartAgent {
       },
       catalogResolutionStatus: catalog?.resolutionStatus ?? null,
       proposalLifecycleStatus: finalization?.status ?? null,
+      activeProposalOrigin: session?.activeProposalOrigin ?? finalization?.proposalOrigin ?? null,
+      activeProposalHashSuffix: idSuffix(session?.activeProposalHash ?? finalization?.createdProposalHash),
+      activeProposalLifecycle: session?.activeProposalLifecycle ?? finalization?.status ?? null,
+      proposalRevisionStatus: finalization?.proposalRevisionStatus ?? "idle",
+      priorProposalPreserved: finalization?.priorProposalPreserved ?? false,
+      priorManifestId: finalization?.priorManifestId ?? session?.manifestReconciliation?.priorManifestId ?? null,
+      revisedManifestId:
+        finalization?.revisedManifestId ?? session?.manifestReconciliation?.revisedManifestId ?? null,
+      manifestRevisionAttempted: finalization?.manifestRevisionAttempted ?? false,
+      manifestRevisionSucceeded: finalization?.manifestRevisionSucceeded ?? false,
+      reusedRequirementCount:
+        finalization?.reusedRequirementCount ??
+        session?.manifestReconciliation?.reusedRequirementIds.length ??
+        0,
+      addedRequirementLabels:
+        finalization?.addedRequirementLabels ?? session?.manifestReconciliation?.addedRequirementLabels ?? [],
+      removedRequirementLabels:
+        finalization?.removedRequirementLabels ?? session?.manifestReconciliation?.removedRequirementLabels ?? [],
+      terminalProposalCallIdSuffix: finalization?.terminalProposalCallIdSuffix ?? null,
+      terminalProposalLineageDetached: finalization?.terminalProposalLineageDetached ?? false,
+      followUpPreviousResponseIdUsed: finalization?.followUpPreviousResponseIdUsed ?? false,
+      followUpErrorStage: finalization?.followUpErrorStage ?? null,
+      followUpErrorCode: finalization?.followUpErrorCode ?? null,
       proposalCreated: finalization?.proposalCreated ?? false,
       proposalResponseReturned: finalization?.proposalResponseReturned ?? false,
       proposalUiAcknowledged: finalization?.proposalUiAcknowledged ?? false,
@@ -1391,6 +1549,25 @@ export class SmartCartAgent {
             modelLineageStatus: finalization.modelLineageStatus,
             detachedResponseIdSuffix: finalization.detachedResponseIdSuffix,
             continuationContextCreated: finalization.continuationContextCreated,
+            proposalOrigin: finalization.proposalOrigin,
+            supersededProposalHashSuffix: finalization.supersededProposalHashSuffix,
+            proposalRevisionStatus: finalization.proposalRevisionStatus,
+            priorProposalPreserved: finalization.priorProposalPreserved,
+            priorManifestId: finalization.priorManifestId,
+            revisedManifestId: finalization.revisedManifestId,
+            manifestRevisionAttempted: finalization.manifestRevisionAttempted,
+            manifestRevisionSucceeded: finalization.manifestRevisionSucceeded,
+            reusedRequirementCount: finalization.reusedRequirementCount,
+            quantityChangedCount: finalization.quantityChangedCount,
+            addedRequirementLabels: finalization.addedRequirementLabels,
+            removedRequirementLabels: finalization.removedRequirementLabels,
+            catalogWorkRequirementLabels: finalization.catalogWorkRequirementLabels,
+            terminalProposalCallIdSuffix: finalization.terminalProposalCallIdSuffix,
+            terminalProposalResponseIdSuffix: finalization.terminalProposalResponseIdSuffix,
+            terminalProposalLineageDetached: finalization.terminalProposalLineageDetached,
+            followUpPreviousResponseIdUsed: finalization.followUpPreviousResponseIdUsed,
+            followUpErrorStage: finalization.followUpErrorStage,
+            followUpErrorCode: finalization.followUpErrorCode,
             deterministicFinalizationAttempted:
               finalization.deterministicFinalizationAttempted,
             deterministicFinalizationSucceeded:
@@ -1587,18 +1764,27 @@ function createAuthoritativeContinuationContext(
   liveWritesEnabled: boolean,
 ): AuthoritativeContinuationContext | null {
   const manifest = session.recipeManifest;
-  if (!manifest) {
-    return null;
-  }
+  const manifestId = manifest?.manifestId ?? cartProposal.manifestId ?? "direct-proposal";
+  const manifestGeneration = manifest?.manifestGeneration ?? 0;
   return {
-    manifestId: manifest.manifestId,
-    manifestGeneration: manifest.manifestGeneration,
+    manifestId,
+    manifestGeneration,
+    activeManifestId: manifestId,
+    activeManifestGeneration: manifestGeneration,
+    normalizedManifestInput: manifest?.normalizedInput ?? null,
     proposalSummary: cartProposal.summary,
     selectedRequirementLabels: cartProposal.items
       .map((item) => item.requestedItem)
       .filter((value): value is string => Boolean(value))
       .slice(0, 80),
     selectedCandidateLabels: cartProposal.items.map((item) => item.title).slice(0, 80),
+    selectedProducts: cartProposal.items.slice(0, 80).map((item) => ({
+      requirementId: item.requirementId ?? null,
+      requestedItem: item.requestedItem,
+      candidateId: item.candidateId,
+      title: item.title,
+      quantity: item.quantity,
+    })),
     storeLabel: session.latestConfirmedStore?.selectedStoreText ?? null,
     storeKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
     fulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? null,
@@ -1621,12 +1807,27 @@ function messageWithAuthoritativeContinuationContext(
     })
     .slice(0, 12)
     .join("\n");
+  const planContext = context.normalizedManifestInput
+    ? stableStringify({
+        planningMetadata: context.normalizedManifestInput.planningMetadata,
+        audienceSegments: context.normalizedManifestInput.audienceSegments,
+        serviceGroups: context.normalizedManifestInput.serviceGroups,
+        dishes: context.normalizedManifestInput.dishes,
+        recipes: context.normalizedManifestInput.recipes,
+        pantryInventory: context.normalizedManifestInput.pantryInventory,
+        customIngredients: context.normalizedManifestInput.customIngredients,
+      }).slice(0, 24000)
+    : "not available";
+  const productContext = stableStringify(context.selectedProducts).slice(0, 8000);
   return [
     "SmartCart server-authoritative continuation context. This context is internal and should not be quoted verbatim.",
+    "Preserve unchanged planning fields exactly unless the user explicitly requests a change.",
     `Prior proposal: ${context.proposalSummary}`,
-    `Manifest generation: ${context.manifestGeneration}`,
+    `Manifest: ${context.activeManifestId} generation ${context.activeManifestGeneration}`,
     `Store: ${context.storeLabel ?? "unknown"} (${context.fulfillmentMode ?? "unknown"})`,
     `Mode: ${context.liveWritesEnabled ? "live writes enabled" : "read-only"}`,
+    `Normalized recipe plan input JSON: ${planContext}`,
+    `Current selected product JSON: ${productContext}`,
     selectedLines ? `Selected products:\n${selectedLines}` : "Selected products: not available",
     "",
     `User follow-up: ${message}`,
@@ -1644,6 +1845,10 @@ function labelsForRequirementIds(
     ]),
   );
   return uniqueSorted(requirementIds).map((requirementId) => labels.get(requirementId) ?? requirementId);
+}
+
+function isDetachedModelLineage(status: ConversationSession["modelLineageStatus"]): boolean {
+  return status !== "attached";
 }
 
 function makeCatalogBudgetReport(
