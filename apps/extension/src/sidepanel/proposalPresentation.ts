@@ -169,11 +169,27 @@ function isCountEachRequirement(item: CartProposalItem): boolean {
 }
 
 function candidateLooksLikeSingleEachItem(item: CartProposalItem): boolean {
-  const text = `${item.sizeText ?? ""} ${item.title}`.toLowerCase();
-  if (/\b(?:pound|lb|ounce|oz|gram|kg|count|ct|dozen|pack)\b/.test(text)) {
+  const structuredPackage = item.packageContents;
+  if (
+    structuredPackage &&
+    (structuredPackage.dimension === "mass" ||
+      structuredPackage.dimension === "volume" ||
+      (structuredPackage.dimension === "count" && structuredPackage.totalContents.value !== 1))
+  ) {
     return false;
   }
-  return /\b(?:each|ea)\b/.test(text);
+
+  const explicitPackageText = `${item.sizeText ?? ""} ${structuredPackage?.displayText ?? ""}`.toLowerCase();
+  if (containsPackagedQuantity(explicitPackageText)) {
+    return false;
+  }
+
+  const candidateText = `${item.sizeText ?? ""} ${item.title}`.toLowerCase();
+  const textWithoutUnitPrices = stripUnitPriceMetadata(candidateText);
+  if (containsPackagedQuantity(textWithoutUnitPrices)) {
+    return false;
+  }
+  return /\b(?:each|ea)\b/.test(textWithoutUnitPrices);
 }
 
 function candidateLooksVariableWeight(item: CartProposalItem): boolean {
@@ -182,6 +198,18 @@ function candidateLooksVariableWeight(item: CartProposalItem): boolean {
   }
   const text = `${item.sizeText ?? ""} ${item.title} ${item.availability ?? ""}`.toLowerCase();
   return /\b(?:variable weight|price varies|sold by weight|estimated weight|average weight|per lb|\/lb)\b/.test(
+    text,
+  );
+}
+
+function stripUnitPriceMetadata(text: string): string {
+  return text
+    .replace(/\$\s*\d+(?:\.\d+)?\s*(?:\/|per)\s*(?:lb|pound|oz|ounce|each|ea)\b/gi, " ")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:¢|cents)\s*(?:\/|per)\s*(?:lb|pound|oz|ounce|each|ea)\b/gi, " ");
+}
+
+function containsPackagedQuantity(text: string): boolean {
+  return /\b\d+(?:\.\d+)?\s*(?:pound|pounds|lb|lbs|ounce|ounces|oz|gram|grams|g|kilogram|kilograms|kg|count|ct|dozen|pack|packs)\b/i.test(
     text,
   );
 }

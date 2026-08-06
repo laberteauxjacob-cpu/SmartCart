@@ -119,6 +119,56 @@ describe("proposal presentation", () => {
     expect(coverage.explanation).toBe("Final weight and price may vary.");
   });
 
+  it("treats the live each-onion title with per-pound unit-price metadata as review-required each coverage", () => {
+    const coverage = coveragePresentationForItem(
+      item({
+        title: "Overall pick Fresh Whole Yellow Onion, Each $0.99 $1.12/lb",
+        sizeText: "Each",
+        requiredQuantityDisplay: "1 each",
+        totalPurchasedQuantityDisplay: null,
+        coverageStatus: "blocked",
+      }),
+    );
+
+    expect(coverage.kind).toBe("each_item_estimated");
+    expect(coverage.purchasedText).toBe("1 each");
+    expect(coverage.coverageText).toBe("review required");
+    expect(coverage.explanation).toBe("Final weight and price may vary.");
+  });
+
+  it("keeps the live each-onion candidate blocked for a mass-based onion requirement", () => {
+    const coverage = coveragePresentationForItem(
+      item({
+        title: "Overall pick Fresh Whole Yellow Onion, Each $0.99 $1.12/lb",
+        sizeText: "Each",
+        requiredQuantityDisplay: "3 pound",
+        totalPurchasedQuantityDisplay: null,
+        variableWeight: true,
+        coverageStatus: "blocked",
+      }),
+    );
+
+    expect(coverage.kind).toBe("variable_weight_estimated");
+    expect(coverage.purchasedText).toBe("unresolved");
+    expect(coverage.coverageText).toBe("blocked");
+    expect(coverage.explanation).toContain("exact weight coverage cannot be proven");
+  });
+
+  it("does not classify a three-pound onion bag as a one-each item", () => {
+    const coverage = coveragePresentationForItem(
+      item({
+        title: "Fresh Yellow Onions, 3 lb Bag",
+        sizeText: "3 lb Bag",
+        requiredQuantityDisplay: "1 each",
+        totalPurchasedQuantityDisplay: null,
+        coverageStatus: "blocked",
+      }),
+    );
+
+    expect(coverage.kind).toBe("unresolved");
+    expect(coverage.purchasedText).toBe("unresolved");
+  });
+
   it("keeps mass-based variable-weight produce mathematically blocked", () => {
     const coverage = coveragePresentationForItem(
       item({

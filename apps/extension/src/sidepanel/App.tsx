@@ -55,7 +55,14 @@ import {
   selectTimelineEntries,
   timelineReducer,
   type TimelineMessageRole,
+  type TimelineState,
 } from "./timeline.js";
+import {
+  clearStoredTimeline,
+  loadStoredTimeline,
+  makeChromeSessionTimelineStorage,
+  saveStoredTimeline,
+} from "./timelineStorage.js";
 
 const SERVER_URL = import.meta.env.VITE_SMARTCART_SERVER_URL ?? "http://127.0.0.1:4317";
 
@@ -200,6 +207,8 @@ export function App() {
   const [approvedPlan, setApprovedPlan] = useState<ApprovedCartPlan | null>(null);
   const [executionReport, setExecutionReport] = useState<CartExecutionReport | null>(null);
   const [shoppingProgress, setShoppingProgress] = useState<ShoppingProgressUpdate | null>(null);
+  const [timelineConversationId, setTimelineConversationId] = useState<string | null>(null);
+  const [timelinePersistenceReady, setTimelinePersistenceReady] = useState(false);
   const [diagnostics, setDiagnostics] = useState<unknown[]>([]);
   const [parserAnalysis, setParserAnalysis] = useState<SearchPageParserAnalysis | null>(null);
   const [cartParserAnalysis, setCartParserAnalysis] = useState<CartPageParserAnalysis | null>(null);
@@ -217,6 +226,7 @@ export function App() {
   const proposalRef = useRef<CartProposal | null>(null);
   const executionReportRef = useRef<CartExecutionReport | null>(null);
   const shoppingProgressRef = useRef<ShoppingProgressUpdate | null>(null);
+  const timelineStorageRef = useRef(makeChromeSessionTimelineStorage());
   const shouldFollowLatestRef = useRef(true);
   const scrollRafRef = useRef<number | null>(null);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -258,13 +268,33 @@ export function App() {
   );
 
   useEffect(() => {
-    void getStoredConversationId().then((storedConversationId) => {
+    void getStoredConversationId().then(async (storedConversationId) => {
       conversationIdRef.current = storedConversationId;
+      if (storedConversationId) {
+        const storedTimeline = await loadStoredTimeline(
+          timelineStorageRef.current,
+          storedConversationId,
+        ).catch(() => null);
+        if (storedTimeline) {
+          hydrateVisibleTimelineState(storedTimeline);
+        }
+      }
+      setTimelineConversationId(storedConversationId);
+      setTimelinePersistenceReady(true);
       void resumeStoredBatchJob();
     });
     void refreshBackend();
     void refreshWalmartStatus();
   }, []);
+
+  useEffect(() => {
+    if (!timelineConversationId || !timelinePersistenceReady) {
+      return;
+    }
+    void saveStoredTimeline(timelineStorageRef.current, timelineConversationId, timeline).catch(
+      () => undefined,
+    );
+  }, [timeline, timelineConversationId, timelinePersistenceReady]);
 
   useLayoutEffect(() => {
     const nextState = scrollStateAfterTimelineActivity({
@@ -373,6 +403,20 @@ export function App() {
 
   function appendMessage(role: MessageRole, text: string) {
     dispatchTimeline({ type: "append_message", role, text, now: nowIso() });
+  }
+
+  function hydrateVisibleTimelineState(nextTimeline: TimelineState) {
+    dispatchTimeline({ type: "hydrate", state: nextTimeline });
+    const restoredProgress = latestTimelinePayload(nextTimeline, "progress");
+    const restoredProposal = latestTimelinePayload(nextTimeline, "proposal");
+    const restoredExecutionReport = latestTimelinePayload(nextTimeline, "execution_report");
+    shoppingProgressRef.current = restoredProgress;
+    proposalRef.current = restoredProposal;
+    executionReportRef.current = restoredExecutionReport;
+    setShoppingProgress(restoredProgress);
+    setProposal(restoredProposal);
+    setExecutionReport(restoredExecutionReport);
+    setApprovedPlan(null);
   }
 
   function commitShoppingProgress(
@@ -565,6 +609,8 @@ export function App() {
       activeBatchSnapshotRef.current = snapshot;
       if (snapshot.conversationId) {
         conversationIdRef.current = snapshot.conversationId;
+        setTimelineConversationId(snapshot.conversationId);
+        setTimelinePersistenceReady(true);
         await setStoredConversationId(snapshot.conversationId);
       }
       if (isPausedBatchSnapshot(snapshot)) {
@@ -630,6 +676,8 @@ export function App() {
         onResponse: async (response) => {
           setDiagnostics((current) => [...current.slice(-8), response]);
           conversationIdRef.current = response.conversationId;
+          setTimelineConversationId(response.conversationId);
+          setTimelinePersistenceReady(true);
           await setStoredConversationId(response.conversationId);
         },
         onAssistantText: (text) => appendMessage("assistant", text),
@@ -668,7 +716,10 @@ export function App() {
   }
 
   async function startNewConversation() {
+    const previousConversationId = conversationIdRef.current ?? timelineConversationId;
     conversationIdRef.current = null;
+    setTimelineConversationId(null);
+    setTimelinePersistenceReady(true);
     setInput("");
     dispatchTimeline({ type: "reset" });
     proposalRef.current = null;
@@ -680,6 +731,9 @@ export function App() {
     setShoppingProgress(null);
     activeBatchSnapshotRef.current = null;
     cancelRequestedRef.current = false;
+    if (previousConversationId) {
+      await clearStoredTimeline(timelineStorageRef.current, previousConversationId);
+    }
     await clearStoredConversationId();
   }
 
@@ -2046,6 +2100,29 @@ function progressFromBatchSnapshot(snapshot: BatchJobSnapshot): ShoppingProgress
     approxEtaMs: snapshot.approxEtaMs,
     searchPass: snapshot.searchPass,
   };
+}
+
+function latestTimelinePayload(
+  state: TimelineState,
+  kind: "progress",
+): ShoppingProgressUpdate | null;
+function latestTimelinePayload(state: TimelineState, kind: "proposal"): CartProposal | null;
+function latestTimelinePayload(
+  state: TimelineState,
+  kind: "execution_report",
+): CartExecutionReport | null;
+function latestTimelinePayload(
+  state: TimelineState,
+  kind: "progress" | "proposal" | "execution_report",
+): ShoppingProgressUpdate | CartProposal | CartExecutionReport | null {
+  const entries = selectTimelineEntries(state);
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (entry?.kind === kind) {
+      return entry.payload;
+    }
+  }
+  return null;
 }
 
 function isPausedBatchSnapshot(snapshot: BatchJobSnapshot): boolean {

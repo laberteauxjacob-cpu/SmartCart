@@ -82,6 +82,10 @@ export type TimelineAction =
       type: "clear_review_entries";
     }
   | {
+      type: "hydrate";
+      state: TimelineState;
+    }
+  | {
       type: "reset";
     };
 
@@ -135,6 +139,8 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
       return removeKinds(state, new Set(["execution_report"]));
     case "clear_review_entries":
       return removeKinds(state, new Set(["progress", "proposal", "execution_report"]));
+    case "hydrate":
+      return normalizeTimelineState(action.state);
     case "reset":
       return createTimelineState();
   }
@@ -142,6 +148,18 @@ export function timelineReducer(state: TimelineState, action: TimelineAction): T
 
 export function selectTimelineEntries(state: TimelineState): TimelineEntry[] {
   return [...state.entries].sort((left, right) => left.sequence - right.sequence);
+}
+
+export function normalizeTimelineState(state: TimelineState): TimelineState {
+  const entries = selectTimelineEntries(state);
+  const highestSequence = entries.reduce(
+    (highest, entry) => Math.max(highest, entry.sequence),
+    0,
+  );
+  return {
+    nextSequence: Math.max(1, state.nextSequence, highestSequence + 1),
+    entries,
+  };
 }
 
 function appendEntry(state: TimelineState, entry: TimelineEntry): TimelineState {
