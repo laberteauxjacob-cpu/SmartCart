@@ -84,7 +84,8 @@ export interface RecipeProposalFinalizationState {
     | "ready_to_finalize"
     | "finalizing"
     | "proposal_created"
-    | "proposal_delivered"
+    | "proposal_response_returned"
+    | "proposal_ui_acknowledged"
     | "retryable_failure";
   attemptCount: number;
   lastStage: string | null;
@@ -92,23 +93,48 @@ export interface RecipeProposalFinalizationState {
   selectedCandidateIds: string[];
   createdProposalHash: string | null;
   proposalCreated: boolean;
+  proposalResponseReturned: boolean;
+  proposalUiAcknowledged: boolean;
   proposalDelivered: boolean;
   postToolOutputAccepted: boolean;
   revalidationOutputAccepted: boolean;
   revalidationIngestedCount: number;
   storeContextConfirmedCount: number;
   contextUnconfirmedCount: number;
+  expectedStoreKey: string | null;
+  observedStoreKey: string | null;
+  expectedFulfillmentMode: string | null;
+  observedFulfillmentMode: string | null;
+  exactContextConfirmedCount: number;
+  contextUnconfirmedRequirementLabels: string[];
+  contextRetryCount: number;
   manifestCandidatesLinkedCount: number;
   catalogResolutionStatus: string | null;
   catalogRequiredLiveVerificationCount: number;
   modelContinuationAttempted: boolean;
   modelContinuationSucceeded: boolean;
+  modelLineageStatus: "attached" | "detached_after_deterministic_finalization";
+  detachedResponseIdSuffix: string | null;
+  continuationContextCreated: boolean;
   deterministicFinalizationAttempted: boolean;
   deterministicFinalizationSucceeded: boolean;
   sanitizedTechnicalMessage: string | null;
   responseIdSuffix: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AuthoritativeContinuationContext {
+  manifestId: string;
+  manifestGeneration: number;
+  proposalSummary: string;
+  selectedRequirementLabels: string[];
+  selectedCandidateLabels: string[];
+  storeLabel: string | null;
+  storeKey: string | null;
+  fulfillmentMode: string | null;
+  liveWritesEnabled: boolean;
+  createdAt: string;
 }
 
 export interface ManifestRevisionState {
@@ -242,6 +268,9 @@ export interface ConversationCatalogLiveSearchBudgetState {
   targetedRevalidationAttemptedRequirementIds: string[];
   targetedRevalidationSucceededRequirementIds: string[];
   targetedRevalidationFailedRequirementIds: string[];
+  targetedRevalidationContextUnconfirmedRequirementIds: string[];
+  targetedRevalidationContextBlockedRequirementIds: string[];
+  targetedRevalidationContextRetryRequirementIds: string[];
   catalogExpansionAuthorizationCount: number;
   catalogResolutionRerunCount: number;
   lastResolutionDidNotResetBudget: boolean;
@@ -255,6 +284,9 @@ export interface ConversationSession {
   status: ConversationStatus;
   lastOpenAIResponseId: string | null;
   responseHistory: ResponseHistoryItem[];
+  modelLineageStatus: "attached" | "detached_after_deterministic_finalization";
+  detachedResponseIdSuffix: string | null;
+  authoritativeContinuationContext: AuthoritativeContinuationContext | null;
   pendingToolCalls: PendingToolCall[];
   processedToolOutputs: Map<string, ProcessedToolOutput>;
   processedToolOutputBatches: Map<string, ChatResponse>;
@@ -294,6 +326,9 @@ export class ConversationStore {
       status: "idle",
       lastOpenAIResponseId: null,
       responseHistory: [],
+      modelLineageStatus: "attached",
+      detachedResponseIdSuffix: null,
+      authoritativeContinuationContext: null,
       pendingToolCalls: [],
       processedToolOutputs: new Map(),
       processedToolOutputBatches: new Map(),
@@ -741,6 +776,9 @@ export function ensureCatalogLiveSearchBudgetState(
     targetedRevalidationAttemptedRequirementIds: [],
     targetedRevalidationSucceededRequirementIds: [],
     targetedRevalidationFailedRequirementIds: [],
+    targetedRevalidationContextUnconfirmedRequirementIds: [],
+    targetedRevalidationContextBlockedRequirementIds: [],
+    targetedRevalidationContextRetryRequirementIds: [],
     catalogExpansionAuthorizationCount: 0,
     catalogResolutionRerunCount: 0,
     lastResolutionDidNotResetBudget: false,
@@ -945,6 +983,21 @@ export function expandRecipeManifestRevalidationInput(
     throw new Error("RECIPE_MANIFEST_STALE");
   }
   const requestedRequirementIds = uniqueSorted(input.requirementIds);
+  const budgetState =
+    session.catalogLiveSearchBudget?.manifestId === manifest.manifestId &&
+    session.catalogLiveSearchBudget.manifestGeneration === manifest.manifestGeneration
+      ? session.catalogLiveSearchBudget
+      : null;
+  const contextRetryRequirementIds = requestedRequirementIds.filter((requirementId) =>
+    budgetState?.targetedRevalidationContextUnconfirmedRequirementIds.includes(requirementId),
+  );
+  if (budgetState && contextRetryRequirementIds.length > 0) {
+    budgetState.targetedRevalidationContextRetryRequirementIds = uniqueSorted([
+      ...budgetState.targetedRevalidationContextRetryRequirementIds,
+      ...contextRetryRequirementIds,
+    ]);
+    budgetState.updatedAt = new Date().toISOString();
+  }
   const workByRequirementId = new Map(
     catalogResolution.browserWorkItems
       .filter((item) => item.workType === "targeted_revalidation")
@@ -1099,7 +1152,17 @@ export function recordRecipeManifestRevalidation(
     .filter((value): value is string => Boolean(value));
   const succeededRequirementIds: string[] = [];
   const failedRequirementIds: string[] = [];
+  const contextUnconfirmedRequirementIds: string[] = [];
+  const contextBlockedRequirementIds: string[] = [];
   const linkedRequirementIds: string[] = [];
+  const priorBudget =
+    session.catalogLiveSearchBudget?.manifestId === manifest.manifestId &&
+    session.catalogLiveSearchBudget.manifestGeneration === manifest.manifestGeneration
+      ? session.catalogLiveSearchBudget
+      : null;
+  const priorContextUnconfirmed = new Set(
+    priorBudget?.targetedRevalidationContextUnconfirmedRequirementIds ?? [],
+  );
   const observedAt = new Date().toISOString();
   for (const result of output.results) {
     const request = requestById.get(result.requestId);
@@ -1146,11 +1209,19 @@ export function recordRecipeManifestRevalidation(
       });
       continue;
     }
-    if (
-      result.status === "unavailable" ||
-      result.status === "failed" ||
-      result.status === "identity_verified_context_unconfirmed"
-    ) {
+    if (result.status === "identity_verified_context_unconfirmed") {
+      if (
+        result.storeVerificationStatus === "CONFIRMED_DIFFERENT_STORE" ||
+        result.storeVerificationStatus === "FULFILLMENT_CHANGED" ||
+        priorContextUnconfirmed.has(requirementId)
+      ) {
+        contextBlockedRequirementIds.push(requirementId);
+      } else {
+        contextUnconfirmedRequirementIds.push(requirementId);
+      }
+      continue;
+    }
+    if (result.status === "unavailable" || result.status === "failed") {
       failedRequirementIds.push(requirementId);
     }
   }
@@ -1174,7 +1245,19 @@ export function recordRecipeManifestRevalidation(
   budgetState.targetedRevalidationFailedRequirementIds = uniqueSorted([
     ...budgetState.targetedRevalidationFailedRequirementIds,
     ...failedRequirementIds,
-  ]);
+  ]).filter((requirementId) => !succeededRequirementIds.includes(requirementId));
+  budgetState.targetedRevalidationContextUnconfirmedRequirementIds = uniqueSorted([
+    ...budgetState.targetedRevalidationContextUnconfirmedRequirementIds,
+    ...contextUnconfirmedRequirementIds,
+  ]).filter(
+    (requirementId) =>
+      !succeededRequirementIds.includes(requirementId) &&
+      !contextBlockedRequirementIds.includes(requirementId),
+  );
+  budgetState.targetedRevalidationContextBlockedRequirementIds = uniqueSorted([
+    ...budgetState.targetedRevalidationContextBlockedRequirementIds,
+    ...contextBlockedRequirementIds,
+  ]).filter((requirementId) => !succeededRequirementIds.includes(requirementId));
   budgetState.updatedAt = observedAt;
 }
 

@@ -585,12 +585,15 @@ export const SessionReportInputSchema = z
         "ready_to_finalize",
         "finalizing",
         "proposal_created",
-        "proposal_delivered",
+        "proposal_response_returned",
+        "proposal_ui_acknowledged",
         "retryable_failure",
       ])
       .nullable()
       .default(null),
     proposalCreated: z.boolean().default(false),
+    proposalResponseReturned: z.boolean().default(false),
+    proposalUiAcknowledged: z.boolean().default(false),
     proposalDelivered: z.boolean().default(false),
     finalizationDiagnostics: z
       .object({
@@ -599,14 +602,28 @@ export const SessionReportInputSchema = z
         revalidationIngestedCount: z.number().int().nonnegative(),
         storeContextConfirmedCount: z.number().int().nonnegative(),
         contextUnconfirmedCount: z.number().int().nonnegative(),
+        expectedStoreKey: z.string().max(160).nullable(),
+        observedStoreKey: z.string().max(160).nullable(),
+        expectedFulfillmentMode: z.string().max(40).nullable(),
+        observedFulfillmentMode: z.string().max(40).nullable(),
+        exactContextConfirmedCount: z.number().int().nonnegative(),
+        contextUnconfirmedRequirementLabels: z.array(z.string().max(160)).max(200),
+        contextRetryCount: z.number().int().nonnegative(),
         manifestCandidatesLinkedCount: z.number().int().nonnegative(),
         catalogResolutionStatus: z.string().max(80).nullable(),
         catalogRequiredLiveVerificationCount: z.number().int().nonnegative(),
         modelContinuationAttempted: z.boolean(),
         modelContinuationSucceeded: z.boolean(),
+        modelLineageStatus: z
+          .enum(["attached", "detached_after_deterministic_finalization"])
+          .nullable(),
+        detachedResponseIdSuffix: z.string().max(16).nullable(),
+        continuationContextCreated: z.boolean(),
         deterministicFinalizationAttempted: z.boolean(),
         deterministicFinalizationSucceeded: z.boolean(),
         proposalCreated: z.boolean(),
+        proposalResponseReturned: z.boolean(),
+        proposalUiAcknowledged: z.boolean(),
         proposalPersisted: z.boolean(),
         proposalDelivered: z.boolean(),
         finalizationStage: z.string().max(120).nullable(),
@@ -660,6 +677,8 @@ export interface SanitizedSessionReport {
     catalogResolutionStatus: string | null;
     proposalLifecycleStatus: string | null;
     proposalCreated: boolean;
+    proposalResponseReturned: boolean;
+    proposalUiAcknowledged: boolean;
     proposalDelivered: boolean;
     finalizationDiagnostics: ParsedSessionReportInput["finalizationDiagnostics"];
     proposalStatus: string | null;
@@ -711,7 +730,7 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         : "terminal output acceptance not available",
       `catalog resolution: ${parsed.catalogResolutionStatus ?? "unknown"}`,
       `proposal lifecycle: ${parsed.proposalLifecycleStatus ?? "not_created"}`,
-      `proposal created: ${String(parsed.proposalCreated)}, delivered: ${String(parsed.proposalDelivered)}`,
+      `proposal created: ${String(parsed.proposalCreated)}, response returned: ${String(parsed.proposalResponseReturned)}, UI acknowledged: ${String(parsed.proposalUiAcknowledged)}`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
     ].join("\n"),
@@ -747,6 +766,8 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       catalogResolutionStatus: parsed.catalogResolutionStatus,
       proposalLifecycleStatus: parsed.proposalLifecycleStatus,
       proposalCreated: parsed.proposalCreated,
+      proposalResponseReturned: parsed.proposalResponseReturned,
+      proposalUiAcknowledged: parsed.proposalUiAcknowledged,
       proposalDelivered: parsed.proposalDelivered,
       finalizationDiagnostics: parsed.finalizationDiagnostics,
       proposalStatus: parsed.proposalStatus,

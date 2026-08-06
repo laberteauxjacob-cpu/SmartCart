@@ -49,6 +49,14 @@ const CatalogCartExecutionIngestRequestSchema = z
   })
   .strict();
 
+const ProposalDeliveryAckRequestSchema = z
+  .object({
+    conversationId: z.string().uuid(),
+    manifestId: z.string().min(1).max(120),
+    proposalHash: z.string().length(64),
+  })
+  .strict();
+
 export async function buildServer(config: SmartCartConfig): Promise<FastifyInstance> {
   const fastify = Fastify({
     logger: {
@@ -116,6 +124,19 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
       return { approvedPlan };
     } catch (error) {
       const message = error instanceof Error ? error.message : "Proposal is not approval eligible.";
+      return reply.code(400).send({ error: message.slice(0, 240) });
+    }
+  });
+
+  fastify.post("/api/proposals/delivery-ack", async (request, reply) => {
+    const parsed = ProposalDeliveryAckRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.message });
+    }
+    try {
+      return agent.acknowledgeProposalDelivery(parsed.data);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Proposal delivery was not acknowledged.";
       return reply.code(400).send({ error: message.slice(0, 240) });
     }
   });

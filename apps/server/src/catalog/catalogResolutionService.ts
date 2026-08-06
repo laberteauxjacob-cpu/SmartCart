@@ -84,6 +84,8 @@ export interface RecipeCatalogResolutionInput {
   broadLiveSearchAttemptedRequirementIds?: readonly string[];
   targetedRevalidationAttemptedRequirementIds?: readonly string[];
   targetedRevalidationFailedRequirementIds?: readonly string[];
+  targetedRevalidationContextUnconfirmedRequirementIds?: readonly string[];
+  targetedRevalidationContextBlockedRequirementIds?: readonly string[];
 }
 
 export interface CatalogResolutionServiceOptions {
@@ -285,6 +287,12 @@ export function createCatalogResolutionService(
           targetedRevalidationFailedRequirementIds: new Set(
             input.targetedRevalidationFailedRequirementIds ?? [],
           ),
+          targetedRevalidationContextUnconfirmedRequirementIds: new Set(
+            input.targetedRevalidationContextUnconfirmedRequirementIds ?? [],
+          ),
+          targetedRevalidationContextBlockedRequirementIds: new Set(
+            input.targetedRevalidationContextBlockedRequirementIds ?? [],
+          ),
         },
       );
       const broadLiveSearchUsed = browserWorkItems.filter(
@@ -360,6 +368,8 @@ export function browserWorkFromCatalogResolution(
     excludedBroadLiveSearchRequirementIds?: ReadonlySet<string>;
     targetedRevalidationAttemptedRequirementIds?: ReadonlySet<string>;
     targetedRevalidationFailedRequirementIds?: ReadonlySet<string>;
+    targetedRevalidationContextUnconfirmedRequirementIds?: ReadonlySet<string>;
+    targetedRevalidationContextBlockedRequirementIds?: ReadonlySet<string>;
   } = {},
 ): CatalogBrowserWorkItem[] {
   const byRequirementId = new Map(requirements.map((requirement) => [requirement.requirementId, requirement]));
@@ -371,12 +381,33 @@ export function browserWorkFromCatalogResolution(
     options.targetedRevalidationAttemptedRequirementIds ?? new Set<string>();
   const targetedRevalidationFailedRequirementIds =
     options.targetedRevalidationFailedRequirementIds ?? new Set<string>();
+  const targetedRevalidationContextUnconfirmedRequirementIds =
+    options.targetedRevalidationContextUnconfirmedRequirementIds ?? new Set<string>();
+  const targetedRevalidationContextBlockedRequirementIds =
+    options.targetedRevalidationContextBlockedRequirementIds ?? new Set<string>();
   for (const resolution of resolutions) {
     const requirement = byRequirementId.get(resolution.requirementId);
     if (!requirement) {
       continue;
     }
     if (resolution.selectedOffer && resolution.liveVerificationRequired) {
+      if (targetedRevalidationContextBlockedRequirementIds.has(requirement.requirementId)) {
+        continue;
+      }
+      if (targetedRevalidationContextUnconfirmedRequirementIds.has(requirement.requirementId)) {
+        work.push({
+          requirementId: requirement.requirementId,
+          label: requirement.displayName,
+          workType: "targeted_revalidation",
+          reason: "refresh Walmart context and retry exact product",
+          query: requirement.preferredSearchQuery ?? requirement.displayName,
+          preferredPackageText: requirement.preferredPackageText ?? "",
+          selectedCandidateId: resolution.selectedOffer.offerId,
+          itemId: resolution.selectedOffer.retailerIdentity.itemId,
+          canonicalProductUrl: resolution.selectedOffer.retailerIdentity.canonicalProductUrl,
+        });
+        continue;
+      }
       if (targetedRevalidationFailedRequirementIds.has(requirement.requirementId)) {
         if (
           broadLiveSearchCount >= broadLiveSearchBudget ||

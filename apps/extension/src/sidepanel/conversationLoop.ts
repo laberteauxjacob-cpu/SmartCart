@@ -62,7 +62,7 @@ export interface SmartCartConversationLoopOptions {
   onStatus: (text: string) => void;
   onShoppingProgress?: (update: ShoppingProgressUpdate) => void;
   isCanceled?: () => boolean;
-  onProposalReady: (response: ChatResponse) => void;
+  onProposalReady: (response: ChatResponse) => Promise<void> | void;
   onError: (message: string) => void;
   maxSteps?: number;
 }
@@ -142,7 +142,7 @@ export async function runSmartCartConversationLoop(
       options.onAssistantText(response.assistantText);
     }
     if (response.status === "proposal_ready" && response.cartProposal) {
-      options.onProposalReady(response);
+      await options.onProposalReady(response);
       return;
     }
     if (response.status === "requires_tools") {

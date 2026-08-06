@@ -41,6 +41,7 @@ import {
   type RecipeManifestOutput,
 } from "@smartcart/recipe-core";
 import { sessionReportContainsProhibitedData } from "@smartcart/platform-core";
+import { storeVerificationStatusForRevalidation } from "../apps/extension/src/content/walmart/revalidationContext.js";
 import { toolProgressText } from "../apps/extension/src/sidepanel/conversationLoop.js";
 import { SmartCartAgent, type SmartCartResponsesClient } from "../apps/server/src/agent/smartCartAgent.js";
 import { normalizeModelRecipeManifestInput } from "../apps/server/src/agent/recipeManifestNormalizer.js";
@@ -78,6 +79,50 @@ const testConfig: SmartCartConfig = {
 };
 
 describe("catalog live workflow integration", () => {
+  it("requires exact known fulfillment before targeted revalidation can confirm context", () => {
+    const base = {
+      expectedStoreKey: "mesa",
+      observedStoreKey: "mesa",
+      selectedStoreConfirmed: true,
+    };
+    expect(
+      storeVerificationStatusForRevalidation({
+        ...base,
+        expectedFulfillmentMode: "pickup",
+        observedFulfillmentMode: "unknown",
+      }),
+    ).toBe("STORE_CONTEXT_UNCONFIRMED");
+    expect(
+      storeVerificationStatusForRevalidation({
+        ...base,
+        expectedFulfillmentMode: "pickup",
+        observedFulfillmentMode: "delivery",
+      }),
+    ).toBe("FULFILLMENT_CHANGED");
+    expect(
+      storeVerificationStatusForRevalidation({
+        ...base,
+        expectedFulfillmentMode: "pickup",
+        observedFulfillmentMode: "pickup",
+      }),
+    ).toBe("CONFIRMED_SAME_STORE");
+    expect(
+      storeVerificationStatusForRevalidation({
+        ...base,
+        expectedFulfillmentMode: null,
+        observedFulfillmentMode: "pickup",
+      }),
+    ).toBe("STORE_CONTEXT_UNCONFIRMED");
+    expect(
+      storeVerificationStatusForRevalidation({
+        ...base,
+        expectedFulfillmentMode: "pickup",
+        observedFulfillmentMode: "pickup",
+        selectedStoreConfirmed: false,
+      }),
+    ).toBe("STORE_CONTEXT_UNCONFIRMED");
+  });
+
   it("SmartCartAgent calls catalog resolution after recipe manifest creation and can propose from catalog candidates", async () => {
     const catalogService = new FreshManifestCatalogService();
     const client = new CatalogAwareRecipeClient();
@@ -493,7 +538,7 @@ describe("catalog live workflow integration", () => {
     ).toBe(true);
     expect(session.recipeManifest?.unresolvedRequirementIds).toEqual([]);
     expect(session.recipeProposalFinalization).toMatchObject({
-      status: "proposal_delivered",
+      status: "proposal_response_returned",
       attemptCount: 1,
       revalidationOutputAccepted: true,
       revalidationIngestedCount: 6,
@@ -503,8 +548,15 @@ describe("catalog live workflow integration", () => {
       deterministicFinalizationAttempted: true,
       deterministicFinalizationSucceeded: true,
       proposalCreated: true,
-      proposalDelivered: true,
+      proposalResponseReturned: true,
+      proposalUiAcknowledged: false,
+      proposalDelivered: false,
+      modelLineageStatus: "detached_after_deterministic_finalization",
+      continuationContextCreated: true,
     });
+    expect(session.lastOpenAIResponseId).toBeNull();
+    expect(session.modelLineageStatus).toBe("detached_after_deterministic_finalization");
+    expect(session.authoritativeContinuationContext?.proposalSummary).toContain("Review");
     for (const item of proposalResponse.cartProposal?.items ?? []) {
       expect(
         session.recipeManifest?.candidateCoverageState[item.requirementId!]?.candidateIds,
@@ -512,6 +564,98 @@ describe("catalog live workflow integration", () => {
     }
     expect(proposalResponse.cartProposal?.items.every((item) => item.quantity === 1)).toBe(true);
     expect(proposalResponse.approvedPlan?.items).toHaveLength(6);
+
+    const proposalHash = proposalResponse.diagnostics?.proposalHash;
+    expect(typeof proposalHash).toBe("string");
+    expect(
+      agent.acknowledgeProposalDelivery({
+        conversationId: proposalResponse.conversationId,
+        manifestId: proposalResponse.cartProposal!.manifestId!,
+        proposalHash: String(proposalHash),
+      }),
+    ).toMatchObject({ ok: true, proposalLifecycleStatus: "proposal_ui_acknowledged" });
+    expect(
+      agent.acknowledgeProposalDelivery({
+        conversationId: proposalResponse.conversationId,
+        manifestId: proposalResponse.cartProposal!.manifestId!,
+        proposalHash: String(proposalHash),
+      }),
+    ).toMatchObject({ ok: true, proposalLifecycleStatus: "proposal_ui_acknowledged" });
+    expect(() =>
+      agent.acknowledgeProposalDelivery({
+        conversationId: proposalResponse.conversationId,
+        manifestId: proposalResponse.cartProposal!.manifestId!,
+        proposalHash: "0".repeat(64),
+      }),
+    ).toThrow(/hash mismatch/i);
+    expect(session.recipeProposalFinalization).toMatchObject({
+      status: "proposal_ui_acknowledged",
+      proposalUiAcknowledged: true,
+      proposalDelivered: true,
+    });
+  });
+
+  it("detaches model lineage after deterministic proposal and preserves context for follow-up", async () => {
+    const manifestInput = sixRequirementModelManifestInput();
+    const manifest = calculateRecipeManifest(normalizeModelRecipeManifestInput(manifestInput));
+    const requirements = canonicalRequirementsFromManifest(manifest);
+    const repository = new InMemoryCatalogRepository(
+      seedCatalogForRequirements(requirements, {
+        warmPercent: 1,
+        now,
+        stalePriceRequirementIds: new Set(requirements.map((requirement) => requirement.requirementId)),
+      }),
+    );
+    const service = createCatalogResolutionService({ repository });
+    const store = new ConversationStore();
+    const client = new FollowUpAfterDeterministicFinalizationClient(manifestInput);
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => client,
+      catalogResolutionService: service,
+    });
+
+    const contextResponse = await agent.chat({
+      message: "Make a six-item warm catalog recipe proposal.",
+      toolOutputs: [],
+    });
+    const revalidationResponse = await agent.chat({
+      conversationId: contextResponse.conversationId,
+      toolOutputs: [makeToolOutput(contextResponse.toolCalls[0]!, makeRetailerContext("mesa", "pickup"))],
+    });
+    const revalidationCall = revalidationResponse.toolCalls[0]!;
+    const revalidationInput = RevalidateWalmartCandidatesInputSchema.parse(revalidationCall.arguments);
+    const proposalResponse = await agent.chat({
+      conversationId: revalidationResponse.conversationId,
+      toolOutputs: [makeToolOutput(revalidationCall, makeRevalidationOutput(revalidationInput, "complete"))],
+    });
+    const proposalHash = String(proposalResponse.diagnostics?.proposalHash);
+    agent.acknowledgeProposalDelivery({
+      conversationId: proposalResponse.conversationId,
+      manifestId: proposalResponse.cartProposal!.manifestId!,
+      proposalHash,
+    });
+
+    const session = store.get(proposalResponse.conversationId)!;
+    expect(session.lastOpenAIResponseId).toBeNull();
+    expect(session.modelLineageStatus).toBe("detached_after_deterministic_finalization");
+
+    const followUp = await agent.chat({
+      conversationId: proposalResponse.conversationId,
+      message: "Replace the green beans with broccoli.",
+      toolOutputs: [],
+    });
+
+    expect(followUp.status).toBe("completed");
+    expect(client.userMessageCalls.at(-1)?.previousResponseId).toBeNull();
+    expect(client.userMessageCalls.at(-1)?.message).toContain(
+      "User follow-up: Replace the green beans with broccoli.",
+    );
+    expect(client.userMessageCalls.at(-1)?.message).toContain("Prior proposal:");
+    expect(client.userMessageCalls.at(-1)?.message).not.toContain("resp-targeted-revalidation");
+    expect(client.revalidationContinuationCalls).toBe(0);
+    expect(store.get(proposalResponse.conversationId)?.modelLineageStatus).toBe("attached");
+    expect(store.get(proposalResponse.conversationId)?.lastOpenAIResponseId).toBe("resp-follow-up");
   });
 
   it("does not treat identity-only targeted revalidation as verified live", async () => {
@@ -534,8 +678,34 @@ describe("catalog live workflow integration", () => {
     expect(rerun.output.resolutions[0]?.proposalState).not.toBe("verified_live");
     expect(rerun.browserWorkItems[0]).toMatchObject({
       requirementId: "req-00",
-      workType: "live_search",
+      workType: "targeted_revalidation",
     });
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationContextUnconfirmedRequirementIds).toEqual([
+      "req-00",
+    ]);
+
+    const retryInput = expandRecipeManifestRevalidationInput(session, {
+      jobId: "revalidate-context-unconfirmed-retry",
+      manifestId: manifest.manifestId,
+      requirementIds: ["req-00"],
+    });
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationContextRetryRequirementIds).toEqual([
+      "req-00",
+    ]);
+    const retryOutput = makeRevalidationOutput(
+      retryInput,
+      "identity_verified_context_unconfirmed",
+    );
+    recordRecipeManifestRevalidation(session, retryInput, retryOutput);
+    expect(await service.ingestRevalidationOutput(retryInput, retryOutput)).toBe(1);
+    const retryRerun = await resolveAndRecordCatalog(service, session, manifest);
+
+    expect(retryRerun.browserWorkItems).toEqual([]);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationContextBlockedRequirementIds).toEqual([
+      "req-00",
+    ]);
+    expect(session.catalogLiveSearchBudget?.broadLiveSearchAttemptedRequirementIds).toEqual([]);
     expect(session.recipeManifest?.unresolvedRequirementIds).toEqual(["req-00"]);
   });
 
@@ -560,12 +730,16 @@ describe("catalog live workflow integration", () => {
 
     recordRecipeManifestRevalidation(session, expanded, output);
     expect(await service.ingestRevalidationOutput(expanded, output)).toBe(1);
-    await resolveAndRecordCatalog(service, session, manifest);
+    const rerun = await resolveAndRecordCatalog(service, session, manifest);
     const after = (await repository.exportDiagnostics()).storeObservations.length;
 
     expect(after).toBe(before);
     expect(session.catalogLiveSearchBudget?.targetedRevalidationSucceededRequirementIds).toEqual([]);
-    expect(session.catalogLiveSearchBudget?.targetedRevalidationFailedRequirementIds).toEqual(["req-00"]);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationFailedRequirementIds).toEqual([]);
+    expect(session.catalogLiveSearchBudget?.targetedRevalidationContextBlockedRequirementIds).toEqual([
+      "req-00",
+    ]);
+    expect(rerun.browserWorkItems).toEqual([]);
   });
 
   it("allows one bounded broad-search fallback after unavailable targeted revalidation", async () => {
@@ -1268,7 +1442,11 @@ class TargetedRevalidationFinalizationClient implements SmartCartResponsesClient
 
   public constructor(private readonly manifestInput: ModelRecipeManifestInput) {}
 
-  async runUserMessage(turnId: string): Promise<ResponsesStepResult> {
+  async runUserMessage(
+    turnId: string,
+    _message = "",
+    _previousResponseId: string | null = null,
+  ): Promise<ResponsesStepResult> {
     return {
       responseId: "resp-targeted-context",
       outputItems: [],
@@ -1332,6 +1510,30 @@ class TargetedRevalidationFinalizationClient implements SmartCartResponsesClient
     }
     this.revalidationContinuationCalls += 1;
     throw new Error("model continuation should not be required after targeted revalidation");
+  }
+}
+
+class FollowUpAfterDeterministicFinalizationClient extends TargetedRevalidationFinalizationClient {
+  public userMessageCalls: Array<{ message: string; previousResponseId: string | null }> = [];
+  private firstUserMessage = true;
+
+  async runUserMessage(
+    turnId: string,
+    message = "",
+    previousResponseId: string | null = null,
+  ): Promise<ResponsesStepResult> {
+    this.userMessageCalls.push({ message, previousResponseId });
+    if (this.firstUserMessage) {
+      this.firstUserMessage = false;
+      return super.runUserMessage(turnId, message, previousResponseId);
+    }
+    return {
+      responseId: "resp-follow-up",
+      outputItems: [],
+      assistantText: "I can update the prior plan with broccoli while preserving the rest.",
+      toolCalls: [],
+      cartProposal: null,
+    };
   }
 }
 
@@ -1629,6 +1831,10 @@ async function resolveAndRecordCatalog(
             budget.targetedRevalidationAttemptedRequirementIds,
           targetedRevalidationFailedRequirementIds:
             budget.targetedRevalidationFailedRequirementIds,
+          targetedRevalidationContextUnconfirmedRequirementIds:
+            budget.targetedRevalidationContextUnconfirmedRequirementIds,
+          targetedRevalidationContextBlockedRequirementIds:
+            budget.targetedRevalidationContextBlockedRequirementIds,
         }
       : {}),
   });

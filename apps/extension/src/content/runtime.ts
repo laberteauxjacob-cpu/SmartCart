@@ -19,6 +19,7 @@ import {
 import { submitWalmartHeaderSearch } from "./walmart/walmartSearchSubmitter.js";
 import { waitForStablePage } from "./walmart/walmartWaitForStablePage.js";
 import { normalizeWalmartUrl } from "./walmart/walmartUrls.js";
+import { storeVerificationStatusForRevalidation } from "./walmart/revalidationContext.js";
 
 async function executeTool(toolCall: ToolCall, documentId: string): Promise<unknown> {
   await waitForStablePage();
@@ -176,32 +177,6 @@ async function revalidateCurrentProductPage(
     challengeDetected: false,
     diagnosticCode: proposalReady ? null : "TARGETED_REVALIDATION_CONTEXT_UNCONFIRMED",
   };
-}
-
-function storeVerificationStatusForRevalidation(input: {
-  expectedStoreKey: string | null;
-  expectedFulfillmentMode: string | null;
-  observedStoreKey: string | null;
-  observedFulfillmentMode: string;
-  selectedStoreConfirmed: boolean;
-}): RevalidateWalmartCandidateResult["storeVerificationStatus"] {
-  if (!input.expectedStoreKey) {
-    return "STORE_NOT_SELECTED";
-  }
-  if (!input.observedStoreKey || !input.selectedStoreConfirmed) {
-    return "STORE_CONTEXT_UNCONFIRMED";
-  }
-  if (input.observedStoreKey !== input.expectedStoreKey) {
-    return "CONFIRMED_DIFFERENT_STORE";
-  }
-  if (
-    input.expectedFulfillmentMode &&
-    input.observedFulfillmentMode !== "unknown" &&
-    input.observedFulfillmentMode !== input.expectedFulfillmentMode
-  ) {
-    return "FULFILLMENT_CHANGED";
-  }
-  return "CONFIRMED_SAME_STORE";
 }
 
 export async function getSmartCartContentReadyStatus(documentId: string): Promise<{

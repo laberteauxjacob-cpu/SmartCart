@@ -68,6 +68,7 @@ import {
   startConversationTurn,
   toPendingToolCall,
   toToolCall,
+  type AuthoritativeContinuationContext,
   type ConversationSession,
   type PendingToolCall,
 } from "../sessions/conversationStore.js";
@@ -213,13 +214,19 @@ export class SmartCartAgent {
       }
 
       const turnId = startConversationTurn(session);
+      const detachedLineage =
+        session.modelLineageStatus === "detached_after_deterministic_finalization";
+      const messageForModel = detachedLineage
+        ? messageWithAuthoritativeContinuationContext(message, session.authoritativeContinuationContext)
+        : message;
+      const previousResponseId = detachedLineage ? null : session.lastOpenAIResponseId;
       this.conversations.update(session);
 
       try {
         const result = await this.responsesClientFactory().runUserMessage(
           turnId,
-          message,
-          session.lastOpenAIResponseId,
+          messageForModel,
+          previousResponseId,
         );
         return await this.applyOpenAiResult(session, turnId, result);
       } catch (error) {
@@ -584,6 +591,17 @@ export class SmartCartAgent {
         const contextUnconfirmedCount = revalidationOutput.results.filter(
           (result) => result.status === "identity_verified_context_unconfirmed" || !result.contextConfirmed,
         ).length;
+        const firstRequest = revalidationInput.requests[0] ?? null;
+        const firstObservedStoreKey =
+          revalidationOutput.results.find((result) => result.observedStoreKey)?.observedStoreKey ??
+          revalidationOutput.storeKey ??
+          null;
+        const firstObservedFulfillmentMode =
+          revalidationOutput.results.find((result) => result.observedFulfillmentMode !== "unknown")
+            ?.observedFulfillmentMode ??
+          (revalidationOutput.fulfillmentMode !== "unknown"
+            ? revalidationOutput.fulfillmentMode
+            : null);
         recordRecipeManifestRevalidation(session, revalidationInput, revalidationOutput);
         const ingestedCount = await this.catalogResolutionService.ingestRevalidationOutput(
           revalidationInput,
@@ -634,6 +652,24 @@ export class SmartCartAgent {
           revalidationIngestedCount: ingestedCount,
           storeContextConfirmedCount: contextConfirmedCount,
           contextUnconfirmedCount,
+          expectedStoreKey: firstRequest?.expectedStoreKey ?? session.latestConfirmedStore?.normalizedStoreKey ?? null,
+          observedStoreKey: firstObservedStoreKey,
+          expectedFulfillmentMode:
+            firstRequest?.expectedFulfillmentMode ?? session.latestConfirmedStore?.fulfillmentMode ?? null,
+          observedFulfillmentMode: firstObservedFulfillmentMode,
+          exactContextConfirmedCount: contextConfirmedCount,
+          contextUnconfirmedRequirementLabels: labelsForRequirementIds(
+            session,
+            revalidationOutput.results
+              .filter(
+                (result) =>
+                  result.status === "identity_verified_context_unconfirmed" || !result.contextConfirmed,
+              )
+              .map((result) => result.requirementId)
+              .filter((value): value is string => Boolean(value)),
+          ),
+          contextRetryCount:
+            session.catalogLiveSearchBudget?.targetedRevalidationContextRetryRequirementIds.length ?? 0,
           manifestCandidatesLinkedCount: countManifestLinkedCandidates(session),
           catalogResolutionStatus: session.catalogResolution?.resolutionStatus ?? null,
           catalogRequiredLiveVerificationCount:
@@ -827,6 +863,7 @@ export class SmartCartAgent {
         expectedStore: session.latestConfirmedStore,
       });
       const writerEligibility = evaluateCurrentWriterEligibility(cartProposal);
+      const proposalHash = hashStructuredValue(cartProposal);
       const response: ChatResponse = {
         conversationId: session.id,
         turnId: session.activeTurnId,
@@ -841,23 +878,33 @@ export class SmartCartAgent {
             )
           : null,
         status: "proposal_ready",
+        diagnostics: {
+          proposalHash,
+          proposalFinalization: "deterministic_catalog_backed",
+        },
       };
       session.pendingToolCalls = [];
       session.status = "completed";
       recordShoppingJobPhase(session, "PROPOSAL_READY");
+      this.detachModelLineageAfterDeterministicFinalization(session, cartProposal);
       this.updateRecipeFinalizationState(session, {
-        status: "proposal_delivered",
+        status: "proposal_response_returned",
         selectedCandidateIds: cartProposal.items.map((item) => item.candidateId),
-        createdProposalHash: hashStructuredValue(cartProposal),
+        createdProposalHash: proposalHash,
         proposalCreated: true,
-        proposalDelivered: true,
+        proposalResponseReturned: true,
+        proposalUiAcknowledged: false,
+        proposalDelivered: false,
         deterministicFinalizationSucceeded: true,
+        modelLineageStatus: session.modelLineageStatus,
+        detachedResponseIdSuffix: session.detachedResponseIdSuffix,
+        continuationContextCreated: session.authoritativeContinuationContext !== null,
         catalogResolutionStatus: session.catalogResolution?.resolutionStatus ?? null,
         catalogRequiredLiveVerificationCount:
           session.catalogResolution?.browserWorkItems.filter(
             (item) => item.workType === "targeted_revalidation",
           ).length ?? 0,
-        lastStage: "DETERMINISTIC_PROPOSAL_DELIVERED",
+        lastStage: "DETERMINISTIC_PROPOSAL_RESPONSE_RETURNED",
         lastErrorCode: null,
       });
       return response;
@@ -917,6 +964,21 @@ export class SmartCartAgent {
     });
   }
 
+  private detachModelLineageAfterDeterministicFinalization(
+    session: ConversationSession,
+    cartProposal: NonNullable<ChatResponse["cartProposal"]>,
+  ): void {
+    const detachedResponseIdSuffix = idSuffix(session.lastOpenAIResponseId);
+    session.modelLineageStatus = "detached_after_deterministic_finalization";
+    session.detachedResponseIdSuffix = detachedResponseIdSuffix;
+    session.lastOpenAIResponseId = null;
+    session.authoritativeContinuationContext = createAuthoritativeContinuationContext(
+      session,
+      cartProposal,
+      this.config.liveWritesEnabled,
+    );
+  }
+
   private updateRecipeFinalizationState(
     session: ConversationSession,
     patch: Partial<NonNullable<ConversationSession["recipeProposalFinalization"]>>,
@@ -944,12 +1006,21 @@ export class SmartCartAgent {
       selectedCandidateIds: [],
       createdProposalHash: null,
       proposalCreated: false,
+      proposalResponseReturned: false,
+      proposalUiAcknowledged: false,
       proposalDelivered: false,
       postToolOutputAccepted: false,
       revalidationOutputAccepted: false,
       revalidationIngestedCount: 0,
       storeContextConfirmedCount: 0,
       contextUnconfirmedCount: 0,
+      expectedStoreKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
+      observedStoreKey: null,
+      expectedFulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? null,
+      observedFulfillmentMode: null,
+      exactContextConfirmedCount: 0,
+      contextUnconfirmedRequirementLabels: [],
+      contextRetryCount: 0,
       manifestCandidatesLinkedCount: 0,
       catalogResolutionStatus: catalog.resolutionStatus,
       catalogRequiredLiveVerificationCount: catalog.browserWorkItems.filter(
@@ -957,6 +1028,9 @@ export class SmartCartAgent {
       ).length,
       modelContinuationAttempted: false,
       modelContinuationSucceeded: false,
+      modelLineageStatus: session.modelLineageStatus,
+      detachedResponseIdSuffix: session.detachedResponseIdSuffix,
+      continuationContextCreated: session.authoritativeContinuationContext !== null,
       deterministicFinalizationAttempted: false,
       deterministicFinalizationSucceeded: false,
       sanitizedTechnicalMessage: null,
@@ -978,6 +1052,9 @@ export class SmartCartAgent {
     result: ResponsesStepResult,
   ): Promise<ChatResponse> {
     session.lastOpenAIResponseId = result.responseId;
+    session.modelLineageStatus = "attached";
+    session.detachedResponseIdSuffix = null;
+    session.authoritativeContinuationContext = null;
     recordResponseHistory(session, turnId, result.responseId, result.outputItems);
 
     const internalToolCalls = result.toolCalls.filter(
@@ -1182,6 +1259,39 @@ export class SmartCartAgent {
     );
   }
 
+  public acknowledgeProposalDelivery(input: {
+    conversationId: string;
+    manifestId: string;
+    proposalHash: string;
+  }): { ok: true; proposalLifecycleStatus: string } {
+    const session = this.conversations.get(input.conversationId);
+    if (!session?.recipeProposalFinalization) {
+      throw new Error("Proposal finalization was not found.");
+    }
+    const finalization = session.recipeProposalFinalization;
+    if (finalization.manifestId !== input.manifestId) {
+      throw new Error("Proposal acknowledgment manifest mismatch.");
+    }
+    if (!finalization.createdProposalHash || finalization.createdProposalHash !== input.proposalHash) {
+      throw new Error("Proposal acknowledgment hash mismatch.");
+    }
+    if (!finalization.proposalCreated || !finalization.proposalResponseReturned) {
+      throw new Error("Proposal response has not been returned yet.");
+    }
+    if (finalization.proposalUiAcknowledged) {
+      return { ok: true, proposalLifecycleStatus: finalization.status };
+    }
+    this.updateRecipeFinalizationState(session, {
+      status: "proposal_ui_acknowledged",
+      proposalUiAcknowledged: true,
+      proposalDelivered: true,
+      lastStage: "PROPOSAL_UI_ACKNOWLEDGED",
+      lastErrorCode: null,
+    });
+    this.conversations.update(session);
+    return { ok: true, proposalLifecycleStatus: session.recipeProposalFinalization!.status };
+  }
+
   public async ingestCartExecutionReport(input: {
     conversationId?: string | null;
     approvedPlan: unknown;
@@ -1255,6 +1365,8 @@ export class SmartCartAgent {
       catalogResolutionStatus: catalog?.resolutionStatus ?? null,
       proposalLifecycleStatus: finalization?.status ?? null,
       proposalCreated: finalization?.proposalCreated ?? false,
+      proposalResponseReturned: finalization?.proposalResponseReturned ?? false,
+      proposalUiAcknowledged: finalization?.proposalUiAcknowledged ?? false,
       proposalDelivered: finalization?.proposalDelivered ?? false,
       finalizationDiagnostics: finalization
         ? {
@@ -1263,17 +1375,29 @@ export class SmartCartAgent {
             revalidationIngestedCount: finalization.revalidationIngestedCount,
             storeContextConfirmedCount: finalization.storeContextConfirmedCount,
             contextUnconfirmedCount: finalization.contextUnconfirmedCount,
+            expectedStoreKey: finalization.expectedStoreKey,
+            observedStoreKey: finalization.observedStoreKey,
+            expectedFulfillmentMode: finalization.expectedFulfillmentMode,
+            observedFulfillmentMode: finalization.observedFulfillmentMode,
+            exactContextConfirmedCount: finalization.exactContextConfirmedCount,
+            contextUnconfirmedRequirementLabels: finalization.contextUnconfirmedRequirementLabels,
+            contextRetryCount: finalization.contextRetryCount,
             manifestCandidatesLinkedCount: finalization.manifestCandidatesLinkedCount,
             catalogResolutionStatus: finalization.catalogResolutionStatus,
             catalogRequiredLiveVerificationCount:
               finalization.catalogRequiredLiveVerificationCount,
             modelContinuationAttempted: finalization.modelContinuationAttempted,
             modelContinuationSucceeded: finalization.modelContinuationSucceeded,
+            modelLineageStatus: finalization.modelLineageStatus,
+            detachedResponseIdSuffix: finalization.detachedResponseIdSuffix,
+            continuationContextCreated: finalization.continuationContextCreated,
             deterministicFinalizationAttempted:
               finalization.deterministicFinalizationAttempted,
             deterministicFinalizationSucceeded:
               finalization.deterministicFinalizationSucceeded,
             proposalCreated: finalization.proposalCreated,
+            proposalResponseReturned: finalization.proposalResponseReturned,
+            proposalUiAcknowledged: finalization.proposalUiAcknowledged,
             proposalPersisted: finalization.proposalCreated,
             proposalDelivered: finalization.proposalDelivered,
             finalizationStage: finalization.lastStage,
@@ -1311,6 +1435,10 @@ export class SmartCartAgent {
               budget.targetedRevalidationAttemptedRequirementIds,
             targetedRevalidationFailedRequirementIds:
               budget.targetedRevalidationFailedRequirementIds,
+            targetedRevalidationContextUnconfirmedRequirementIds:
+              budget.targetedRevalidationContextUnconfirmedRequirementIds,
+            targetedRevalidationContextBlockedRequirementIds:
+              budget.targetedRevalidationContextBlockedRequirementIds,
           }
         : {}),
     });
@@ -1451,6 +1579,71 @@ function errorCodeFromError(error: unknown): string {
     return error.message;
   }
   return "DETERMINISTIC_FINALIZATION_FAILED";
+}
+
+function createAuthoritativeContinuationContext(
+  session: ConversationSession,
+  cartProposal: NonNullable<ChatResponse["cartProposal"]>,
+  liveWritesEnabled: boolean,
+): AuthoritativeContinuationContext | null {
+  const manifest = session.recipeManifest;
+  if (!manifest) {
+    return null;
+  }
+  return {
+    manifestId: manifest.manifestId,
+    manifestGeneration: manifest.manifestGeneration,
+    proposalSummary: cartProposal.summary,
+    selectedRequirementLabels: cartProposal.items
+      .map((item) => item.requestedItem)
+      .filter((value): value is string => Boolean(value))
+      .slice(0, 80),
+    selectedCandidateLabels: cartProposal.items.map((item) => item.title).slice(0, 80),
+    storeLabel: session.latestConfirmedStore?.selectedStoreText ?? null,
+    storeKey: session.latestConfirmedStore?.normalizedStoreKey ?? null,
+    fulfillmentMode: session.latestConfirmedStore?.fulfillmentMode ?? null,
+    liveWritesEnabled,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function messageWithAuthoritativeContinuationContext(
+  message: string,
+  context: AuthoritativeContinuationContext | null,
+): string {
+  if (!context) {
+    return message;
+  }
+  const selectedLines = context.selectedRequirementLabels
+    .map((label, index) => {
+      const selected = context.selectedCandidateLabels[index] ?? "selected Walmart product";
+      return `- ${label}: ${selected}`;
+    })
+    .slice(0, 12)
+    .join("\n");
+  return [
+    "SmartCart server-authoritative continuation context. This context is internal and should not be quoted verbatim.",
+    `Prior proposal: ${context.proposalSummary}`,
+    `Manifest generation: ${context.manifestGeneration}`,
+    `Store: ${context.storeLabel ?? "unknown"} (${context.fulfillmentMode ?? "unknown"})`,
+    `Mode: ${context.liveWritesEnabled ? "live writes enabled" : "read-only"}`,
+    selectedLines ? `Selected products:\n${selectedLines}` : "Selected products: not available",
+    "",
+    `User follow-up: ${message}`,
+  ].join("\n");
+}
+
+function labelsForRequirementIds(
+  session: ConversationSession,
+  requirementIds: readonly string[],
+): string[] {
+  const labels = new Map(
+    (session.recipeManifest?.output.ingredientRequirements ?? []).map((requirement) => [
+      requirement.requirementId,
+      requirement.displayName,
+    ]),
+  );
+  return uniqueSorted(requirementIds).map((requirementId) => labels.get(requirementId) ?? requirementId);
 }
 
 function makeCatalogBudgetReport(
