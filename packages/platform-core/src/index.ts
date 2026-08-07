@@ -659,6 +659,20 @@ export const SessionReportInputSchema = z
     lastSuccessfulMealPlanRevisionVersion: z.number().int().nonnegative().nullable().default(null),
     lastSuccessfulMealPlanRegeneratedCount: z.number().int().nonnegative().default(0),
     WalmartWorkStartedBeforeMealApproval: z.boolean().default(false),
+    workflowPhase: z.string().max(120).default("unknown"),
+    mixedPhaseStepDetected: z.boolean().default(false),
+    mixedPhaseRecoveryAttempts: z.number().int().nonnegative().default(0),
+    mixedPhaseRecoverySucceeded: z.boolean().default(false),
+    deferredToolNames: z.array(z.string().max(120)).max(20).default([]),
+    manifestBuildAttempts: z.number().int().nonnegative().default(0),
+    manifestRepairAttempts: z.number().int().nonnegative().default(0),
+    manifestBuildSucceeded: z.boolean().default(false),
+    shoppingPhaseRecoveryAttempts: z.number().int().nonnegative().default(0),
+    shoppingPhaseRecoverySucceeded: z.boolean().default(false),
+    selectionSyncSource: z
+      .enum(["explicit_selection_update", "approval_confirmation", "restored_authoritative_state"])
+      .nullable()
+      .default(null),
     finalizationDiagnostics: z
       .object({
         postToolOutputAccepted: z.boolean(),
@@ -816,6 +830,17 @@ export interface SanitizedSessionReport {
   lastSuccessfulMealPlanRevisionVersion: number | null;
   lastSuccessfulMealPlanRegeneratedCount: number;
   WalmartWorkStartedBeforeMealApproval: boolean;
+  workflowPhase: string;
+  mixedPhaseStepDetected: boolean;
+  mixedPhaseRecoveryAttempts: number;
+  mixedPhaseRecoverySucceeded: boolean;
+  deferredToolNames: string[];
+  manifestBuildAttempts: number;
+  manifestRepairAttempts: number;
+  manifestBuildSucceeded: boolean;
+  shoppingPhaseRecoveryAttempts: number;
+  shoppingPhaseRecoverySucceeded: boolean;
+  selectionSyncSource: string | null;
     finalizationDiagnostics: ParsedSessionReportInput["finalizationDiagnostics"];
     proposalStatus: string | null;
     executionStatus: string | null;
@@ -877,9 +902,10 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         : "manifest revision not attempted",
       `proposal created: ${String(parsed.proposalCreated)}, response returned: ${String(parsed.proposalResponseReturned)}, UI acknowledged: ${String(parsed.proposalUiAcknowledged)}`,
       `meal plan: ${parsed.mealPlanStatus}, version ${parsed.mealPlanVersion ?? "none"}, approved: ${String(parsed.mealPlanApproved)}, Walmart before approval: ${String(parsed.WalmartWorkStartedBeforeMealApproval)}`,
-      `meal-plan revision: ${parsed.mealPlanRevisionStatus}, selections synced: ${String(parsed.mealSelectionSyncSucceeded)}, kept ${parsed.selectedKeepMealIds.length}, replace ${parsed.selectedReplaceMealIds.length}, remove ${parsed.selectedRemoveMealIds.length}, approval blocker: ${parsed.approvalBlockedReason ?? "none"}`,
+      `meal-plan revision: ${parsed.mealPlanRevisionStatus}, selections synced: ${String(parsed.mealSelectionSyncSucceeded)} via ${parsed.selectionSyncSource ?? "unknown"}, kept ${parsed.selectedKeepMealIds.length}, replace ${parsed.selectedReplaceMealIds.length}, remove ${parsed.selectedRemoveMealIds.length}, approval blocker: ${parsed.approvalBlockedReason ?? "none"}`,
       `last successful meal-plan regeneration: version ${parsed.lastSuccessfulMealPlanRevisionVersion ?? "none"}, replaced ${parsed.lastSuccessfulMealPlanRegeneratedCount}`,
       `approved meals match manifest: ${String(parsed.approvedMealsMatchManifest)}`,
+      `workflow phase: ${parsed.workflowPhase}, manifest build attempts ${parsed.manifestBuildAttempts}, repair attempts ${parsed.manifestRepairAttempts}, mixed recovery ${String(parsed.mixedPhaseRecoverySucceeded)} (${parsed.mixedPhaseRecoveryAttempts}), shopping recovery ${String(parsed.shoppingPhaseRecoverySucceeded)} (${parsed.shoppingPhaseRecoveryAttempts})`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
     ].join("\n"),
@@ -963,6 +989,17 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       lastSuccessfulMealPlanRevisionVersion: parsed.lastSuccessfulMealPlanRevisionVersion,
       lastSuccessfulMealPlanRegeneratedCount: parsed.lastSuccessfulMealPlanRegeneratedCount,
       WalmartWorkStartedBeforeMealApproval: parsed.WalmartWorkStartedBeforeMealApproval,
+      workflowPhase: parsed.workflowPhase,
+      mixedPhaseStepDetected: parsed.mixedPhaseStepDetected,
+      mixedPhaseRecoveryAttempts: parsed.mixedPhaseRecoveryAttempts,
+      mixedPhaseRecoverySucceeded: parsed.mixedPhaseRecoverySucceeded,
+      deferredToolNames: parsed.deferredToolNames,
+      manifestBuildAttempts: parsed.manifestBuildAttempts,
+      manifestRepairAttempts: parsed.manifestRepairAttempts,
+      manifestBuildSucceeded: parsed.manifestBuildSucceeded,
+      shoppingPhaseRecoveryAttempts: parsed.shoppingPhaseRecoveryAttempts,
+      shoppingPhaseRecoverySucceeded: parsed.shoppingPhaseRecoverySucceeded,
+      selectionSyncSource: parsed.selectionSyncSource,
       finalizationDiagnostics: parsed.finalizationDiagnostics,
       proposalStatus: parsed.proposalStatus,
       executionStatus: parsed.executionStatus,

@@ -6,6 +6,7 @@ import type {
   MealPlanItem,
   ModelMealPlanDraft,
   SmartCartErrorCode,
+  SmartCartToolName,
   ToolCall,
   ToolOutput,
   WalmartStoreSnapshot,
@@ -88,11 +89,13 @@ import {
   type PendingToolCall,
   type ProposalOrigin,
   type ProposalRevisionTransactionState,
+  type WorkflowOrchestrationDiagnostics,
 } from "../sessions/conversationStore.js";
 import {
   makeErrorChatResponse,
   ModelToolArgumentValidationError,
   OpenAiResponsesClient,
+  type OpenAiToolSelection,
   type ResponsesStepResult,
   type ValidatedToolOutputForOpenAI,
 } from "../openai/openaiResponsesClient.js";
@@ -130,20 +133,58 @@ const SHOPPING_TOOL_NAMES_REQUIRING_MEAL_APPROVAL = new Set<string>([
   "revalidate_walmart_candidates",
   "batch_search_walmart_products",
   "search_walmart_products",
+  "get_visible_product_candidates",
   "get_current_cart_snapshot",
   "present_cart_proposal",
 ]);
+
+const ALL_MODEL_TOOL_NAMES = [
+  "get_walmart_context",
+  "present_meal_plan",
+  "calculate_recipe_manifest",
+  "search_walmart_products",
+  "get_visible_product_candidates",
+  "batch_search_walmart_products",
+  "revalidate_walmart_candidates",
+  "get_current_cart_snapshot",
+  "present_cart_proposal",
+] as const satisfies readonly SmartCartToolName[];
+
+const MEAL_PLAN_DRAFT_TOOL_NAMES = ["present_meal_plan"] as const satisfies readonly SmartCartToolName[];
+const MANIFEST_ONLY_TOOL_NAMES = ["calculate_recipe_manifest"] as const satisfies readonly SmartCartToolName[];
+const RECIPE_SHOPPING_TOOL_NAMES = [
+  "get_walmart_context",
+  "search_walmart_products",
+  "get_visible_product_candidates",
+  "batch_search_walmart_products",
+  "revalidate_walmart_candidates",
+  "get_current_cart_snapshot",
+  "present_cart_proposal",
+] as const satisfies readonly SmartCartToolName[];
+
+export type SmartCartWorkflowPhase =
+  | "meal_plan_drafting"
+  | "approved_manifest_required"
+  | "manifest_shopping_resolution"
+  | "direct_or_general";
+
+export type SmartCartToolOperationContext =
+  | "user_message"
+  | "tool_outputs"
+  | "meal_plan_regeneration";
 
 export interface SmartCartResponsesClient {
   runUserMessage(
     turnId: string,
     message: string,
     previousResponseId: string | null,
+    toolSelection?: OpenAiToolSelection,
   ): Promise<ResponsesStepResult>;
   runToolOutputs(
     turnId: string,
     previousResponseId: string,
     outputs: ValidatedToolOutputForOpenAI[],
+    toolSelection?: OpenAiToolSelection,
   ): Promise<ResponsesStepResult>;
 }
 
@@ -151,6 +192,39 @@ export interface SmartCartAgentDependencies {
   conversationStore?: ConversationStore;
   responsesClientFactory?: () => SmartCartResponsesClient;
   catalogResolutionService?: CatalogResolutionService;
+}
+
+export function getWorkflowPhaseForSession(session: ConversationSession): SmartCartWorkflowPhase {
+  if (session.mealPlanApprovalRequired && session.mealPlan?.status !== "approved") {
+    return "meal_plan_drafting";
+  }
+  if (session.mealPlan?.status === "approved" && !session.recipeManifest) {
+    return "approved_manifest_required";
+  }
+  if (session.mealPlan?.status === "approved" && session.recipeManifest) {
+    return "manifest_shopping_resolution";
+  }
+  return "direct_or_general";
+}
+
+export function getAllowedToolsForSession(
+  session: ConversationSession,
+  operationContext: SmartCartToolOperationContext = "user_message",
+): SmartCartToolName[] {
+  if (operationContext === "meal_plan_regeneration") {
+    return [...MEAL_PLAN_DRAFT_TOOL_NAMES];
+  }
+  const phase = getWorkflowPhaseForSession(session);
+  if (phase === "meal_plan_drafting") {
+    return [...MEAL_PLAN_DRAFT_TOOL_NAMES];
+  }
+  if (phase === "approved_manifest_required") {
+    return [...MANIFEST_ONLY_TOOL_NAMES];
+  }
+  if (phase === "manifest_shopping_resolution") {
+    return [...RECIPE_SHOPPING_TOOL_NAMES];
+  }
+  return [...ALL_MODEL_TOOL_NAMES];
 }
 
 interface AcceptedToolOutput {
@@ -200,6 +274,47 @@ export class SmartCartAgent {
           model: this.config.openAiModel,
         });
       });
+  }
+
+  private toolSelectionFor(
+    session: ConversationSession,
+    operationContext: SmartCartToolOperationContext = "user_message",
+  ): OpenAiToolSelection {
+    return { allowedToolNames: getAllowedToolsForSession(session, operationContext) };
+  }
+
+  private updateWorkflowDiagnostics(
+    session: ConversationSession,
+    patch: Partial<WorkflowOrchestrationDiagnostics>,
+  ): WorkflowOrchestrationDiagnostics {
+    const timestamp = new Date().toISOString();
+    const existing = session.workflowDiagnostics;
+    const state: WorkflowOrchestrationDiagnostics = {
+      workflowPhase: getWorkflowPhaseForSession(session),
+      mixedPhaseStepDetected: false,
+      mixedPhaseRecoveryAttempts: 0,
+      mixedPhaseRecoverySucceeded: false,
+      deferredToolNames: [],
+      manifestBuildAttempts: 0,
+      manifestRepairAttempts: 0,
+      manifestBuildSucceeded: false,
+      shoppingPhaseRecoveryAttempts: 0,
+      shoppingPhaseRecoverySucceeded: false,
+      lastRecoverableCode: null,
+      selectionSyncSource: null,
+      updatedAt: timestamp,
+    };
+    session.workflowDiagnostics = {
+      ...state,
+      ...existing,
+      ...patch,
+      workflowPhase: patch.workflowPhase ?? getWorkflowPhaseForSession(session),
+      deferredToolNames: patch.deferredToolNames
+        ? uniqueSorted(patch.deferredToolNames)
+        : existing?.deferredToolNames ?? state.deferredToolNames,
+      updatedAt: timestamp,
+    };
+    return session.workflowDiagnostics;
   }
 
   public async chat(request: ChatRequest): Promise<ChatResponse> {
@@ -324,6 +439,7 @@ export class SmartCartAgent {
           turnId,
           messageForModel,
           previousResponseId,
+          this.toolSelectionFor(session, "user_message"),
         );
         return await this.applyOpenAiResult(session, turnId, result);
       } catch (error) {
@@ -408,6 +524,7 @@ export class SmartCartAgent {
           session.activeTurnId!,
           validation.previousResponseId,
           validation.openAiOutputs,
+          this.toolSelectionFor(session, "tool_outputs"),
         );
         this.updateRecipeFinalizationState(session, {
           modelContinuationSucceeded: true,
@@ -1536,10 +1653,219 @@ export class SmartCartAgent {
     return session.mealPlanRevisionTransaction;
   }
 
+  private disallowedToolNamesForResult(session: ConversationSession, result: ResponsesStepResult): string[] {
+    const allowed = new Set(getAllowedToolsForSession(session));
+    const disallowed = result.toolCalls
+      .map((toolCall) => toolCall.toolName)
+      .filter((toolName) => !allowed.has(toolName));
+    if (result.cartProposal && !allowed.has("present_cart_proposal")) {
+      disallowed.push("present_cart_proposal");
+    }
+    return uniqueSorted(disallowed);
+  }
+
+  private async recoverApprovedManifestPhase(
+    session: ConversationSession,
+    turnId: string,
+    result: ResponsesStepResult,
+    options: {
+      code: string;
+      deferredToolNames: readonly string[];
+      recoveryAttempt: number;
+    },
+  ): Promise<ChatResponse> {
+    const maxRecoveryAttempts = 2;
+    const diagnostics = this.updateWorkflowDiagnostics(session, {
+      workflowPhase: getWorkflowPhaseForSession(session),
+      mixedPhaseStepDetected: options.code === "MIXED_PHASE_TOOL_STEP",
+      mixedPhaseRecoveryAttempts:
+        (session.workflowDiagnostics?.mixedPhaseRecoveryAttempts ?? 0) + 1,
+      mixedPhaseRecoverySucceeded: false,
+      deferredToolNames: uniqueSorted(options.deferredToolNames),
+      manifestRepairAttempts:
+        options.code === "RECIPE_MANIFEST_REQUIREMENT_MISMATCH"
+          ? (session.workflowDiagnostics?.manifestRepairAttempts ?? 0) + 1
+          : (session.workflowDiagnostics?.manifestRepairAttempts ?? 0),
+      lastRecoverableCode: options.code,
+    });
+    session.pendingToolCalls = [];
+    session.status = "running";
+    session.lastOpenAIResponseId = null;
+    session.detachedResponseIdSuffix = idSuffix(result.responseId);
+    session.authoritativeContinuationContext = null;
+    this.conversations.update(session);
+
+    if (options.recoveryAttempt >= maxRecoveryAttempts) {
+      return this.approvedManifestRetryLaterResponse(session, turnId, {
+        ...diagnostics,
+        mixedPhaseRecoverySucceeded: false,
+        lastRecoverableCode: options.code,
+      });
+    }
+
+    try {
+      const next = await this.responsesClientFactory().runUserMessage(
+        turnId,
+        createApprovedManifestOnlyPrompt(session, options.code),
+        null,
+        this.toolSelectionFor(session, "user_message"),
+      );
+      const response = await this.applyOpenAiResult(session, turnId, next, {
+        recoveryAttempt: options.recoveryAttempt + 1,
+      });
+      if (session.recipeManifest) {
+        this.updateWorkflowDiagnostics(session, {
+          mixedPhaseRecoverySucceeded: true,
+          manifestBuildSucceeded: true,
+          lastRecoverableCode: null,
+        });
+        this.conversations.update(session);
+      }
+      return response;
+    } catch (error) {
+      const code =
+        error instanceof ModelToolArgumentValidationError
+          ? error.stage
+          : "MANIFEST_PHASE_RECOVERY_FAILED";
+      this.updateWorkflowDiagnostics(session, {
+        lastRecoverableCode: code,
+      });
+      if (options.recoveryAttempt + 1 < maxRecoveryAttempts) {
+        return this.recoverApprovedManifestPhase(session, turnId, result, {
+          ...options,
+          code,
+          recoveryAttempt: options.recoveryAttempt + 1,
+        });
+      }
+      return this.approvedManifestRetryLaterResponse(session, turnId, {
+        ...(session.workflowDiagnostics ?? diagnostics),
+        mixedPhaseRecoverySucceeded: false,
+        lastRecoverableCode: code,
+      });
+    }
+  }
+
+  private shouldRecoverManifestShoppingPhase(
+    session: ConversationSession,
+    result: ResponsesStepResult,
+    recoveryAttempt: number,
+  ): boolean {
+    if (
+      recoveryAttempt >= 2 ||
+      result.toolCalls.length > 0 ||
+      result.cartProposal ||
+      Boolean(result.assistantText?.trim())
+    ) {
+      return false;
+    }
+    if (!session.recipeManifest || session.activeProposalHash) {
+      return false;
+    }
+    if (session.mealPlan?.status !== "approved") {
+      return false;
+    }
+    return true;
+  }
+
+  private async recoverManifestShoppingPhase(
+    session: ConversationSession,
+    turnId: string,
+    result: ResponsesStepResult,
+    recoveryAttempt: number,
+  ): Promise<ChatResponse> {
+    const nextAttempt = recoveryAttempt + 1;
+    this.updateWorkflowDiagnostics(session, {
+      shoppingPhaseRecoveryAttempts:
+        (session.workflowDiagnostics?.shoppingPhaseRecoveryAttempts ?? 0) + 1,
+      shoppingPhaseRecoverySucceeded: false,
+      lastRecoverableCode: "MANIFEST_SHOPPING_PHASE_STALLED",
+    });
+    session.pendingToolCalls = [];
+    session.status = "running";
+    this.conversations.update(session);
+
+    try {
+      const next = await this.responsesClientFactory().runUserMessage(
+        turnId,
+        createManifestShoppingContinuationPrompt(session),
+        result.responseId,
+        this.toolSelectionFor(session, "user_message"),
+      );
+      const response = await this.applyOpenAiResult(session, turnId, next, {
+        shoppingRecoveryAttempt: nextAttempt,
+      });
+      if (response.status === "requires_tools" || response.status === "proposal_ready") {
+        this.updateWorkflowDiagnostics(session, {
+          shoppingPhaseRecoverySucceeded: true,
+          lastRecoverableCode: null,
+        });
+        this.conversations.update(session);
+      }
+      return response;
+    } catch (error) {
+      this.updateWorkflowDiagnostics(session, {
+        lastRecoverableCode:
+          error instanceof Error ? sanitizeDiagnosticMessage(error.message) : "SHOPPING_PHASE_RECOVERY_FAILED",
+      });
+      if (nextAttempt < 2) {
+        return this.recoverManifestShoppingPhase(session, turnId, result, nextAttempt);
+      }
+      session.status = "completed";
+      this.conversations.update(session);
+      return {
+        conversationId: session.id,
+        turnId,
+        assistantText:
+          "SmartCart saved your approved meal plan and recipe quantities, but needs another moment before preparing the cart. Retry proposal.",
+        toolCalls: [],
+        mealPlanDraft: null,
+        cartProposal: null,
+        approvedPlan: null,
+        status: "completed",
+        diagnostics: {
+          ...this.makeDiagnostics(session, "INVALID_REQUEST"),
+          recoverableIssue: "shopping_phase_recovery_exhausted",
+        },
+      };
+    }
+  }
+
+  private approvedManifestRetryLaterResponse(
+    session: ConversationSession,
+    turnId: string | null,
+    diagnostics: WorkflowOrchestrationDiagnostics,
+  ): ChatResponse {
+    session.pendingToolCalls = [];
+    session.status = "completed";
+    this.conversations.update(session);
+    return {
+      conversationId: session.id,
+      turnId,
+      assistantText:
+        "SmartCart saved your approved meal plan but needs another moment before preparing the cart. Retry proposal.",
+      toolCalls: [],
+      mealPlanDraft: null,
+      cartProposal: null,
+      approvedPlan: null,
+      status: "completed",
+      diagnostics: {
+        workflowPhase: diagnostics.workflowPhase,
+        mixedPhaseStepDetected: diagnostics.mixedPhaseStepDetected,
+        mixedPhaseRecoveryAttempts: diagnostics.mixedPhaseRecoveryAttempts,
+        mixedPhaseRecoverySucceeded: false,
+        deferredToolNames: diagnostics.deferredToolNames,
+        manifestBuildAttempts: diagnostics.manifestBuildAttempts,
+        manifestRepairAttempts: diagnostics.manifestRepairAttempts,
+        manifestBuildSucceeded: false,
+      },
+    };
+  }
+
   private async applyOpenAiResult(
     session: ConversationSession,
     turnId: string,
     result: ResponsesStepResult,
+    options: { recoveryAttempt?: number; shoppingRecoveryAttempt?: number } = {},
   ): Promise<ChatResponse> {
     session.lastOpenAIResponseId = result.responseId;
     session.modelLineageStatus = "attached";
@@ -1578,20 +1904,32 @@ export class SmartCartAgent {
       );
     }
 
+    const disallowedToolNames = this.disallowedToolNamesForResult(session, result);
+    if (
+      getWorkflowPhaseForSession(session) === "approved_manifest_required" &&
+      disallowedToolNames.length > 0
+    ) {
+      return this.recoverApprovedManifestPhase(session, turnId, result, {
+        code: result.toolCalls.some((toolCall) => toolCall.toolName === "calculate_recipe_manifest")
+          ? "MIXED_PHASE_TOOL_STEP"
+          : "PHASE_TOOL_NOT_ALLOWED",
+        deferredToolNames: disallowedToolNames,
+        recoveryAttempt: options.recoveryAttempt ?? 0,
+      });
+    }
+
     const internalToolCalls = result.toolCalls.filter(
       (toolCall) => toolCall.toolName === "calculate_recipe_manifest",
     );
     if (internalToolCalls.length > 0) {
       if (internalToolCalls.length !== result.toolCalls.length) {
-        session.status = "error";
-        this.conversations.update(session);
-        return makeErrorChatResponse(
-          session.id,
-          "SmartCart received an invalid mixed internal/tool step. No cart changes were made.",
-          "INVALID_REQUEST",
-          this.makeDiagnostics(session, "INVALID_REQUEST"),
-          turnId,
-        );
+        return this.recoverApprovedManifestPhase(session, turnId, result, {
+          code: "MIXED_PHASE_TOOL_STEP",
+          deferredToolNames: result.toolCalls
+            .filter((toolCall) => toolCall.toolName !== "calculate_recipe_manifest")
+            .map((toolCall) => toolCall.toolName),
+          recoveryAttempt: options.recoveryAttempt ?? 0,
+        });
       }
       if (session.manifestRevisionState?.turnId !== turnId) {
         session.manifestRevisionState = {
@@ -1615,6 +1953,9 @@ export class SmartCartAgent {
             turnId,
           );
         }
+        this.updateWorkflowDiagnostics(session, {
+          manifestBuildAttempts: (session.workflowDiagnostics?.manifestBuildAttempts ?? 0) + 1,
+        });
         const manifestInput = normalizeModelRecipeManifestInput(
           ModelRecipeManifestInputSchema.parse(toolCall.arguments),
         );
@@ -1623,21 +1964,11 @@ export class SmartCartAgent {
         const outputHash = hashStructuredValue(output);
         const manifestApprovalError = this.validateApprovedMealManifest(session, output);
         if (manifestApprovalError) {
-          session.status = "error";
-          this.conversations.update(session);
-          return makeErrorChatResponse(
-            session.id,
-            "SmartCart could not match the recipe manifest to the approved meal plan. No Walmart actions were made.",
-            "RECIPE_MANIFEST_REQUIREMENT_MISMATCH",
-            {
-              ...this.makeDiagnostics(session, "RECIPE_MANIFEST_REQUIREMENT_MISMATCH"),
-              manifestApprovalError,
-              approvedMealIds: session.mealPlan?.approvedMealIds ?? [],
-              manifestMealIds: output.dishTargets.map((target) => target.dishId),
-              WalmartWorkStartedBeforeMealApproval: false,
-            },
-            turnId,
-          );
+          return this.recoverApprovedManifestPhase(session, turnId, result, {
+            code: "RECIPE_MANIFEST_REQUIREMENT_MISMATCH",
+            deferredToolNames: [],
+            recoveryAttempt: options.recoveryAttempt ?? 0,
+          });
         }
         session.manifestRevisionState!.count += 1;
         session.manifestRevisionState!.inputHashes.push(inputHash);
@@ -1705,11 +2036,17 @@ export class SmartCartAgent {
           output: outputForModel,
         });
       }
+      this.updateWorkflowDiagnostics(session, {
+        workflowPhase: getWorkflowPhaseForSession(session),
+        manifestBuildSucceeded: true,
+        lastRecoverableCode: null,
+      });
       this.conversations.update(session);
       const next = await this.responsesClientFactory().runToolOutputs(
         turnId,
         result.responseId,
         outputs,
+        this.toolSelectionFor(session, "tool_outputs"),
       );
       return this.applyOpenAiResult(session, turnId, next);
     }
@@ -1753,6 +2090,15 @@ export class SmartCartAgent {
         followUpErrorCode: "PROPOSAL_UPDATE_MISSING_REPLACEMENT",
         lastStage: "PROPOSAL_REVISION_WITHOUT_REPLACEMENT",
       });
+    }
+
+    if (this.shouldRecoverManifestShoppingPhase(session, result, options.shoppingRecoveryAttempt ?? 0)) {
+      return this.recoverManifestShoppingPhase(
+        session,
+        turnId,
+        result,
+        options.shoppingRecoveryAttempt ?? 0,
+      );
     }
 
     session.status = result.toolCalls.length > 0 ? "waiting_for_tools" : "completed";
@@ -1903,9 +2249,16 @@ export class SmartCartAgent {
       planId: mealPlan.planId,
       currentPlanHash: mealPlan.planHash,
       currentPlanVersion: mealPlan.version,
+      selectedKeepMealIds: approvedMealIds,
+      selectedReplaceMealIds: [],
+      selectedRemoveMealIds: [],
+      mealSelectionSyncSucceeded: true,
       approvedMealIds,
       approvalBlockedReason: null,
       completedAt: timestamp,
+    });
+    this.updateWorkflowDiagnostics(session, {
+      selectionSyncSource: "approval_confirmation",
     });
     this.conversations.update(session);
     return MealPlanApprovalResponseSchema.parse({
@@ -1999,6 +2352,9 @@ export class SmartCartAgent {
         .map((meal) => meal.mealId),
       mealSelectionSyncSucceeded: true,
       approvalBlockedReason: null,
+    });
+    this.updateWorkflowDiagnostics(session, {
+      selectionSyncSource: "explicit_selection_update",
     });
     this.conversations.update(session);
     return MealPlanSelectionUpdateResponseSchema.parse({
@@ -2178,6 +2534,7 @@ export class SmartCartAgent {
           validationCode: options.validationCode,
         }),
         null,
+        this.toolSelectionFor(options.session, "meal_plan_regeneration"),
       );
       recordResponseHistory(options.session, options.turnId, result.responseId, result.outputItems);
       return this.tryAcceptStructuredMealPlanRevision(
@@ -2555,6 +2912,7 @@ export class SmartCartAgent {
     const revisionTransaction = session?.proposalRevisionTransaction ?? null;
     const mealPlan = session?.mealPlan ?? null;
     const mealPlanTransaction = session?.mealPlanRevisionTransaction ?? null;
+    const workflowDiagnostics = session?.workflowDiagnostics ?? null;
     const batchTelemetry = makeBrowserTelemetry(input.batchJob);
     return createSanitizedSessionReport({
       buildIdentity: input.extensionBuildIdentity,
@@ -2666,7 +3024,10 @@ export class SmartCartAgent {
           .filter((meal) => meal.selectionStatus === "remove")
           .map((meal) => meal.mealId) ??
         [],
-      mealSelectionSyncSucceeded: mealPlanTransaction?.mealSelectionSyncSucceeded ?? false,
+      mealSelectionSyncSucceeded:
+        Boolean(mealPlanTransaction?.mealSelectionSyncSucceeded) ||
+        (mealPlan?.status === "approved" &&
+          workflowDiagnostics?.selectionSyncSource === "approval_confirmation"),
       mealPlanRevisionAttempted: mealPlanTransaction?.mealPlanRevisionAttempted ?? false,
       mealPlanRevisionSucceeded: mealPlanTransaction?.mealPlanRevisionSucceeded ?? false,
       preservedMealCount: mealPlanTransaction?.preservedMealCount ?? 0,
@@ -2688,6 +3049,17 @@ export class SmartCartAgent {
       WalmartWorkStartedBeforeMealApproval:
         Boolean(session?.mealPlanApprovalRequired && !mealPlan?.approvedPlanHash) &&
         Boolean(manifest || catalog || session?.shoppingJob),
+      workflowPhase: session ? getWorkflowPhaseForSession(session) : "unknown",
+      mixedPhaseStepDetected: workflowDiagnostics?.mixedPhaseStepDetected ?? false,
+      mixedPhaseRecoveryAttempts: workflowDiagnostics?.mixedPhaseRecoveryAttempts ?? 0,
+      mixedPhaseRecoverySucceeded: workflowDiagnostics?.mixedPhaseRecoverySucceeded ?? false,
+      deferredToolNames: workflowDiagnostics?.deferredToolNames ?? [],
+      manifestBuildAttempts: workflowDiagnostics?.manifestBuildAttempts ?? 0,
+      manifestRepairAttempts: workflowDiagnostics?.manifestRepairAttempts ?? 0,
+      manifestBuildSucceeded: workflowDiagnostics?.manifestBuildSucceeded ?? false,
+      shoppingPhaseRecoveryAttempts: workflowDiagnostics?.shoppingPhaseRecoveryAttempts ?? 0,
+      shoppingPhaseRecoverySucceeded: workflowDiagnostics?.shoppingPhaseRecoverySucceeded ?? false,
+      selectionSyncSource: workflowDiagnostics?.selectionSyncSource ?? null,
       finalizationDiagnostics: finalization
         ? {
             postToolOutputAccepted: finalization.postToolOutputAccepted,
@@ -3346,6 +3718,91 @@ function messageWithSessionAuthority(
     `Approved meal-plan JSON: ${approvedPlanContext}`,
     "",
     `User request: ${proposalContext}`,
+  ].join("\n");
+}
+
+function createApprovedManifestOnlyPrompt(session: ConversationSession, recoveryCode: string): string {
+  const mealPlan = session.mealPlan;
+  const approvedMeals = mealPlan
+    ? mealPlan.draft.meals.filter((meal) => mealPlan.approvedMealIds.includes(meal.mealId))
+    : [];
+  const approvedPlanContext = stableStringify({
+    planId: mealPlan?.planId ?? null,
+    version: mealPlan?.version ?? null,
+    approvedPlanHash: mealPlan?.approvedPlanHash ?? null,
+    approvedMealIds: mealPlan?.approvedMealIds ?? [],
+    title: mealPlan?.draft.title ?? null,
+    summary: mealPlan?.draft.summary ?? null,
+    servingContext: mealPlan?.draft.servingContext ?? null,
+    constraintsSummary: mealPlan?.draft.constraintsSummary ?? null,
+    meals: approvedMeals.map((meal) => ({
+      mealId: meal.mealId,
+      title: meal.title,
+      mealType: meal.mealType,
+      servings: meal.servings,
+      expectedLeftoverServings: meal.expectedLeftoverServings,
+      recipeMode: meal.recipeMode,
+      templateId: meal.templateId,
+      keyIngredients: meal.keyIngredients,
+      dietaryTags: meal.dietaryTags,
+    })),
+  }).slice(0, 18000);
+  return [
+    "SmartCart internal repair continuation. Do not show this text to the user.",
+    `Recoverable workflow code: ${recoveryCode}`,
+    "The server has an approved meal plan and needs only the recipe manifest for that exact approved plan.",
+    "Return exactly one calculate_recipe_manifest tool call.",
+    "Do not call Walmart, catalog, revalidation, current-cart, or cart-proposal tools in this step.",
+    "Use each approved mealId as the corresponding dishId exactly. Do not rename dish IDs.",
+    "If a recipe needs an internal recipeId, keep recipeId separate from the approved dishId.",
+    `Approved meal-plan JSON: ${approvedPlanContext}`,
+  ].join("\n");
+}
+
+function createManifestShoppingContinuationPrompt(session: ConversationSession): string {
+  const manifest = session.recipeManifest;
+  const catalog = session.catalogResolution;
+  const browserWorkItems = catalog?.browserWorkItems ?? [];
+  const targetedRevalidationRequirementIds = uniqueSorted(
+    browserWorkItems
+      .filter((item) => item.workType === "targeted_revalidation")
+      .map((item) => item.requirementId),
+  );
+  const liveSearchRequirementIds = uniqueSorted(
+    browserWorkItems
+      .filter((item) => item.workType === "live_search")
+      .map((item) => item.requirementId),
+  );
+  const remainingBroadSearchBudget =
+    session.catalogLiveSearchBudget && manifest
+      ? Math.max(
+          0,
+          session.catalogLiveSearchBudget.broadLiveSearchBudget -
+            session.catalogLiveSearchBudget.broadLiveSearchAttemptedRequirementIds.length,
+        )
+      : null;
+  const shoppingContext = stableStringify({
+    manifestId: manifest?.manifestId ?? null,
+    manifestGeneration: manifest?.manifestGeneration ?? null,
+    approvedMealIds: session.mealPlan?.approvedMealIds ?? [],
+    catalogStatus: catalog?.resolutionStatus ?? null,
+    catalogGeneration: catalog?.catalogGeneration ?? null,
+    catalogHits: catalog?.summary.catalogHits ?? 0,
+    targetedRevalidationRequirementIds,
+    liveSearchRequirementIds,
+    unresolvedRequirementIds: catalog?.unresolvedRequirementIds ?? [],
+    remainingBroadSearchBudget,
+  }).slice(0, 12000);
+  return [
+    "SmartCart hidden shopping-phase continuation. Do not quote this instruction.",
+    "The recipe manifest has already been accepted for the approved meal plan.",
+    "Complete only the next valid read-only shopping-resolution step from the server state.",
+    "If targetedRevalidationRequirementIds is non-empty, call revalidate_walmart_candidates for those IDs.",
+    "Otherwise, if liveSearchRequirementIds is non-empty, call batch_search_walmart_products in recipe_manifest mode for the next unresolved IDs.",
+    "Otherwise, if all required recipe-backed candidates are sufficiently resolved, call present_cart_proposal.",
+    "Do not call calculate_recipe_manifest again unless the server explicitly asks for a manifest repair.",
+    "Do not perform or request cart writes, checkout, account, payment, CAPTCHA bypass, proxying, fingerprinting, or human-simulation behavior.",
+    `Server shopping context JSON: ${shoppingContext}`,
   ].join("\n");
 }
 

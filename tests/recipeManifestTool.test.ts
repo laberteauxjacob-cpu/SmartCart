@@ -477,13 +477,13 @@ describe("recipe manifest tool and registry", () => {
   it("accepts compact recipe templates through the real mocked OpenAI Responses flow", async () => {
     const createRequests: Record<string, unknown>[] = [];
     const rawResponses = [
-      rawFunctionCallResponse("resp-context", "call-context", "get_walmart_context", {}),
       rawFunctionCallResponse(
         "resp-manifest-template",
         "call-manifest-template",
         "calculate_recipe_manifest",
         calibratedWeddingModelInput,
       ),
+      rawFunctionCallResponse("resp-context", "call-context", "get_walmart_context", {}),
       rawAssistantResponse("resp-final", "Recipe quantities are calculated."),
     ];
     const responsesClient = new OpenAiResponsesClient(
@@ -518,7 +518,7 @@ describe("recipe manifest tool and registry", () => {
     expect(final.status).toBe("completed");
     expect(final.assistantText).toBe("Recipe quantities are calculated.");
     expect(createRequests).toHaveLength(3);
-    const manifestOutputEnvelope = ((createRequests[2]?.input as any[]) ?? [])[0] as
+    const manifestOutputEnvelope = ((createRequests[1]?.input as any[]) ?? [])[0] as
       | { output?: string }
       | undefined;
     const manifestOutput = RecipeManifestOutputSchema.parse(

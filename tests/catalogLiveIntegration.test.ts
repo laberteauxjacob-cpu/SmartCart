@@ -1630,6 +1630,8 @@ class TerminalBatchLifecycleClient implements SmartCartResponsesClient {
 
 class TargetedRevalidationFinalizationClient implements SmartCartResponsesClient {
   public revalidationContinuationCalls = 0;
+  private manifestAccepted = false;
+  private latestManifestOutput: RecipeManifestOutput | null = null;
 
   public constructor(private readonly manifestInput: ModelRecipeManifestInput) {}
 
@@ -1639,16 +1641,16 @@ class TargetedRevalidationFinalizationClient implements SmartCartResponsesClient
     _previousResponseId: string | null = null,
   ): Promise<ResponsesStepResult> {
     return {
-      responseId: "resp-targeted-context",
+      responseId: "resp-targeted-manifest",
       outputItems: [],
       assistantText: null,
       toolCalls: [
         {
-          callId: "call-targeted-context",
-          toolName: "get_walmart_context",
-          arguments: {},
+          callId: "call-targeted-manifest",
+          toolName: "calculate_recipe_manifest",
+          arguments: this.manifestInput,
           turnId,
-          openAIResponseId: "resp-targeted-context",
+          openAIResponseId: "resp-targeted-manifest",
         },
       ],
       cartProposal: null,
@@ -1661,24 +1663,26 @@ class TargetedRevalidationFinalizationClient implements SmartCartResponsesClient
     outputs: ValidatedToolOutputForOpenAI[],
   ): Promise<ResponsesStepResult> {
     const output = outputs[0]?.output;
-    if (isRetailerContextOutput(output)) {
+    if (isRecipeManifestOutput(output) && !this.manifestAccepted) {
+      this.manifestAccepted = true;
+      this.latestManifestOutput = output;
       return {
-        responseId: "resp-targeted-manifest",
+        responseId: "resp-targeted-context",
         outputItems: [],
         assistantText: null,
         toolCalls: [
           {
-            callId: "call-targeted-manifest",
-            toolName: "calculate_recipe_manifest",
-            arguments: this.manifestInput,
+            callId: "call-targeted-context",
+            toolName: "get_walmart_context",
+            arguments: {},
             turnId,
-            openAIResponseId: "resp-targeted-manifest",
+            openAIResponseId: "resp-targeted-context",
           },
         ],
         cartProposal: null,
       };
     }
-    if (isRecipeManifestOutput(output)) {
+    if (isRetailerContextOutput(output)) {
       return {
         responseId: "resp-targeted-revalidation",
         outputItems: [],
@@ -1689,8 +1693,9 @@ class TargetedRevalidationFinalizationClient implements SmartCartResponsesClient
             toolName: "revalidate_walmart_candidates",
             arguments: {
               jobId: "job-targeted-revalidation",
-              manifestId: output.manifestId,
-              requirementIds: output.catalogResolution?.targetedRevalidationRequirementIds ?? [],
+              manifestId: this.latestManifestOutput?.manifestId,
+              requirementIds:
+                this.latestManifestOutput?.catalogResolution?.targetedRevalidationRequirementIds ?? [],
             },
             turnId,
             openAIResponseId: "resp-targeted-revalidation",
@@ -1730,9 +1735,9 @@ class FollowUpAfterDeterministicFinalizationClient extends TargetedRevalidationF
 
 class GreenBeansToBroccoliRevisionClient implements SmartCartResponsesClient {
   public userMessageCalls: Array<{ message: string; previousResponseId: string | null }> = [];
-  private initialContextDelivered = false;
   private initialManifestDelivered = false;
   private revisionStarted = false;
+  private latestInitialManifestOutput: RecipeManifestOutput | null = null;
 
   public constructor(
     private readonly initialManifestInput: ModelRecipeManifestInput,
@@ -1745,19 +1750,18 @@ class GreenBeansToBroccoliRevisionClient implements SmartCartResponsesClient {
     previousResponseId: string | null = null,
   ): Promise<ResponsesStepResult> {
     this.userMessageCalls.push({ message, previousResponseId });
-    if (!this.initialContextDelivered) {
-      this.initialContextDelivered = true;
+    if (!this.initialManifestDelivered) {
       return {
-        responseId: "resp-revision-context",
+        responseId: "resp-revision-initial-manifest",
         outputItems: [],
         assistantText: null,
         toolCalls: [
           {
-            callId: "call-revision-context",
-            toolName: "get_walmart_context",
-            arguments: {},
+            callId: "call-revision-initial-manifest",
+            toolName: "calculate_recipe_manifest",
+            arguments: this.initialManifestInput,
             turnId,
-            openAIResponseId: "resp-revision-context",
+            openAIResponseId: "resp-revision-initial-manifest",
           },
         ],
         cartProposal: null,
@@ -1787,25 +1791,26 @@ class GreenBeansToBroccoliRevisionClient implements SmartCartResponsesClient {
     outputs: ValidatedToolOutputForOpenAI[],
   ): Promise<ResponsesStepResult> {
     const output = outputs[0]?.output;
-    if (isRetailerContextOutput(output)) {
+    if (isRecipeManifestOutput(output) && !this.initialManifestDelivered) {
+      this.initialManifestDelivered = true;
+      this.latestInitialManifestOutput = output;
       return {
-        responseId: "resp-revision-initial-manifest",
+        responseId: "resp-revision-context",
         outputItems: [],
         assistantText: null,
         toolCalls: [
           {
-            callId: "call-revision-initial-manifest",
-            toolName: "calculate_recipe_manifest",
-            arguments: this.initialManifestInput,
+            callId: "call-revision-context",
+            toolName: "get_walmart_context",
+            arguments: {},
             turnId,
-            openAIResponseId: "resp-revision-initial-manifest",
+            openAIResponseId: "resp-revision-context",
           },
         ],
         cartProposal: null,
       };
     }
-    if (isRecipeManifestOutput(output) && !this.initialManifestDelivered) {
-      this.initialManifestDelivered = true;
+    if (isRetailerContextOutput(output)) {
       return {
         responseId: "resp-revision-initial-revalidation",
         outputItems: [],
@@ -1816,8 +1821,9 @@ class GreenBeansToBroccoliRevisionClient implements SmartCartResponsesClient {
             toolName: "revalidate_walmart_candidates",
             arguments: {
               jobId: "job-revision-initial-revalidation",
-              manifestId: output.manifestId,
-              requirementIds: output.catalogResolution?.targetedRevalidationRequirementIds ?? [],
+              manifestId: this.latestInitialManifestOutput?.manifestId,
+              requirementIds:
+                this.latestInitialManifestOutput?.catalogResolution?.targetedRevalidationRequirementIds ?? [],
             },
             turnId,
             openAIResponseId: "resp-revision-initial-revalidation",

@@ -282,6 +282,22 @@ export interface ManifestRevisionState {
   blockedOutputHashes: string[];
 }
 
+export interface WorkflowOrchestrationDiagnostics {
+  workflowPhase: string;
+  mixedPhaseStepDetected: boolean;
+  mixedPhaseRecoveryAttempts: number;
+  mixedPhaseRecoverySucceeded: boolean;
+  deferredToolNames: string[];
+  manifestBuildAttempts: number;
+  manifestRepairAttempts: number;
+  manifestBuildSucceeded: boolean;
+  shoppingPhaseRecoveryAttempts: number;
+  shoppingPhaseRecoverySucceeded: boolean;
+  lastRecoverableCode: string | null;
+  selectionSyncSource: "explicit_selection_update" | "approval_confirmation" | "restored_authoritative_state" | null;
+  updatedAt: string;
+}
+
 export type ConversationStatus = "idle" | "running" | "waiting_for_tools" | "completed" | "error";
 
 export type PendingToolCallStatus = "pending" | "completed";
@@ -444,6 +460,7 @@ export interface ConversationSession {
   mealPlanOperationResults?: Map<string, unknown>;
   proposalRevisionTransaction?: ProposalRevisionTransactionState | null;
   manifestRevisionState?: ManifestRevisionState | null;
+  workflowDiagnostics?: WorkflowOrchestrationDiagnostics | null;
   latestConfirmedStore: WalmartStoreSnapshot | null;
   shoppingJob: ShoppingJobState | null;
   terminalOutputAcceptance?: TerminalOutputAcceptanceState | null;
@@ -496,6 +513,7 @@ export class ConversationStore {
       mealPlanOperationResults: new Map(),
       proposalRevisionTransaction: null,
       manifestRevisionState: null,
+      workflowDiagnostics: null,
       latestConfirmedStore: null,
       shoppingJob: null,
       terminalOutputAcceptance: null,

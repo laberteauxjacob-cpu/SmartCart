@@ -19,6 +19,7 @@ import type { SmartCartConfig } from "../apps/server/src/config.js";
 import { smartCartToolDefinitions } from "../apps/server/src/openai/toolDefinitions.js";
 import {
   OpenAiResponsesClient,
+  type OpenAiToolSelection,
   type ResponsesStepResult,
   type ValidatedToolOutputForOpenAI,
 } from "../apps/server/src/openai/openaiResponsesClient.js";
@@ -266,8 +267,15 @@ const mismatchedManifestInput: ModelRecipeManifestInput = {
 
 class MealPlanOnlyClient {
   public readonly messages: string[] = [];
+  public readonly toolSelections: OpenAiToolSelection[] = [];
 
-  public async runUserMessage(): Promise<ResponsesStepResult> {
+  public async runUserMessage(
+    _turnId: string,
+    _message: string,
+    _previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
+  ): Promise<ResponsesStepResult> {
+    this.toolSelections.push(toolSelection);
     return {
       responseId: "resp-meal-plan",
       outputItems: [],
@@ -304,13 +312,19 @@ class PrematureManifestClient {
 class ApprovedManifestClient {
   public readonly outputs: ValidatedToolOutputForOpenAI[][] = [];
   public previousResponseIds: Array<string | null> = [];
+  public readonly messages: string[] = [];
+  public readonly userToolSelections: OpenAiToolSelection[] = [];
+  public readonly toolOutputSelections: OpenAiToolSelection[] = [];
 
   public async runUserMessage(
     turnId: string,
-    _message: string,
+    message: string,
     previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
+    this.messages.push(message);
     this.previousResponseIds.push(previousResponseId);
+    this.userToolSelections.push(toolSelection);
     return {
       responseId: "resp-approved-manifest",
       outputItems: [],
@@ -324,12 +338,68 @@ class ApprovedManifestClient {
     _turnId: string,
     _previousResponseId: string,
     outputs: ValidatedToolOutputForOpenAI[],
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
     this.outputs.push(outputs);
+    this.toolOutputSelections.push(toolSelection);
     return {
       responseId: "resp-after-approved-manifest",
       outputItems: [],
       assistantText: "Recipe quantities are calculated after approval.",
+      toolCalls: [],
+      cartProposal: null,
+    };
+  }
+}
+
+class SilentManifestThenShoppingToolClient extends ApprovedManifestClient {
+  public async runUserMessage(
+    turnId: string,
+    message: string,
+    previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
+  ): Promise<ResponsesStepResult> {
+    this.messages.push(message);
+    this.previousResponseIds.push(previousResponseId);
+    this.userToolSelections.push(toolSelection);
+    if (this.messages.length === 1) {
+      return {
+        responseId: "resp-approved-manifest",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [manifestToolCall(turnId)],
+        cartProposal: null,
+      };
+    }
+    return {
+      responseId: "resp-shopping-recovery",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [
+        {
+          callId: "call-context-after-stall",
+          toolName: "get_walmart_context",
+          arguments: {},
+          turnId,
+          openAIResponseId: "resp-shopping-recovery",
+        },
+      ],
+      cartProposal: null,
+    };
+  }
+
+  public async runToolOutputs(
+    _turnId: string,
+    _previousResponseId: string,
+    outputs: ValidatedToolOutputForOpenAI[],
+    toolSelection: OpenAiToolSelection = {},
+  ): Promise<ResponsesStepResult> {
+    this.outputs.push(outputs);
+    this.toolOutputSelections.push(toolSelection);
+    return {
+      responseId: "resp-after-silent-manifest",
+      outputItems: [],
+      assistantText: null,
       toolCalls: [],
       cartProposal: null,
     };
@@ -396,20 +466,84 @@ class SequenceMealPlanRevisionClient {
   }
 }
 
-class MismatchedManifestClient extends ApprovedManifestClient {
+class MixedThenValidManifestClient extends ApprovedManifestClient {
+  public constructor(private readonly deferredToolName: ToolCall["toolName"]) {
+    super();
+  }
+
   public async runUserMessage(
     turnId: string,
-    _message: string,
+    message: string,
     previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
+    this.messages.push(message);
     this.previousResponseIds.push(previousResponseId);
+    this.userToolSelections.push(toolSelection);
+    if (this.messages.length === 1) {
+      return {
+        responseId: "resp-mixed-manifest",
+        outputItems: [],
+        assistantText: null,
+        toolCalls: [
+          manifestToolCall(turnId),
+          disallowedToolCall(turnId, this.deferredToolName, "resp-mixed-manifest"),
+        ],
+        cartProposal: null,
+      };
+    }
     return {
-      responseId: "resp-mismatched-manifest",
+      responseId: "resp-recovered-manifest",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [manifestToolCall(turnId)],
+      cartProposal: null,
+    };
+  }
+}
+
+class MismatchedThenValidManifestClient extends ApprovedManifestClient {
+  public async runUserMessage(
+    turnId: string,
+    message: string,
+    previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
+  ): Promise<ResponsesStepResult> {
+    this.messages.push(message);
+    this.previousResponseIds.push(previousResponseId);
+    this.userToolSelections.push(toolSelection);
+    const input = this.messages.length === 1 ? mismatchedManifestInput : simpleManifestInput;
+    return {
+      responseId: `resp-manifest-attempt-${this.messages.length}`,
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [manifestToolCall(turnId, input)],
+      cartProposal: null,
+    };
+  }
+}
+
+class AlwaysMismatchedManifestClient extends ApprovedManifestClient {
+  public async runUserMessage(
+    turnId: string,
+    message: string,
+    previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
+  ): Promise<ResponsesStepResult> {
+    this.messages.push(message);
+    this.previousResponseIds.push(previousResponseId);
+    this.userToolSelections.push(toolSelection);
+    return {
+      responseId: `resp-mismatched-manifest-${this.messages.length}`,
       outputItems: [],
       assistantText: null,
       toolCalls: [manifestToolCall(turnId, mismatchedManifestInput)],
       cartProposal: null,
     };
+  }
+
+  public async runToolOutputs(): Promise<ResponsesStepResult> {
+    throw new Error("Mismatched manifests should not be accepted.");
   }
 }
 
@@ -847,6 +981,54 @@ describe("meal-plan approval workflow", () => {
     expect(final.status).toBe("completed");
     expect(approvedClient.outputs).toHaveLength(1);
     expect(approvedClient.previousResponseIds).toEqual([null]);
+    expect(approvedClient.userToolSelections[0]?.allowedToolNames).toEqual([
+      "calculate_recipe_manifest",
+    ]);
+    expect(approvedClient.toolOutputSelections[0]?.allowedToolNames).toEqual(
+      expect.arrayContaining([
+        "get_walmart_context",
+        "batch_search_walmart_products",
+        "revalidate_walmart_candidates",
+        "present_cart_proposal",
+      ]),
+    );
+    expect(approvedClient.toolOutputSelections[0]?.allowedToolNames).not.toContain(
+      "calculate_recipe_manifest",
+    );
+  });
+
+  it("marks an all-Keep approval as selection-synchronized by approval confirmation", async () => {
+    const store = new ConversationStore();
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const mealPlanResponse = await agent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+
+    await agent.approveMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+    });
+    const report = agent.createSessionReport({
+      conversationId: mealPlanResponse.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(report.json.mealPlanApproved).toBe(true);
+    expect(report.json.selectedKeepMealIds).toEqual(["chicken-rice", "vegetarian-pasta"]);
+    expect(report.json.approvedMealIds).toEqual(["chicken-rice", "vegetarian-pasta"]);
+    expect(report.json.mealSelectionSyncSucceeded).toBe(true);
+    expect(report.json.selectionSyncSource).toBe("approval_confirmation");
+    expect(report.readableSummary).toContain("selections synced: true via approval_confirmation");
   });
 
   it("regenerates selected meals transactionally with authoritative draft context", async () => {
@@ -1241,7 +1423,22 @@ describe("meal-plan approval workflow", () => {
     expect(response.diagnostics?.blockedToolName).toBe("calculate_recipe_manifest");
   });
 
-  it("rejects recipe manifests containing unapproved meal IDs", async () => {
+  it("exposes only meal-plan drafting tools before approval", async () => {
+    const client = new MealPlanOnlyClient();
+    const agent = new SmartCartAgent(testConfig, {
+      responsesClientFactory: () => client,
+    });
+
+    const response = await agent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+
+    expect(response.status).toBe("meal_plan_ready");
+    expect(client.toolSelections[0]?.allowedToolNames).toEqual(["present_meal_plan"]);
+  });
+
+  it("recovers when the model mixes calculate_recipe_manifest with get_walmart_context", async () => {
     const store = new ConversationStore();
     const firstAgent = new SmartCartAgent(testConfig, {
       conversationStore: store,
@@ -1269,19 +1466,262 @@ describe("meal-plan approval workflow", () => {
       planHash: edited.planHash,
     });
 
+    const mixedClient = new MixedThenValidManifestClient("get_walmart_context");
     const agent = new SmartCartAgent(testConfig, {
       conversationStore: store,
-      responsesClientFactory: () => new MismatchedManifestClient(),
+      responsesClientFactory: () => mixedClient,
     });
     const response = await agent.chat({
       conversationId: mealPlanResponse.conversationId,
       message: "Build the proposal from the approved meals.",
       toolOutputs: [],
     });
+    const report = agent.createSessionReport({
+      conversationId: mealPlanResponse.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
 
-    expect(response.status).toBe("error");
-    expect(response.errorCode).toBe("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
-    expect(response.diagnostics?.manifestApprovalError).toBe("MANIFEST_MEAL_ID_MISMATCH");
+    expect(response.status).toBe("completed");
+    expect(response.error).toBeUndefined();
+    expect(mixedClient.outputs).toHaveLength(1);
+    expect(mixedClient.previousResponseIds).toEqual([null, null]);
+    expect(mixedClient.messages[1]).toContain("Return exactly one calculate_recipe_manifest");
+    expect(report.json.mixedPhaseStepDetected).toBe(true);
+    expect(report.json.mixedPhaseRecoverySucceeded).toBe(true);
+    expect(report.json.deferredToolNames).toEqual(["get_walmart_context"]);
+    expect(report.json.manifestBuildAttempts).toBe(1);
+    expect(report.json.WalmartWorkStartedBeforeMealApproval).toBe(false);
+    expect(report.json.zeroWriteActions).toBe(true);
+    expect(report.json.checkoutInvoked).toBe(false);
+  });
+
+  it("continues shopping resolution when the model silently stops after manifest acceptance", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const mealPlanResponse = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const edited = await firstAgent.updateMealPlanSelections({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "remove" },
+      ],
+    });
+    await firstAgent.approveMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: edited.planHash,
+    });
+
+    const stallingClient = new SilentManifestThenShoppingToolClient();
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => stallingClient,
+    });
+    const response = await agent.chat({
+      conversationId: mealPlanResponse.conversationId,
+      message: "Build the proposal from the approved meals.",
+      toolOutputs: [],
+    });
+    const report = agent.createSessionReport({
+      conversationId: mealPlanResponse.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(response.status).toBe("requires_tools");
+    expect(response.toolCalls).toHaveLength(1);
+    expect(response.toolCalls[0]?.toolName).toBe("get_walmart_context");
+    expect(stallingClient.messages[1]).toContain("hidden shopping-phase continuation");
+    expect(stallingClient.userToolSelections[1]?.allowedToolNames).toContain("get_walmart_context");
+    expect(stallingClient.userToolSelections[1]?.allowedToolNames).not.toContain("calculate_recipe_manifest");
+    expect(report.json.manifestBuildSucceeded).toBe(true);
+    expect(report.json.shoppingPhaseRecoveryAttempts).toBe(1);
+    expect(report.json.shoppingPhaseRecoverySucceeded).toBe(true);
+    expect(report.json.zeroWriteActions).toBe(true);
+    expect(report.json.checkoutInvoked).toBe(false);
+  });
+
+  it("recovers when the model mixes calculate_recipe_manifest with batch_search_walmart_products", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const mealPlanResponse = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const edited = await firstAgent.updateMealPlanSelections({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "remove" },
+      ],
+    });
+    await firstAgent.approveMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: edited.planHash,
+    });
+
+    const mixedClient = new MixedThenValidManifestClient("batch_search_walmart_products");
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => mixedClient,
+    });
+    const response = await agent.chat({
+      conversationId: mealPlanResponse.conversationId,
+      message: "Build the proposal from the approved meals.",
+      toolOutputs: [],
+    });
+    const report = agent.createSessionReport({
+      conversationId: mealPlanResponse.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(response.status).toBe("completed");
+    expect(mixedClient.outputs).toHaveLength(1);
+    expect(report.json.mixedPhaseStepDetected).toBe(true);
+    expect(report.json.mixedPhaseRecoverySucceeded).toBe(true);
+    expect(report.json.deferredToolNames).toEqual(["batch_search_walmart_products"]);
+  });
+
+  it("repairs a first manifest that renamed approved meal IDs without leaking the mismatch", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const mealPlanResponse = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const edited = await firstAgent.updateMealPlanSelections({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "remove" },
+      ],
+    });
+    await firstAgent.approveMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: edited.planHash,
+    });
+
+    const repairClient = new MismatchedThenValidManifestClient();
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => repairClient,
+    });
+    const response = await agent.chat({
+      conversationId: mealPlanResponse.conversationId,
+      message: "Build the proposal from the approved meals.",
+      toolOutputs: [],
+    });
+    const report = agent.createSessionReport({
+      conversationId: mealPlanResponse.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(response.status).toBe("completed");
+    expect(JSON.stringify(response)).not.toContain("RECIPE_MANIFEST_REQUIREMENT_MISMATCH");
+    expect(repairClient.messages[1]).toContain("Use each approved mealId");
+    expect(report.json.approvedMealsMatchManifest).toBe(true);
+    expect(report.json.manifestMealIds).toEqual(["chicken-rice"]);
+    expect(report.json.manifestBuildAttempts).toBe(2);
+    expect(report.json.manifestRepairAttempts).toBe(1);
+    expect(report.json.manifestBuildSucceeded).toBe(true);
+  });
+
+  it("preserves the approved meal plan and returns a safe retry message after repair budget exhaustion", async () => {
+    const store = new ConversationStore();
+    const firstAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new MealPlanOnlyClient(),
+    });
+    const mealPlanResponse = await firstAgent.chat({
+      message: "Plan dinners for this week.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const edited = await firstAgent.updateMealPlanSelections({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      currentPlanHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+      selections: [
+        { mealId: "chicken-rice", selectionStatus: "keep" },
+        { mealId: "vegetarian-pasta", selectionStatus: "remove" },
+      ],
+    });
+    await firstAgent.approveMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: edited.planHash,
+    });
+
+    const failingClient = new AlwaysMismatchedManifestClient();
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => failingClient,
+    });
+    const response = await agent.chat({
+      conversationId: mealPlanResponse.conversationId,
+      message: "Build the proposal from the approved meals.",
+      toolOutputs: [],
+    });
+    const report = agent.createSessionReport({
+      conversationId: mealPlanResponse.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+
+    expect(response.status).toBe("completed");
+    expect(response.assistantText).toContain("SmartCart saved your approved meal plan");
+    expect(JSON.stringify(response)).not.toMatch(/RECIPE_MANIFEST_REQUIREMENT_MISMATCH|MODEL_TOOL|INVALID_REQUEST/);
+    expect(failingClient.outputs).toHaveLength(0);
+    expect(report.json.mealPlanApproved).toBe(true);
+    expect(report.json.approvedMealIds).toEqual(["chicken-rice"]);
+    expect(report.json.manifestId).toBeNull();
+    expect(report.json.manifestBuildSucceeded).toBe(false);
+    expect(report.json.zeroWriteActions).toBe(true);
+    expect(report.json.checkoutInvoked).toBe(false);
   });
 
   it("canceling a meal plan clears the gate and permits later direct shopping", async () => {
@@ -1430,5 +1870,19 @@ function manifestToolCall(
     arguments: input as unknown as Record<string, unknown>,
     turnId,
     openAIResponseId: "resp-manifest",
+  };
+}
+
+function disallowedToolCall(
+  turnId: string,
+  toolName: ToolCall["toolName"],
+  responseId: string,
+): ToolCall {
+  return {
+    callId: `call-${toolName}`,
+    toolName,
+    arguments: {},
+    turnId,
+    openAIResponseId: responseId,
   };
 }

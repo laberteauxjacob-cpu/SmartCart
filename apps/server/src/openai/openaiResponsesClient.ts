@@ -41,6 +41,10 @@ export interface ValidatedToolOutputForOpenAI {
   output: unknown;
 }
 
+export interface OpenAiToolSelection {
+  allowedToolNames?: readonly SmartCartToolName[];
+}
+
 export interface ModelToolArgumentValidationIssue {
   path: string;
   code: string;
@@ -83,21 +87,23 @@ export class OpenAiResponsesClient {
   public async runUserMessage(
     turnId: string,
     message: string,
-    previousResponseId: string | null
+    previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
     const response = await this.createResponse(turnId, previousResponseId, [
       {
         role: "user",
         content: [{ type: "input_text", text: message }]
       }
-    ]);
+    ], toolSelection);
     return response;
   }
 
   public async runToolOutputs(
     turnId: string,
     previousResponseId: string,
-    outputs: ValidatedToolOutputForOpenAI[]
+    outputs: ValidatedToolOutputForOpenAI[],
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
     return this.createResponse(
       turnId,
@@ -106,20 +112,22 @@ export class OpenAiResponsesClient {
         type: "function_call_output",
         call_id: output.callId,
         output: JSON.stringify(output.output)
-      }))
+      })),
+      toolSelection,
     );
   }
 
   private async createResponse(
     turnId: string,
     previousResponseId: string | null,
-    input: unknown[]
+    input: unknown[],
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
     const response = await this.responses.create({
       model: this.model,
       instructions: SMARTCART_SYSTEM_PROMPT,
       previous_response_id: previousResponseId ?? undefined,
-      tools: smartCartToolDefinitions as any,
+      tools: filterToolDefinitions(toolSelection.allowedToolNames) as any,
       input
     } as any);
 
@@ -211,6 +219,14 @@ export class OpenAiResponsesClient {
       terminalProposalHasUnansweredFunctionCall: terminalProposalCallId !== null
     };
   }
+}
+
+function filterToolDefinitions(allowedToolNames?: readonly SmartCartToolName[]) {
+  if (!allowedToolNames) {
+    return smartCartToolDefinitions;
+  }
+  const allowed = new Set<string>(allowedToolNames);
+  return smartCartToolDefinitions.filter((definition) => allowed.has(definition.name));
 }
 
 function parseToolArguments(value: unknown, toolName: string, responseId: string): unknown {
