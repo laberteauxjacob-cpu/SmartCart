@@ -1,12 +1,14 @@
-import type { CartProposal } from "@smartcart/contracts";
+import type { CartProposal, MealPlanDraft } from "@smartcart/contracts";
 import { describe, expect, it } from "vitest";
 import type { ShoppingProgressUpdate } from "./conversationLoop.js";
 import {
   createTimelineState,
   selectTimelineEntries,
   timelineReducer,
+  type TimelineEntry,
   type TimelineState,
 } from "./timeline.js";
+import { parseStoredTimelineEnvelope, serializeTimelineState } from "./timelineStorage.js";
 
 const at = (second: number) => `2026-08-05T00:00:${String(second).padStart(2, "0")}.000Z`;
 
@@ -50,6 +52,44 @@ function proposal(summary = "Review the proposal."): CartProposal {
     ],
     estimatedSavingsNotes: [],
     warnings: [],
+  };
+}
+
+function mealPlan(version: number, title = `Meal Plan ${version}`): MealPlanDraft {
+  return {
+    planId: "weekly-plan",
+    version,
+    title,
+    summary: "A concise weeknight meal plan.",
+    servingContext: "Two adults for weeknight dinners.",
+    constraintsSummary: "Keep prep practical.",
+    status: "draft",
+    meals: [
+      {
+        mealId: `meal-${version}`,
+        title: `Dinner ${version}`,
+        shortDescription: "A structured dinner card.",
+        mealType: "dinner",
+        cuisine: "American",
+        servings: 2,
+        expectedLeftoverServings: 1,
+        estimatedPrepMinutes: 10,
+        estimatedCookMinutes: 25,
+        difficulty: "easy",
+        keyIngredients: ["chicken", "broccoli"],
+        dietaryTags: [],
+        whyItFits: "It matches the requested constraints.",
+        selectionStatus: "keep",
+        recipeMode: "generated",
+        templateId: null,
+        imagePresentation: "placeholder",
+        imageAssetId: null,
+        imageAltText: "Dinner placeholder",
+        visualDescription: "A local placeholder for a dinner card.",
+      },
+    ],
+    createdAt: at(version),
+    updatedAt: at(version),
   };
 }
 
@@ -126,9 +166,14 @@ describe("timelineReducer", () => {
     ).toBe("updating");
   });
 
-  it("atomically replaces the proposal while recording replacement revision state", () => {
+  it("appends a replacement proposal while preserving the old proposal as superseded", () => {
     let state = createTimelineState();
-    state = reduce(state, { type: "upsert_proposal", proposal: proposal("Original proposal."), now: at(1) });
+    state = reduce(state, {
+      type: "upsert_proposal",
+      proposal: proposal("Original proposal."),
+      proposalHash: "hash-old",
+      now: at(1),
+    });
     const originalProposalId = selectTimelineEntries(state).find((entry) => entry.kind === "proposal")?.entryId;
     state = reduce(state, {
       type: "set_proposal_revision",
@@ -140,7 +185,12 @@ describe("timelineReducer", () => {
       },
       now: at(2),
     });
-    state = reduce(state, { type: "upsert_proposal", proposal: proposal("Updated proposal."), now: at(3) });
+    state = reduce(state, {
+      type: "upsert_proposal",
+      proposal: proposal("Updated proposal."),
+      proposalHash: "hash-new",
+      now: at(3),
+    });
     state = reduce(state, {
       type: "set_proposal_revision",
       revision: {
@@ -153,18 +203,205 @@ describe("timelineReducer", () => {
     });
 
     const entries = selectTimelineEntries(state);
-    expect(entries.filter((entry) => entry.kind === "proposal")).toHaveLength(1);
-    expect(entries.find((entry) => entry.kind === "proposal")?.entryId).toBe(originalProposalId);
-    expect(
-      entries.find((entry) => entry.kind === "proposal")?.kind === "proposal"
-        ? entries.find((entry) => entry.kind === "proposal")?.payload.summary
-        : null,
-    ).toBe("Updated proposal.");
+    const proposals = entries.filter((entry) => entry.kind === "proposal");
+    expect(proposals).toHaveLength(2);
+    expect(proposals[0]?.entryId).toBe(originalProposalId);
+    expect(proposals[0]?.status).toBe("superseded");
+    expect(proposals[0]?.supersededByProposalHash).toBe("hash-new");
+    expect(proposals[1]?.status).toBe("active");
+    expect(proposals[1]?.sequence).toBeGreaterThan(proposals[0]?.sequence ?? 0);
+    expect(proposals[1]?.payload.summary).toBe("Updated proposal.");
+    expect(proposals.filter((entry) => entry.status === "active")).toHaveLength(1);
     expect(
       entries.find((entry) => entry.kind === "proposal_revision")?.kind === "proposal_revision"
         ? entries.find((entry) => entry.kind === "proposal_revision")?.payload.status
         : null,
     ).toBe("replacement_ready");
+  });
+
+  it("places a revised proposal after the follow-up request and completed progress", () => {
+    let state = createTimelineState();
+    state = reduce(state, {
+      type: "upsert_proposal",
+      proposal: proposal("Original proposal."),
+      proposalHash: "hash-old",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "append_message",
+      role: "user",
+      text: "Replace green beans with broccoli.",
+      now: at(2),
+    });
+    state = reduce(state, {
+      type: "upsert_progress",
+      progress: progress("COMPLETED", 1),
+      now: at(3),
+    });
+    state = reduce(state, {
+      type: "upsert_proposal",
+      proposal: proposal("Updated broccoli proposal."),
+      proposalHash: "hash-new",
+      now: at(4),
+    });
+
+    const entries = selectTimelineEntries(state);
+    expect(entries.map((entry) => entry.kind)).toEqual([
+      "proposal",
+      "message",
+      "progress",
+      "proposal",
+    ]);
+    expect(entries[3]?.kind === "proposal" ? entries[3].proposalHash : null).toBe("hash-new");
+  });
+
+  it("keeps the original proposal active when replacement fails", () => {
+    let state = createTimelineState();
+    state = reduce(state, {
+      type: "upsert_proposal",
+      proposal: proposal("Original proposal."),
+      proposalHash: "hash-old",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "set_proposal_revision",
+      revision: {
+        status: "updating",
+        message: "Updating proposal...",
+        priorProposalHash: "hash-old",
+        activeProposalHash: "hash-old",
+      },
+      now: at(2),
+    });
+    state = reduce(state, {
+      type: "set_proposal_revision",
+      revision: {
+        status: "update_failed",
+        message: "SmartCart kept the previous proposal.",
+        priorProposalHash: "hash-old",
+        activeProposalHash: "hash-old",
+      },
+      now: at(3),
+    });
+
+    const proposals = selectTimelineEntries(state).filter((entry) => entry.kind === "proposal");
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]?.kind === "proposal" ? proposals[0].status : null).toBe("active");
+    expect(proposals[0]?.kind === "proposal" ? proposals[0].payload.summary : null).toBe("Original proposal.");
+  });
+
+  it("persists multiple proposal versions and active status through remount storage", () => {
+    let state = createTimelineState();
+    state = reduce(state, {
+      type: "upsert_proposal",
+      proposal: proposal("Original proposal."),
+      proposalHash: "hash-old",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "upsert_proposal",
+      proposal: proposal("Updated proposal."),
+      proposalHash: "hash-new",
+      now: at(2),
+    });
+
+    const stored = serializeTimelineState("conversation-1", state, at(3));
+    const restored = parseStoredTimelineEnvelope(stored, "conversation-1");
+    const proposals = selectTimelineEntries(restored ?? createTimelineState()).filter(
+      (entry) => entry.kind === "proposal",
+    );
+
+    expect(proposals).toHaveLength(2);
+    expect(proposals[0]?.kind === "proposal" ? proposals[0].status : null).toBe("superseded");
+    expect(proposals[1]?.kind === "proposal" ? proposals[1].status : null).toBe("active");
+  });
+
+  it("versions meal-plan drafts and preserves approval status", () => {
+    let state = createTimelineState();
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: mealPlan(1, "Original dinners"),
+      planHash: "plan-old",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: mealPlan(2, "Revised dinners"),
+      planHash: "plan-new",
+      now: at(2),
+    });
+    state = reduce(state, {
+      type: "mark_meal_plan_approved",
+      planHash: "plan-new",
+      now: at(3),
+    });
+
+    const entries = selectTimelineEntries(state).filter((entry) => entry.kind === "meal_plan");
+    expect(entries).toHaveLength(2);
+    expect(entries[0]?.kind === "meal_plan" ? entries[0].status : null).toBe("superseded");
+    expect(entries[0]?.kind === "meal_plan" ? entries[0].supersededByPlanHash : null).toBe("plan-new");
+    expect(entries[1]?.kind === "meal_plan" ? entries[1].status : null).toBe("approved");
+    expect(entries[1]?.kind === "meal_plan" ? entries[1].payload.status : null).toBe("approved");
+  });
+
+  it("updates meal selection changes within one server version in place", () => {
+    let state = createTimelineState();
+    const original = mealPlan(1, "Original dinners");
+    const revisedSelection: MealPlanDraft = {
+      ...original,
+      meals: original.meals.map((meal, index) =>
+        index === 0 ? { ...meal, selectionStatus: "replace" } : meal,
+      ),
+      updatedAt: at(2),
+    };
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: original,
+      planHash: "hash-before-selection",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: revisedSelection,
+      planHash: "hash-after-selection",
+      now: at(2),
+    });
+
+    const entries = selectTimelineEntries(state).filter((entry) => entry.kind === "meal_plan");
+    expect(entries).toHaveLength(1);
+    const entry = entries[0];
+    expect(entry?.kind === "meal_plan" ? entry.planHash : null).toBe("hash-after-selection");
+    expect(entry?.kind === "meal_plan" ? entry.payload.meals[0]?.selectionStatus : null).toBe("replace");
+  });
+
+  it("persists meal-plan revision state through storage", () => {
+    let state = createTimelineState();
+    state = reduce(state, {
+      type: "append_meal_plan",
+      mealPlan: mealPlan(1, "Original dinners"),
+      planHash: "plan-old",
+      now: at(1),
+    });
+    state = reduce(state, {
+      type: "set_meal_plan_revision",
+      revision: {
+        status: "regenerating",
+        message: "Regenerating selected meals...",
+        priorPlanHash: "plan-old",
+        activePlanHash: "plan-old",
+      },
+      now: at(2),
+    });
+
+    const stored = serializeTimelineState("conversation-1", state, at(3));
+    const restored = parseStoredTimelineEnvelope(stored, "conversation-1");
+    const entries = selectTimelineEntries(restored ?? createTimelineState());
+
+    const revision = entries.find(
+      (entry): entry is Extract<TimelineEntry, { kind: "meal_plan_revision" }> =>
+        entry.kind === "meal_plan_revision",
+    );
+    expect(revision?.payload.status).toBe("regenerating");
   });
 
   it("removes proposal revision state when the proposal is cleared", () => {

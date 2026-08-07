@@ -1,5 +1,6 @@
 import type {
   ChatResponse,
+  ModelMealPlanDraft,
   ModelCartProposal,
   SmartCartErrorCode,
   SmartCartToolName,
@@ -26,7 +27,10 @@ export interface ResponsesStepResult {
   outputItems: unknown[];
   assistantText: string | null;
   toolCalls: ToolCall[];
+  mealPlanDraft?: ModelMealPlanDraft | null;
   cartProposal: ModelCartProposal | null;
+  terminalMealPlanCallId?: string | null;
+  terminalMealPlanResponseId?: string | null;
   terminalProposalCallId?: string | null;
   terminalProposalResponseId?: string | null;
   terminalProposalHasUnansweredFunctionCall?: boolean;
@@ -35,6 +39,10 @@ export interface ResponsesStepResult {
 export interface ValidatedToolOutputForOpenAI {
   callId: string;
   output: unknown;
+}
+
+export interface OpenAiToolSelection {
+  allowedToolNames?: readonly SmartCartToolName[];
 }
 
 export interface ModelToolArgumentValidationIssue {
@@ -79,21 +87,23 @@ export class OpenAiResponsesClient {
   public async runUserMessage(
     turnId: string,
     message: string,
-    previousResponseId: string | null
+    previousResponseId: string | null,
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
     const response = await this.createResponse(turnId, previousResponseId, [
       {
         role: "user",
         content: [{ type: "input_text", text: message }]
       }
-    ]);
+    ], toolSelection);
     return response;
   }
 
   public async runToolOutputs(
     turnId: string,
     previousResponseId: string,
-    outputs: ValidatedToolOutputForOpenAI[]
+    outputs: ValidatedToolOutputForOpenAI[],
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
     return this.createResponse(
       turnId,
@@ -102,29 +112,33 @@ export class OpenAiResponsesClient {
         type: "function_call_output",
         call_id: output.callId,
         output: JSON.stringify(output.output)
-      }))
+      })),
+      toolSelection,
     );
   }
 
   private async createResponse(
     turnId: string,
     previousResponseId: string | null,
-    input: unknown[]
+    input: unknown[],
+    toolSelection: OpenAiToolSelection = {},
   ): Promise<ResponsesStepResult> {
     const response = await this.responses.create({
       model: this.model,
       instructions: SMARTCART_SYSTEM_PROMPT,
       previous_response_id: previousResponseId ?? undefined,
-      tools: smartCartToolDefinitions as any,
+      tools: filterToolDefinitions(toolSelection.allowedToolNames) as any,
       input
     } as any);
 
     return this.parseResponse(response, turnId);
   }
 
-  private parseResponse(response: any, turnId: string): ResponsesStepResult {
+  public parseResponse(response: any, turnId: string): ResponsesStepResult {
     const toolCalls: ToolCall[] = [];
+    let mealPlanDraft: ModelMealPlanDraft | null = null;
     let cartProposal: ModelCartProposal | null = null;
+    let terminalMealPlanCallId: string | null = null;
     let terminalProposalCallId: string | null = null;
     const responseId = typeof response.id === "string" ? response.id : null;
     if (!responseId) {
@@ -169,6 +183,14 @@ export class OpenAiResponsesClient {
         terminalProposalCallId = item.call_id;
         continue;
       }
+      if (toolName === "present_meal_plan") {
+        if (typeof item.call_id !== "string" || !item.call_id) {
+          throw new Error("OpenAI function_call for present_meal_plan did not include call_id.");
+        }
+        mealPlanDraft = args as ModelMealPlanDraft;
+        terminalMealPlanCallId = item.call_id;
+        continue;
+      }
       if (typeof item.call_id !== "string" || !item.call_id) {
         throw new Error(`OpenAI function_call for ${toolName} did not include call_id.`);
       }
@@ -188,12 +210,23 @@ export class OpenAiResponsesClient {
       outputItems,
       assistantText: extractAssistantText(response),
       toolCalls,
+      mealPlanDraft,
       cartProposal,
+      terminalMealPlanCallId,
+      terminalMealPlanResponseId: terminalMealPlanCallId ? responseId : null,
       terminalProposalCallId,
       terminalProposalResponseId: terminalProposalCallId ? responseId : null,
       terminalProposalHasUnansweredFunctionCall: terminalProposalCallId !== null
     };
   }
+}
+
+function filterToolDefinitions(allowedToolNames?: readonly SmartCartToolName[]) {
+  if (!allowedToolNames) {
+    return smartCartToolDefinitions;
+  }
+  const allowed = new Set<string>(allowedToolNames);
+  return smartCartToolDefinitions.filter((definition) => allowed.has(definition.name));
 }
 
 function parseToolArguments(value: unknown, toolName: string, responseId: string): unknown {
@@ -253,6 +286,7 @@ export function makeErrorChatResponse(
     turnId,
     assistantText: null,
     toolCalls: [],
+    mealPlanDraft: null,
     cartProposal: null,
     status: "error",
     error: message,

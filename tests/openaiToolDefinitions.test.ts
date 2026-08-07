@@ -153,7 +153,7 @@ function modelGeneratedManifestInput(): Record<string, unknown> {
 
 describe("OpenAI tool definition compatibility", () => {
   it("declares the schema revision that live health checks use to detect stale servers", () => {
-    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("catalog-revalidation-v1");
+    expect(SMARTCART_TOOL_SCHEMA_REVISION).toBe("meal-plan-schema-v1");
   });
 
   it("exposes the deterministic recipe manifest tool", () => {

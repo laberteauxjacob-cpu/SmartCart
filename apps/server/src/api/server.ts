@@ -2,7 +2,12 @@ import cors from "@fastify/cors";
 import {
   ChatRequestSchema,
   CartExecutionReportSchema,
+  MealPlanApprovalRequestSchema,
+  MealPlanCancelRequestSchema,
+  MealPlanRegenerateRequestSchema,
+  MealPlanSelectionUpdateRequestSchema,
   ProposalApprovalRequestSchema,
+  SmartCartApiErrorEnvelopeSchema,
   type ApprovedCartPlan,
   ApprovedCartPlanSchema,
 } from "@smartcart/contracts";
@@ -57,6 +62,43 @@ const ProposalDeliveryAckRequestSchema = z
   })
   .strict();
 
+function apiErrorEnvelope(
+  operation: string,
+  code: string,
+  userMessage: string,
+  retryable: boolean,
+) {
+  return SmartCartApiErrorEnvelopeSchema.parse({
+    ok: false,
+    code,
+    userMessage,
+    retryable,
+    operation,
+  });
+}
+
+function safeMealPlanErrorMessage(operation: string): string {
+  switch (operation) {
+    case "meal_plan_approval":
+      return "SmartCart could not approve that meal plan yet. Review the meal card and try again.";
+    case "meal_plan_selection":
+      return "SmartCart couldn't save that meal selection, so your previous meal plan was kept.";
+    case "meal_plan_regeneration":
+      return "Your current meal plan was kept. Choose another replacement or retry.";
+    case "meal_plan_cancellation":
+      return "SmartCart could not cancel the meal plan. Try again.";
+    default:
+      return "SmartCart could not complete that action. Try again.";
+  }
+}
+
+function errorCodeForApi(error: unknown): string {
+  if (error instanceof Error && /^[A-Z0-9_]{3,120}$/.test(error.message)) {
+    return error.message;
+  }
+  return "SMARTCART_OPERATION_FAILED";
+}
+
 export async function buildServer(config: SmartCartConfig): Promise<FastifyInstance> {
   const fastify = Fastify({
     logger: {
@@ -105,6 +147,7 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
         turnId: null,
         assistantText: null,
         toolCalls: [],
+        mealPlanDraft: null,
         cartProposal: null,
         status: "error",
         error: parsed.error.message,
@@ -125,6 +168,70 @@ export async function buildServer(config: SmartCartConfig): Promise<FastifyInsta
     } catch (error) {
       const message = error instanceof Error ? error.message : "Proposal is not approval eligible.";
       return reply.code(400).send({ error: message.slice(0, 240) });
+    }
+  });
+
+  fastify.post("/api/meal-plans/approve", async (request, reply) => {
+    const parsed = MealPlanApprovalRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_approval", "INVALID_REQUEST", safeMealPlanErrorMessage("meal_plan_approval"), false));
+    }
+    try {
+      return await agent.approveMealPlan(parsed.data);
+    } catch (error) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_approval", errorCodeForApi(error), safeMealPlanErrorMessage("meal_plan_approval"), true));
+    }
+  });
+
+  fastify.post("/api/meal-plans/selections", async (request, reply) => {
+    const parsed = MealPlanSelectionUpdateRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_selection", "INVALID_REQUEST", safeMealPlanErrorMessage("meal_plan_selection"), false));
+    }
+    try {
+      return await agent.updateMealPlanSelections(parsed.data);
+    } catch (error) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_selection", errorCodeForApi(error), safeMealPlanErrorMessage("meal_plan_selection"), true));
+    }
+  });
+
+  fastify.post("/api/meal-plans/regenerate", async (request, reply) => {
+    const parsed = MealPlanRegenerateRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_regeneration", "INVALID_REQUEST", safeMealPlanErrorMessage("meal_plan_regeneration"), false));
+    }
+    try {
+      return await agent.regenerateMealPlan(parsed.data);
+    } catch (error) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_regeneration", errorCodeForApi(error), safeMealPlanErrorMessage("meal_plan_regeneration"), true));
+    }
+  });
+
+  fastify.post("/api/meal-plans/cancel", async (request, reply) => {
+    const parsed = MealPlanCancelRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_cancellation", "INVALID_REQUEST", safeMealPlanErrorMessage("meal_plan_cancellation"), false));
+    }
+    try {
+      return await agent.cancelMealPlan(parsed.data);
+    } catch (error) {
+      return reply
+        .code(400)
+        .send(apiErrorEnvelope("meal_plan_cancellation", errorCodeForApi(error), safeMealPlanErrorMessage("meal_plan_cancellation"), true));
     }
   });
 

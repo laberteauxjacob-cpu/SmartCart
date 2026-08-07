@@ -54,7 +54,8 @@ async function executeTool(toolCall: ToolCall, documentId: string): Promise<unkn
         "batch_search_walmart_products is handled by the SmartCart background worker.",
       );
     case "present_cart_proposal":
-      throw new Error("present_cart_proposal is handled by the SmartCart UI.");
+    case "present_meal_plan":
+      throw new Error(`${toolCall.toolName} is handled by the SmartCart UI.`);
   }
 }
 

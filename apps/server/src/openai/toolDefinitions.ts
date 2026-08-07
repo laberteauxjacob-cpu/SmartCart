@@ -4,7 +4,7 @@ import {
   MODEL_RECIPE_TEMPLATE_IDS,
 } from "@smartcart/contracts";
 
-export const SMARTCART_TOOL_SCHEMA_REVISION = "catalog-revalidation-v1";
+export const SMARTCART_TOOL_SCHEMA_REVISION = "meal-plan-schema-v1";
 
 const curatedTemplateIdEnum = MODEL_RECIPE_TEMPLATE_IDS;
 const recipeCategoryEnum = MODEL_RECIPE_CATEGORIES;
@@ -339,6 +339,108 @@ export const smartCartToolDefinitions = [
         "recipes",
         "pantryInventory",
         "customIngredients",
+      ],
+      additionalProperties: false,
+    },
+  },
+  {
+    type: "function",
+    name: "present_meal_plan",
+    description:
+      "Present a structured meal-plan draft for explicit user approval before recipe quantity calculation, catalog resolution, Walmart search, or cart proposal creation. Performs no Walmart actions.",
+    strict: true,
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", minLength: 1, maxLength: 180 },
+        summary: { type: "string", minLength: 1, maxLength: 600 },
+        servingContext: { type: "string", minLength: 1, maxLength: 600 },
+        constraintsSummary: { type: "string", minLength: 1, maxLength: 600 },
+        meals: {
+          type: "array",
+          minItems: 1,
+          maxItems: 40,
+          items: {
+            type: "object",
+            properties: {
+              mealId: { type: "string", minLength: 1, maxLength: 100 },
+              title: { type: "string", minLength: 1, maxLength: 180 },
+              shortDescription: { type: "string", minLength: 1, maxLength: 360 },
+              mealType: {
+                type: "string",
+                enum: [
+                  "breakfast",
+                  "lunch",
+                  "dinner",
+                  "appetizer",
+                  "snack",
+                  "entree",
+                  "side",
+                  "dessert",
+                  "late_night",
+                ],
+              },
+              cuisine: { type: "string", maxLength: 240 },
+              servings: { type: "integer", minimum: 1, maximum: 1000 },
+              expectedLeftoverServings: { type: "integer", minimum: 0, maximum: 1000 },
+              estimatedPrepMinutes: { type: "integer", minimum: 0, maximum: 1440 },
+              estimatedCookMinutes: { type: "integer", minimum: 0, maximum: 1440 },
+              difficulty: { type: "string", enum: ["easy", "moderate", "involved"] },
+              keyIngredients: {
+                type: "array",
+                minItems: 1,
+                maxItems: 12,
+                items: { type: "string", minLength: 1, maxLength: 180 },
+              },
+              dietaryTags: {
+                type: "array",
+                maxItems: 12,
+                items: { type: "string", minLength: 1, maxLength: 40 },
+              },
+              whyItFits: { type: "string", minLength: 1, maxLength: 360 },
+              recipeMode: { type: "string", enum: ["curated_template", "generated"] },
+              templateId: {
+                anyOf: [
+                  { type: "string", enum: [...MODEL_RECIPE_TEMPLATE_IDS] },
+                  { type: "null" },
+                ],
+              },
+              replacesMealId: {
+                anyOf: [{ type: "string", minLength: 1, maxLength: 100 }, { type: "null" }],
+              },
+              imageAltText: { type: "string", maxLength: 240 },
+              visualDescription: { type: "string", maxLength: 240 },
+            },
+            required: [
+              "mealId",
+              "title",
+              "shortDescription",
+              "mealType",
+              "cuisine",
+              "servings",
+              "expectedLeftoverServings",
+              "estimatedPrepMinutes",
+              "estimatedCookMinutes",
+              "difficulty",
+              "keyIngredients",
+              "dietaryTags",
+              "whyItFits",
+              "recipeMode",
+              "templateId",
+              "replacesMealId",
+              "imageAltText",
+              "visualDescription",
+            ],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: [
+        "title",
+        "summary",
+        "servingContext",
+        "constraintsSummary",
+        "meals",
       ],
       additionalProperties: false,
     },

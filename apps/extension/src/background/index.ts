@@ -849,8 +849,8 @@ function makeBatchJobDeps(): WalmartBatchJobDeps {
 }
 
 async function executeToolCall(toolCall: ToolCall): Promise<unknown> {
-  if (toolCall.toolName === "present_cart_proposal") {
-    throw new Error("present_cart_proposal is handled by the SmartCart side panel.");
+  if (toolCall.toolName === "present_cart_proposal" || toolCall.toolName === "present_meal_plan") {
+    throw new Error(`${toolCall.toolName} is handled by the SmartCart side panel.`);
   }
   if (toolCall.toolName === "batch_search_walmart_products") {
     throw new Error("batch_search_walmart_products must use the SmartCart batch job API.");

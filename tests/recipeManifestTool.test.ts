@@ -435,7 +435,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan a wedding buffet.",
+      message: "Use exactly this wedding buffet, skip meal review.",
       toolOutputs: [],
     });
 
@@ -477,13 +477,13 @@ describe("recipe manifest tool and registry", () => {
   it("accepts compact recipe templates through the real mocked OpenAI Responses flow", async () => {
     const createRequests: Record<string, unknown>[] = [];
     const rawResponses = [
-      rawFunctionCallResponse("resp-context", "call-context", "get_walmart_context", {}),
       rawFunctionCallResponse(
         "resp-manifest-template",
         "call-manifest-template",
         "calculate_recipe_manifest",
         calibratedWeddingModelInput,
       ),
+      rawFunctionCallResponse("resp-context", "call-context", "get_walmart_context", {}),
       rawAssistantResponse("resp-final", "Recipe quantities are calculated."),
     ];
     const responsesClient = new OpenAiResponsesClient(
@@ -504,7 +504,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const contextStep = await agent.chat({
-      message: "Plan a calibrated wedding buffet.",
+      message: "Use exactly this calibrated wedding buffet, skip meal review.",
       toolOutputs: [],
     });
     expect(contextStep.status).toBe("requires_tools");
@@ -518,7 +518,7 @@ describe("recipe manifest tool and registry", () => {
     expect(final.status).toBe("completed");
     expect(final.assistantText).toBe("Recipe quantities are calculated.");
     expect(createRequests).toHaveLength(3);
-    const manifestOutputEnvelope = ((createRequests[2]?.input as any[]) ?? [])[0] as
+    const manifestOutputEnvelope = ((createRequests[1]?.input as any[]) ?? [])[0] as
       | { output?: string }
       | undefined;
     const manifestOutput = RecipeManifestOutputSchema.parse(
@@ -542,7 +542,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan a wedding buffet with fake authority.",
+      message: "Use exactly this wedding buffet with fake authority, skip meal review.",
       toolOutputs: [],
     });
 
@@ -579,7 +579,7 @@ describe("recipe manifest tool and registry", () => {
     });
 
     const response = await agent.chat({
-      message: "Plan a wedding buffet with a bad template.",
+      message: "Use exactly this wedding buffet with a bad template, skip meal review.",
       toolOutputs: [],
     });
 
@@ -595,34 +595,48 @@ describe("recipe manifest tool and registry", () => {
     expect(JSON.stringify(response.diagnostics)).not.toContain("missing-template");
   });
 
-  it("stops repeated blocked recipe manifests without looping indefinitely", async () => {
+  it("hides repeated blocked recipe manifest details and preserves a retryable customer state", async () => {
     const fakeClient = new RepeatedBlockedManifestClient();
     const agent = new SmartCartAgent(testConfig, {
       responsesClientFactory: () => fakeClient,
     });
 
     const response = await agent.chat({
-      message: "Plan a broken wedding buffet.",
+      message: "Use exactly this broken wedding buffet, skip meal review.",
       toolOutputs: [],
     });
 
-    expect(response.status).toBe("error");
-    expect(response.errorCode).toBe("RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT");
+    expect(response.status).toBe("completed");
+    expect(response.assistantText).toBe(
+      "Your meal plan is saved, but SmartCart couldn't finish the ingredient quantities. Retry.",
+    );
+    expect(response.errorCode).toBeUndefined();
+    expect(response.diagnostics).toMatchObject({
+      manifestShoppingReady: false,
+    });
+    expect(fakeClient.calls).toBe(0);
   });
 
-  it("stops internal recipe manifest revisions at the configured limit", async () => {
+  it("stops blocked recipe manifest repair without leaking internal revision errors", async () => {
     const fakeClient = new RevisionLimitManifestClient();
     const agent = new SmartCartAgent(testConfig, {
       responsesClientFactory: () => fakeClient,
     });
 
     const response = await agent.chat({
-      message: "Keep revising this broken wedding buffet.",
+      message: "Keep revising this broken wedding buffet, skip meal review.",
       toolOutputs: [],
     });
 
-    expect(response.status).toBe("error");
-    expect(response.errorCode).toBe("RECIPE_MANIFEST_REVISION_LIMIT");
+    expect(response.status).toBe("completed");
+    expect(response.assistantText).toBe(
+      "Your meal plan is saved, but SmartCart couldn't finish the ingredient quantities. Retry.",
+    );
+    expect(response.errorCode).toBeUndefined();
+    expect(response.diagnostics).toMatchObject({
+      manifestShoppingReady: false,
+    });
+    expect(fakeClient.calls).toBe(0);
   });
 
   it("expands recipe-manifest batch search from authoritative requirements and rejects stale or blocked manifests", () => {

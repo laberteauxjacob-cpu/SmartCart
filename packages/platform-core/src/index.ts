@@ -619,6 +619,85 @@ export const SessionReportInputSchema = z
     proposalResponseReturned: z.boolean().default(false),
     proposalUiAcknowledged: z.boolean().default(false),
     proposalDelivered: z.boolean().default(false),
+    mealPlanStatus: z
+      .enum(["none", "draft", "revising", "approved", "superseded"])
+      .default("none"),
+    mealPlanVersion: z.number().int().nonnegative().nullable().default(null),
+    proposedMealCount: z.number().int().nonnegative().default(0),
+    keptMealCount: z.number().int().nonnegative().default(0),
+    regeneratedMealCount: z.number().int().nonnegative().default(0),
+    mealPlanApproved: z.boolean().default(false),
+    approvalHashSuffix: z.string().max(16).nullable().default(null),
+    activeMealPlanHashSuffix: z.string().max(16).nullable().default(null),
+    mealPlanRevisionStatus: z
+      .enum([
+        "idle",
+        "updating_selections",
+        "regenerating",
+        "replacement_ready",
+        "update_failed",
+        "approved",
+        "canceled",
+      ])
+      .default("idle"),
+    priorMealPlanVersion: z.number().int().nonnegative().nullable().default(null),
+    currentMealPlanVersion: z.number().int().nonnegative().nullable().default(null),
+    selectedKeepMealIds: z.array(z.string().max(100)).max(80).default([]),
+    selectedReplaceMealIds: z.array(z.string().max(100)).max(80).default([]),
+    selectedRemoveMealIds: z.array(z.string().max(100)).max(80).default([]),
+    mealSelectionSyncSucceeded: z.boolean().default(false),
+    mealPlanRevisionAttempted: z.boolean().default(false),
+    mealPlanRevisionSucceeded: z.boolean().default(false),
+    preservedMealCount: z.number().int().nonnegative().default(0),
+    replacedMealCount: z.number().int().nonnegative().default(0),
+    removedMealCount: z.number().int().nonnegative().default(0),
+    mealPlanCanceled: z.boolean().default(false),
+    approvalBlockedReason: z.string().max(120).nullable().default(null),
+    approvedMealIds: z.array(z.string().max(100)).max(80).default([]),
+    manifestMealIds: z.array(z.string().max(100)).max(80).default([]),
+    approvedMealsMatchManifest: z.boolean().nullable().default(null),
+    lastSuccessfulMealPlanRevisionVersion: z.number().int().nonnegative().nullable().default(null),
+    lastSuccessfulMealPlanRegeneratedCount: z.number().int().nonnegative().default(0),
+    WalmartWorkStartedBeforeMealApproval: z.boolean().default(false),
+    workflowPhase: z.string().max(120).default("unknown"),
+    mixedPhaseStepDetected: z.boolean().default(false),
+    mixedPhaseRecoveryAttempts: z.number().int().nonnegative().default(0),
+    mixedPhaseRecoverySucceeded: z.boolean().default(false),
+    deferredToolNames: z.array(z.string().max(120)).max(20).default([]),
+    manifestBuildAttempts: z.number().int().nonnegative().default(0),
+    manifestRepairAttempts: z.number().int().nonnegative().default(0),
+    manifestBuildSucceeded: z.boolean().default(false),
+    manifestLifecycleStatus: z.string().max(80).default("not_started"),
+    manifestObjectCreated: z.boolean().default(false),
+    manifestSchemaValid: z.boolean().default(false),
+    manifestAuditPassed: z.boolean().default(false),
+    approvedPlanSemanticsPassed: z.boolean().default(false),
+    pantryReconciliationPassed: z.boolean().default(false),
+    manifestShoppingReady: z.boolean().default(false),
+    blockingAuditIssueCodes: z.array(z.string().max(120)).max(80).default([]),
+    blockingAuditIssuePaths: z.array(z.string().max(220)).max(80).default([]),
+    blockingRecipeIds: z.array(z.string().max(120)).max(80).default([]),
+    blockingIngredientIds: z.array(z.string().max(120)).max(80).default([]),
+    approvedMealIdMatch: z.boolean().nullable().default(null),
+    approvedMealSemanticMatch: z.boolean().nullable().default(null),
+    missingApprovedIngredientLabels: z.array(z.string().max(180)).max(80).default([]),
+    transformedApprovedIngredientMappings: z.array(z.string().max(220)).max(80).default([]),
+    unexpectedManifestIngredientLabels: z.array(z.string().max(180)).max(80).default([]),
+    pantryInputLabels: z.array(z.string().max(120)).max(80).default([]),
+    pantryCanonicalMappings: z.array(z.string().max(180)).max(120).default([]),
+    pantryExcludedRequirementLabels: z.array(z.string().max(180)).max(120).default([]),
+    pantryUnmatchedLabels: z.array(z.string().max(120)).max(80).default([]),
+    pantryConflicts: z.array(z.string().max(180)).max(80).default([]),
+    broadSearchRequiredCount: z.number().int().nonnegative().default(0),
+    broadSearchTrancheSizes: z.array(z.number().int().nonnegative()).max(20).default([]),
+    broadSearchRemainingCount: z.number().int().nonnegative().default(0),
+    shoppingPhaseRecoveryAttempts: z.number().int().nonnegative().default(0),
+    shoppingPhaseRecoverySucceeded: z.boolean().default(false),
+    manifestRepairSucceeded: z.boolean().default(false),
+    selectionSyncSource: z
+      .enum(["explicit_selection_update", "approval_confirmation", "restored_authoritative_state"])
+      .nullable()
+      .default(null),
     finalizationDiagnostics: z
       .object({
         postToolOutputAccepted: z.boolean(),
@@ -638,11 +717,19 @@ export const SessionReportInputSchema = z
         catalogRequiredLiveVerificationCount: z.number().int().nonnegative(),
         modelContinuationAttempted: z.boolean(),
         modelContinuationSucceeded: z.boolean(),
+        openAiRequestAttempted: z.boolean().default(false),
+        openAiRequestSucceeded: z.boolean().default(false),
+        openAiResponseParsed: z.boolean().default(false),
+        localWorkflowTransitionAttempted: z.boolean().default(false),
+        localWorkflowTransitionSucceeded: z.boolean().default(false),
+        localWorkflowErrorStage: z.string().max(120).nullable().default(null),
+        localWorkflowErrorCode: z.string().max(120).nullable().default(null),
         modelLineageStatus: z
           .enum([
             "attached",
             "detached_after_deterministic_finalization",
             "detached_after_terminal_proposal",
+            "detached_after_terminal_meal_plan",
           ])
           .nullable(),
         detachedResponseIdSuffix: z.string().max(16).nullable(),
@@ -747,6 +834,71 @@ export interface SanitizedSessionReport {
     proposalResponseReturned: boolean;
     proposalUiAcknowledged: boolean;
     proposalDelivered: boolean;
+    mealPlanStatus: string;
+    mealPlanVersion: number | null;
+    proposedMealCount: number;
+    keptMealCount: number;
+    regeneratedMealCount: number;
+    mealPlanApproved: boolean;
+    approvalHashSuffix: string | null;
+    activeMealPlanHashSuffix: string | null;
+    mealPlanRevisionStatus: string;
+    priorMealPlanVersion: number | null;
+    currentMealPlanVersion: number | null;
+    selectedKeepMealIds: string[];
+    selectedReplaceMealIds: string[];
+    selectedRemoveMealIds: string[];
+    mealSelectionSyncSucceeded: boolean;
+    mealPlanRevisionAttempted: boolean;
+    mealPlanRevisionSucceeded: boolean;
+    preservedMealCount: number;
+    replacedMealCount: number;
+    removedMealCount: number;
+    mealPlanCanceled: boolean;
+  approvalBlockedReason: string | null;
+  approvedMealIds: string[];
+  manifestMealIds: string[];
+  approvedMealsMatchManifest: boolean | null;
+  lastSuccessfulMealPlanRevisionVersion: number | null;
+  lastSuccessfulMealPlanRegeneratedCount: number;
+  WalmartWorkStartedBeforeMealApproval: boolean;
+  workflowPhase: string;
+  mixedPhaseStepDetected: boolean;
+  mixedPhaseRecoveryAttempts: number;
+  mixedPhaseRecoverySucceeded: boolean;
+  deferredToolNames: string[];
+  manifestBuildAttempts: number;
+  manifestRepairAttempts: number;
+  manifestBuildSucceeded: boolean;
+  manifestLifecycleStatus: string;
+  manifestObjectCreated: boolean;
+  manifestSchemaValid: boolean;
+  manifestAuditStatus: string;
+  manifestAuditPassed: boolean;
+  approvedPlanSemanticsPassed: boolean;
+  pantryReconciliationPassed: boolean;
+  manifestShoppingReady: boolean;
+  blockingAuditIssueCodes: string[];
+  blockingAuditIssuePaths: string[];
+  blockingRecipeIds: string[];
+  blockingIngredientIds: string[];
+  approvedMealIdMatch: boolean | null;
+  approvedMealSemanticMatch: boolean | null;
+  missingApprovedIngredientLabels: string[];
+  transformedApprovedIngredientMappings: string[];
+  unexpectedManifestIngredientLabels: string[];
+  pantryInputLabels: string[];
+  pantryCanonicalMappings: string[];
+  pantryExcludedRequirementLabels: string[];
+  pantryUnmatchedLabels: string[];
+  pantryConflicts: string[];
+  broadSearchRequiredCount: number;
+  broadSearchTrancheSizes: number[];
+  broadSearchRemainingCount: number;
+  shoppingPhaseRecoveryAttempts: number;
+  shoppingPhaseRecoverySucceeded: boolean;
+  manifestRepairSucceeded: boolean;
+  selectionSyncSource: string | null;
     finalizationDiagnostics: ParsedSessionReportInput["finalizationDiagnostics"];
     proposalStatus: string | null;
     executionStatus: string | null;
@@ -781,7 +933,7 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         ? `backend build ${parsed.backendBuildIdentity.extensionVersion} ${parsed.backendBuildIdentity.commit}`
         : "backend build not available",
       parsed.manifestSummary
-        ? `${parsed.manifestSummary.requirementCount} manifest requirements, batches ${parsed.manifestSummary.internalBatchSizes.join(", ")}`
+        ? `${parsed.manifestSummary.requirementCount} manifest requirements, ${parsed.manifestSummary.internalBatchSizes.length} internal batch(es) with sizes ${parsed.manifestSummary.internalBatchSizes.join(", ")}`
         : "manifest not available",
       summary
         ? `${summary.totalRequirements} requirements, ${summary.catalogHits} catalog-backed, ${summary.liveSearches} catalog-live-source, ${summary.unresolved} catalog unresolved`
@@ -807,6 +959,21 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
         ? `manifest revision ${parsed.priorManifestId ?? "unknown"} -> ${parsed.revisedManifestId ?? "unknown"}, reused ${parsed.reusedRequirementCount}, added ${parsed.addedRequirementLabels.join(", ") || "none"}, removed ${parsed.removedRequirementLabels.join(", ") || "none"}`
         : "manifest revision not attempted",
       `proposal created: ${String(parsed.proposalCreated)}, response returned: ${String(parsed.proposalResponseReturned)}, UI acknowledged: ${String(parsed.proposalUiAcknowledged)}`,
+      `meal plan: ${parsed.mealPlanStatus}, version ${parsed.mealPlanVersion ?? "none"}, approved: ${String(parsed.mealPlanApproved)}, Walmart before approval: ${String(parsed.WalmartWorkStartedBeforeMealApproval)}`,
+      `meal-plan revision: ${parsed.mealPlanRevisionStatus}, selections synced: ${String(parsed.mealSelectionSyncSucceeded)} via ${parsed.selectionSyncSource ?? "unknown"}, kept ${parsed.selectedKeepMealIds.length}, replace ${parsed.selectedReplaceMealIds.length}, remove ${parsed.selectedRemoveMealIds.length}, approval blocker: ${parsed.approvalBlockedReason ?? "none"}`,
+      `last successful meal-plan regeneration: version ${parsed.lastSuccessfulMealPlanRevisionVersion ?? "none"}, replaced ${parsed.lastSuccessfulMealPlanRegeneratedCount}`,
+      `approved meals match manifest: ${String(parsed.approvedMealsMatchManifest)}`,
+      `manifest lifecycle: ${parsed.manifestLifecycleStatus}, shopping ready: ${String(parsed.manifestShoppingReady)}, audit passed: ${String(parsed.manifestAuditPassed)}, semantic match: ${String(parsed.approvedMealSemanticMatch)}, pantry passed: ${String(parsed.pantryReconciliationPassed)}`,
+      parsed.missingApprovedIngredientLabels.length > 0
+        ? `missing approved ingredients: ${parsed.missingApprovedIngredientLabels.join(", ")}`
+        : "missing approved ingredients: none",
+      parsed.pantryExcludedRequirementLabels.length > 0
+        ? `pantry excluded: ${parsed.pantryExcludedRequirementLabels.join(", ")}`
+        : "pantry excluded: none",
+      parsed.broadSearchTrancheSizes.length > 0
+        ? `broad-search tranches: ${parsed.broadSearchTrancheSizes.join(", ")}, remaining ${parsed.broadSearchRemainingCount}`
+        : "broad-search tranches: none",
+      `workflow phase: ${parsed.workflowPhase}, manifest build attempts ${parsed.manifestBuildAttempts}, repair attempts ${parsed.manifestRepairAttempts}, mixed recovery ${String(parsed.mixedPhaseRecoverySucceeded)} (${parsed.mixedPhaseRecoveryAttempts}), shopping recovery ${String(parsed.shoppingPhaseRecoverySucceeded)} (${parsed.shoppingPhaseRecoveryAttempts})`,
       `execution: ${parsed.executionStatus ?? "not_started"}`,
       `zero writes: ${String(parsed.zeroWriteActions)}, checkout: ${String(parsed.checkoutInvoked)}`,
     ].join("\n"),
@@ -862,6 +1029,71 @@ export function createSanitizedSessionReport(input: SessionReportInput): Sanitiz
       proposalResponseReturned: parsed.proposalResponseReturned,
       proposalUiAcknowledged: parsed.proposalUiAcknowledged,
       proposalDelivered: parsed.proposalDelivered,
+      mealPlanStatus: parsed.mealPlanStatus,
+      mealPlanVersion: parsed.mealPlanVersion,
+      proposedMealCount: parsed.proposedMealCount,
+      keptMealCount: parsed.keptMealCount,
+      regeneratedMealCount: parsed.regeneratedMealCount,
+      mealPlanApproved: parsed.mealPlanApproved,
+      approvalHashSuffix: parsed.approvalHashSuffix,
+      activeMealPlanHashSuffix: parsed.activeMealPlanHashSuffix,
+      mealPlanRevisionStatus: parsed.mealPlanRevisionStatus,
+      priorMealPlanVersion: parsed.priorMealPlanVersion,
+      currentMealPlanVersion: parsed.currentMealPlanVersion,
+      selectedKeepMealIds: parsed.selectedKeepMealIds,
+      selectedReplaceMealIds: parsed.selectedReplaceMealIds,
+      selectedRemoveMealIds: parsed.selectedRemoveMealIds,
+      mealSelectionSyncSucceeded: parsed.mealSelectionSyncSucceeded,
+      mealPlanRevisionAttempted: parsed.mealPlanRevisionAttempted,
+      mealPlanRevisionSucceeded: parsed.mealPlanRevisionSucceeded,
+      preservedMealCount: parsed.preservedMealCount,
+      replacedMealCount: parsed.replacedMealCount,
+      removedMealCount: parsed.removedMealCount,
+      mealPlanCanceled: parsed.mealPlanCanceled,
+      approvalBlockedReason: parsed.approvalBlockedReason,
+      approvedMealIds: parsed.approvedMealIds,
+      manifestMealIds: parsed.manifestMealIds,
+      approvedMealsMatchManifest: parsed.approvedMealsMatchManifest,
+      lastSuccessfulMealPlanRevisionVersion: parsed.lastSuccessfulMealPlanRevisionVersion,
+      lastSuccessfulMealPlanRegeneratedCount: parsed.lastSuccessfulMealPlanRegeneratedCount,
+      WalmartWorkStartedBeforeMealApproval: parsed.WalmartWorkStartedBeforeMealApproval,
+      workflowPhase: parsed.workflowPhase,
+      mixedPhaseStepDetected: parsed.mixedPhaseStepDetected,
+      mixedPhaseRecoveryAttempts: parsed.mixedPhaseRecoveryAttempts,
+      mixedPhaseRecoverySucceeded: parsed.mixedPhaseRecoverySucceeded,
+      deferredToolNames: parsed.deferredToolNames,
+      manifestBuildAttempts: parsed.manifestBuildAttempts,
+      manifestRepairAttempts: parsed.manifestRepairAttempts,
+      manifestBuildSucceeded: parsed.manifestBuildSucceeded,
+      manifestLifecycleStatus: parsed.manifestLifecycleStatus,
+      manifestObjectCreated: parsed.manifestObjectCreated,
+      manifestSchemaValid: parsed.manifestSchemaValid,
+      manifestAuditStatus: parsed.manifestAuditPassed ? "passed" : "blocked_or_review",
+      manifestAuditPassed: parsed.manifestAuditPassed,
+      approvedPlanSemanticsPassed: parsed.approvedPlanSemanticsPassed,
+      manifestShoppingReady: parsed.manifestShoppingReady,
+      blockingAuditIssueCodes: parsed.blockingAuditIssueCodes,
+      blockingAuditIssuePaths: parsed.blockingAuditIssuePaths,
+      blockingRecipeIds: parsed.blockingRecipeIds,
+      blockingIngredientIds: parsed.blockingIngredientIds,
+      approvedMealIdMatch: parsed.approvedMealIdMatch,
+      approvedMealSemanticMatch: parsed.approvedMealSemanticMatch,
+      missingApprovedIngredientLabels: parsed.missingApprovedIngredientLabels,
+      transformedApprovedIngredientMappings: parsed.transformedApprovedIngredientMappings,
+      unexpectedManifestIngredientLabels: parsed.unexpectedManifestIngredientLabels,
+      pantryReconciliationPassed: parsed.pantryReconciliationPassed,
+      pantryInputLabels: parsed.pantryInputLabels,
+      pantryCanonicalMappings: parsed.pantryCanonicalMappings,
+      pantryExcludedRequirementLabels: parsed.pantryExcludedRequirementLabels,
+      pantryUnmatchedLabels: parsed.pantryUnmatchedLabels,
+      pantryConflicts: parsed.pantryConflicts,
+      broadSearchRequiredCount: parsed.broadSearchRequiredCount,
+      broadSearchTrancheSizes: parsed.broadSearchTrancheSizes,
+      broadSearchRemainingCount: parsed.broadSearchRemainingCount,
+      shoppingPhaseRecoveryAttempts: parsed.shoppingPhaseRecoveryAttempts,
+      shoppingPhaseRecoverySucceeded: parsed.shoppingPhaseRecoverySucceeded,
+      manifestRepairSucceeded: parsed.manifestRepairSucceeded,
+      selectionSyncSource: parsed.selectionSyncSource,
       finalizationDiagnostics: parsed.finalizationDiagnostics,
       proposalStatus: parsed.proposalStatus,
       executionStatus: parsed.executionStatus,
