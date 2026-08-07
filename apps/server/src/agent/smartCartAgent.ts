@@ -187,6 +187,7 @@ interface ApprovedPantryState {
   pantryItems: RecipeManifestInput["pantryInventory"];
   customIngredients: RecipeManifestInput["customIngredients"];
   canonicalMappings: string[];
+  excludedRequirementLabels: string[];
   unmatchedLabels: string[];
   conflicts: string[];
 }
@@ -2991,10 +2992,31 @@ export class SmartCartAgent {
     for (const definition of pantryState.customIngredients) {
       customById.set(definition.ingredientId, definition);
     }
+    const pantryIngredientIds = new Set(
+      pantryState.pantryItems.map((item) => canonicalIngredientId(item.ingredientId)),
+    );
+    const recipes = input.recipes.map((recipe) => ({
+      ...recipe,
+      ingredients: recipe.ingredients.filter(
+        (ingredient) => !pantryIngredientIds.has(canonicalIngredientId(ingredient.ingredientId)),
+      ),
+    }));
+    const allocatedServiceGroupIds = new Set(
+      input.dishes
+        .map((dish) => (dish.demand.mode === "shared_service_group" ? dish.demand.groupId : null))
+        .filter((value): value is string => Boolean(value)),
+    );
     return {
       pantryState,
       input: {
         ...input,
+        serviceGroups: input.serviceGroups.filter((group) =>
+          allocatedServiceGroupIds.has(group.groupId),
+        ),
+        recipes,
+        densityRegistry: input.densityRegistry.filter(
+          (entry) => !pantryIngredientIds.has(canonicalIngredientId(entry.ingredientId)),
+        ),
         pantryInventory: [...pantryById.values()],
         customIngredients: [...customById.values()],
       },
@@ -3156,8 +3178,19 @@ export class SmartCartAgent {
     }
     return {
       ...input,
+      serviceGroups: input.serviceGroups.filter((group) =>
+        input.dishes.some(
+          (dish) => dish.demand.mode === "shared_service_group" && dish.demand.groupId === group.groupId,
+        ),
+      ),
       recipes: [...recipesById.values()],
       pantryInventory: evaluation.pantryState.pantryItems,
+      densityRegistry: input.densityRegistry.filter(
+        (entry) =>
+          !evaluation.pantryState.pantryItems.some(
+            (item) => canonicalIngredientId(item.ingredientId) === canonicalIngredientId(entry.ingredientId),
+          ),
+      ),
       customIngredients: [...customById.values()],
     };
   }
@@ -4095,6 +4128,7 @@ function deriveApprovedPantryState(mealPlan: MealPlanDraft | null): ApprovedPant
     canonicalMappings: uniqueSorted(
       descriptors.map((descriptor) => `${descriptor.label}:${descriptor.ingredientId}`),
     ),
+    excludedRequirementLabels: uniqueSorted(descriptors.map((descriptor) => descriptor.displayName)),
     unmatchedLabels: uniqueSorted(labels.filter((label) => descriptors.every((descriptor) => descriptor.label !== label))),
     conflicts: [],
   };
@@ -4164,7 +4198,7 @@ function validatePantryReconciliation(
   pantryState: ApprovedPantryState,
 ): PantryReconciliationCheck {
   const pantryIds = new Set(pantryState.pantryItems.map((item) => item.ingredientId));
-  const excluded: string[] = [];
+  const excluded: string[] = [...pantryState.excludedRequirementLabels];
   const conflicts: string[] = [];
   for (const requirement of output.ingredientRequirements) {
     if (!pantryIds.has(requirement.ingredientId)) {

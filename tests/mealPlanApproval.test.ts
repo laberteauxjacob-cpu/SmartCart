@@ -630,6 +630,285 @@ const ownerBlockedManifestInput: ModelRecipeManifestInput = {
   ],
 };
 
+const liveSmokeMealDraft: MealPlanDraft = {
+  planId: "live-smoke-three-dinner-plan",
+  version: 1,
+  title: "Affordable Dinners With Leftovers",
+  summary: "Three easy dinners for two adults with leftovers.",
+  servingContext: "Two adults, with leftovers from each dinner.",
+  constraintsSummary:
+    "No fish, pork, or beans. Pantry already has rice, oil, salt, pepper, and common spices.",
+  status: "draft",
+  meals: [
+    {
+      mealId: "herb-chicken-green-beans",
+      title: "Herb Chicken & Green Beans",
+      shortDescription: "Chicken with green beans, lemon, and pantry seasonings.",
+      mealType: "dinner",
+      cuisine: "American",
+      servings: 4,
+      expectedLeftoverServings: 2,
+      estimatedPrepMinutes: 15,
+      estimatedCookMinutes: 30,
+      difficulty: "easy",
+      keyIngredients: ["chicken thighs", "green beans", "lemon", "common spices"],
+      dietaryTags: [],
+      whyItFits: "It is affordable and uses pantry seasonings.",
+      selectionStatus: "keep",
+      recipeMode: "generated",
+      templateId: null,
+      imagePresentation: "placeholder",
+      imageAssetId: null,
+      imageAltText: "Herb chicken green beans",
+      visualDescription: "A simple chicken and green bean dinner.",
+    },
+    {
+      mealId: "turkey-baked-ziti",
+      title: "Turkey Baked Ziti",
+      shortDescription: "Baked ziti with ground turkey, marinara, and melted cheese.",
+      mealType: "dinner",
+      cuisine: "Italian-American",
+      servings: 4,
+      expectedLeftoverServings: 2,
+      estimatedPrepMinutes: 15,
+      estimatedCookMinutes: 35,
+      difficulty: "easy",
+      keyIngredients: ["ziti or penne", "ground turkey", "marinara sauce", "mozzarella"],
+      dietaryTags: [],
+      whyItFits: "It stretches protein into leftovers.",
+      selectionStatus: "keep",
+      recipeMode: "generated",
+      templateId: null,
+      imagePresentation: "placeholder",
+      imageAssetId: null,
+      imageAltText: "Turkey baked ziti",
+      visualDescription: "A baked pasta dinner.",
+    },
+    {
+      mealId: "chicken-veggie-fried-rice",
+      title: "Chicken and Veggie Fried Rice",
+      shortDescription: "Quick skillet fried rice with chicken, eggs, frozen mixed vegetables, and pantry seasonings.",
+      mealType: "dinner",
+      cuisine: "Asian-inspired",
+      servings: 4,
+      expectedLeftoverServings: 2,
+      estimatedPrepMinutes: 10,
+      estimatedCookMinutes: 20,
+      difficulty: "easy",
+      keyIngredients: [
+        "rice from pantry",
+        "chicken thighs",
+        "eggs",
+        "frozen mixed vegetables",
+        "soy sauce",
+        "black pepper",
+      ],
+      dietaryTags: [],
+      whyItFits: "It uses pantry rice and seasonings, relies on economical frozen vegetables, and comes together quickly.",
+      selectionStatus: "keep",
+      recipeMode: "generated",
+      templateId: null,
+      imagePresentation: "placeholder",
+      imageAssetId: null,
+      imageAltText: "Chicken veggie fried rice",
+      visualDescription: "A skillet fried rice dinner.",
+    },
+  ],
+  createdAt: "2026-08-07T00:00:00.000Z",
+  updatedAt: "2026-08-07T00:00:00.000Z",
+};
+
+const liveSmokeModelMealPlanInput = modelDraftInput(liveSmokeMealDraft);
+
+const liveSmokeBlockedManifestInput: ModelRecipeManifestInput = {
+  planningMetadata: {
+    planId: "live-smoke-three-dinner-plan",
+    title: "Affordable Dinners With Leftovers",
+    eventType: "weekly_dinners",
+  },
+  audienceSegments: [
+    {
+      segmentId: "adults",
+      label: "Adults",
+      count: 2,
+      servingMultiplier: 1,
+    },
+  ],
+  serviceGroups: [
+    {
+      groupId: "unused-dinner-group",
+      label: "Unused dinner group",
+      audienceSegmentIds: ["adults"],
+      servingsPerGuestEquivalent: 1,
+      bufferPercent: 0,
+    },
+  ],
+  dishes: liveSmokeMealDraft.meals.map((meal) => ({
+    dishId: meal.mealId,
+    name: meal.title,
+    recipeId: `recipe-${meal.mealId}`,
+    demand: {
+      mode: "fixed",
+      target: { value: 4, unit: "serving" },
+      roundingPolicy: "none",
+    },
+    required: true,
+  })),
+  recipes: [
+    {
+      mode: "generated",
+      recipeId: "recipe-herb-chicken-green-beans",
+      name: "Herb Chicken & Green Beans",
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 4, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId: "custom:boneless-chicken-thighs",
+          quantity: { value: 1.5, unit: "pound" },
+          required: true,
+          displayName: "Boneless chicken thighs",
+          form: "boneless",
+          preparation: null,
+        },
+        {
+          ingredientId: "custom:green-beans",
+          quantity: { value: 1.25, unit: "pound" },
+          required: true,
+          displayName: "Green beans",
+          form: "fresh",
+          preparation: null,
+        },
+        {
+          ingredientId: "lemon-juice",
+          quantity: { value: 0.125, unit: "quart" },
+          required: true,
+          displayName: "Lemon",
+          form: null,
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "Live smoke fixture recipe.",
+    },
+    {
+      mode: "generated",
+      recipeId: "recipe-turkey-baked-ziti",
+      name: "Turkey Baked Ziti",
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 4, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId: "pasta-ziti",
+          quantity: { value: 0.75, unit: "pound" },
+          required: true,
+          displayName: "Ziti pasta",
+          form: "dry",
+          preparation: null,
+        },
+        {
+          ingredientId: "custom:ground-turkey",
+          quantity: { value: 1, unit: "pound" },
+          required: true,
+          displayName: "Ground turkey",
+          form: "ground",
+          preparation: null,
+        },
+        {
+          ingredientId: "custom:marinara-sauce",
+          quantity: { value: 0.75, unit: "quart" },
+          required: true,
+          displayName: "Marinara sauce",
+          form: "jarred",
+          preparation: null,
+        },
+        {
+          ingredientId: "mozzarella-shredded",
+          quantity: { value: 0.5, unit: "pound" },
+          required: true,
+          displayName: "Shredded mozzarella",
+          form: "shredded",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "Live smoke fixture recipe.",
+    },
+    {
+      mode: "generated",
+      recipeId: "recipe-chicken-veggie-fried-rice",
+      name: "Chicken and Veggie Fried Rice",
+      category: "custom",
+      confidence: "medium",
+      baseYield: { value: 4, unit: "serving" },
+      ingredients: [
+        {
+          ingredientId: "custom:rice",
+          quantity: { value: 1, unit: "pound" },
+          required: true,
+          displayName: "Rice",
+          form: "dry",
+          preparation: null,
+        },
+        {
+          ingredientId: "custom:boneless-chicken-thighs",
+          quantity: { value: 1, unit: "pound" },
+          required: true,
+          displayName: "Boneless chicken thighs",
+          form: "boneless",
+          preparation: null,
+        },
+        {
+          ingredientId: "eggs-whole",
+          quantity: { value: 4, unit: "each" },
+          required: true,
+          displayName: "Whole eggs",
+          form: null,
+          preparation: null,
+        },
+        {
+          ingredientId: "custom:frozen-mixed-vegetables",
+          quantity: { value: 1, unit: "pound" },
+          required: true,
+          displayName: "Frozen mixed vegetables",
+          form: "frozen",
+          preparation: null,
+        },
+        {
+          ingredientId: "custom:soy-sauce",
+          quantity: { value: 0.25, unit: "cup" },
+          required: true,
+          displayName: "Soy sauce",
+          form: null,
+          preparation: null,
+        },
+        {
+          ingredientId: "custom:black-pepper",
+          quantity: { value: 0.5, unit: "teaspoon" },
+          required: true,
+          displayName: "Black pepper",
+          form: "ground",
+          preparation: null,
+        },
+      ],
+      components: [],
+      notes: "Live smoke fixture recipe intentionally includes pantry pepper as volume.",
+    },
+  ],
+  pantryInventory: [],
+  customIngredients: [
+    ownerCustomIngredient("custom:boneless-chicken-thighs", "Boneless chicken thighs", "mass", "boneless", "pound", "family pack"),
+    ownerCustomIngredient("custom:green-beans", "Green beans", "mass", "fresh", "pound", "bag"),
+    ownerCustomIngredient("custom:ground-turkey", "Ground turkey", "mass", "ground", "pound", "1 lb package"),
+    ownerCustomIngredient("custom:marinara-sauce", "Marinara sauce", "volume", "jarred", "quart", "jar"),
+    ownerCustomIngredient("custom:rice", "Rice", "mass", "dry", "pound", "bag"),
+    ownerCustomIngredient("custom:frozen-mixed-vegetables", "Frozen mixed vegetables", "mass", "frozen", "pound", "bag"),
+    ownerCustomIngredient("custom:soy-sauce", "Soy sauce", "volume", null, "quart", "bottle"),
+    ownerCustomIngredient("custom:black-pepper", "Black pepper", "mass", "ground", "ounce", "jar"),
+  ],
+};
+
 class MealPlanOnlyClient {
   public readonly messages: string[] = [];
   public readonly toolSelections: OpenAiToolSelection[] = [];
@@ -1025,6 +1304,41 @@ class OwnerBlockedManifestClient {
 
   public async runToolOutputs(): Promise<ResponsesStepResult> {
     throw new Error("The deterministic scheduler should take over after manifest acceptance.");
+  }
+}
+
+class LiveSmokeMealPlanClient {
+  public async runUserMessage(): Promise<ResponsesStepResult> {
+    return {
+      responseId: "resp-live-smoke-meal-plan",
+      outputItems: [],
+      assistantText: "Review these meals first.",
+      toolCalls: [],
+      mealPlanDraft: ModelMealPlanDraftSchema.parse(liveSmokeModelMealPlanInput),
+      cartProposal: null,
+      terminalMealPlanCallId: "call-live-smoke-meal-plan",
+      terminalMealPlanResponseId: "resp-live-smoke-meal-plan",
+    };
+  }
+
+  public async runToolOutputs(): Promise<ResponsesStepResult> {
+    throw new Error("Live smoke meal plan should not run tools before approval.");
+  }
+}
+
+class LiveSmokeBlockedManifestClient {
+  public async runUserMessage(turnId: string): Promise<ResponsesStepResult> {
+    return {
+      responseId: "resp-live-smoke-blocked-manifest",
+      outputItems: [],
+      assistantText: null,
+      toolCalls: [manifestToolCall(turnId, liveSmokeBlockedManifestInput)],
+      cartProposal: null,
+    };
+  }
+
+  public async runToolOutputs(): Promise<ResponsesStepResult> {
+    throw new Error("The deterministic scheduler should take over after live smoke manifest acceptance.");
   }
 }
 
@@ -2201,6 +2515,91 @@ describe("meal-plan approval workflow", () => {
     expect(remainingById.get("custom:black-pepper")).toBeGreaterThan(0);
     expect(rawOutput.zeroWriteActions).toBe(true);
     expect(rawOutput.checkoutInvoked).toBe(false);
+  });
+
+  it("normalizes live smoke pantry and empty service-group blockers before manifest readiness", async () => {
+    const rawOutput = calculateRecipeManifest(
+      normalizeModelRecipeManifestInput(liveSmokeBlockedManifestInput),
+    );
+    const rawIssueCodes = rawOutput.auditIssues
+      .filter((issue) => issue.blocksShopping || issue.severity === "error")
+      .map((issue) => issue.code);
+    expect(rawIssueCodes).toEqual(expect.arrayContaining(["DENSITY_REQUIRED", "EMPTY_SERVICE_GROUP"]));
+
+    const store = new ConversationStore();
+    const mealPlanAgent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new LiveSmokeMealPlanClient(),
+    });
+    const mealPlanResponse = await mealPlanAgent.chat({
+      message:
+        "Plan three affordable dinners for two adults with leftovers. No fish, pork, or beans. I already have rice, oil, salt, pepper, and common spices. Keep the meals fairly easy and show me the meal plan before shopping.",
+      toolOutputs: [],
+    });
+    const draft = mealPlanResponse.mealPlanDraft!;
+    const approval = await mealPlanAgent.approveMealPlan({
+      conversationId: mealPlanResponse.conversationId,
+      planId: draft.planId,
+      version: draft.version,
+      planHash: String(mealPlanResponse.diagnostics?.mealPlanHash),
+    });
+    expect(approval.approvedMealIds).toEqual(liveSmokeMealDraft.meals.map((meal) => meal.mealId));
+
+    const agent = new SmartCartAgent(testConfig, {
+      conversationStore: store,
+      responsesClientFactory: () => new LiveSmokeBlockedManifestClient(),
+    });
+    const contextResponse = await agent.chat({
+      conversationId: mealPlanResponse.conversationId,
+      message: "Approve meals and build the proposal.",
+      toolOutputs: [],
+    });
+    const sessionAfterManifest = store.get(mealPlanResponse.conversationId)!;
+    const reportAfterManifest = agent.createSessionReport({
+      conversationId: mealPlanResponse.conversationId,
+      extensionBuildIdentity: buildIdentity,
+      backendBuildIdentity: buildIdentity,
+      zeroWriteActions: true,
+      checkoutInvoked: false,
+    });
+    const purchaseIngredientIds = sessionAfterManifest.recipeManifest!.output.ingredientRequirements
+      .filter((requirement) => requirement.required && requirement.remainingQuantity.value > 0)
+      .map((requirement) => requirement.ingredientId);
+
+    expect(contextResponse.status).toBe("requires_tools");
+    expect(contextResponse.toolCalls[0]?.toolName).toBe("get_walmart_context");
+    expect(sessionAfterManifest.recipeManifest?.normalizedInput?.serviceGroups).toEqual([]);
+    expect(reportAfterManifest.json.manifestLifecycleStatus).toBe("shopping_ready");
+    expect(reportAfterManifest.json.manifestShoppingReady).toBe(true);
+    expect(reportAfterManifest.json.manifestAuditPassed).toBe(true);
+    expect(reportAfterManifest.json.approvedMealSemanticMatch).toBe(true);
+    expect(reportAfterManifest.json.pantryReconciliationPassed).toBe(true);
+    expect(reportAfterManifest.json.blockingAuditIssueCodes).not.toContain("DENSITY_REQUIRED");
+    expect(reportAfterManifest.json.blockingAuditIssueCodes).not.toContain("EMPTY_SERVICE_GROUP");
+    expect(purchaseIngredientIds).toContain("custom:ground-turkey");
+    expect(purchaseIngredientIds).toContain("custom:frozen-mixed-vegetables");
+    expect(purchaseIngredientIds).not.toContain("custom:rice");
+    expect(purchaseIngredientIds).not.toContain("custom:black-pepper");
+    expect(purchaseIngredientIds).not.toContain("kosher-salt");
+    expect(purchaseIngredientIds).not.toContain("neutral-oil");
+    expect(purchaseIngredientIds).not.toContain("olive-oil");
+    expect(reportAfterManifest.json.pantryExcludedRequirementLabels).toEqual(
+      expect.arrayContaining([
+        "Black pepper",
+        "Dried herbs",
+        "Dried rosemary",
+        "Dried thyme",
+        "Kosher salt",
+        "Neutral frying oil",
+        "Olive oil",
+        "Rice",
+      ]),
+    );
+    expect(JSON.stringify(contextResponse)).not.toMatch(
+      /DENSITY_REQUIRED|EMPTY_SERVICE_GROUP|RECIPE_MANIFEST_BLOCKED|OPENAI_REQUEST_FAILED/,
+    );
+    expect(reportAfterManifest.json.zeroWriteActions).toBe(true);
+    expect(reportAfterManifest.json.checkoutInvoked).toBe(false);
   });
 
   it("repairs the owner approved meal manifest and deterministically schedules catalog work through Cart Preview", async () => {
