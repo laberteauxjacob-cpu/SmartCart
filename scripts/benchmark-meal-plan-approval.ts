@@ -416,8 +416,9 @@ const afterApproval = await approvedAgent.chat({
   message: "Build the shopping proposal from the approved meals.",
   toolOutputs: [],
 });
+const approvedSession = store.get(revised.conversationId);
 const manifestOutput = RecipeManifestOutputSchema.parse(
-  manifestClient.acceptedOutputs[0]?.[0]?.output,
+  approvedSession?.recipeManifest?.output ?? manifestClient.acceptedOutputs[0]?.[0]?.output,
 );
 const manifestMealIds = manifestOutput.dishTargets.map((target) => target.dishId).sort();
 const approvedMealIds = [...approval.approvedMealIds].sort();
@@ -469,7 +470,8 @@ console.log(
       manifestMealIdsEqualApprovedMealIds:
         JSON.stringify(manifestMealIds) === JSON.stringify(approvedMealIds),
       manifestCalculatedAfterApproval:
-        afterApproval.status === "completed" && manifestClient.acceptedOutputs.length === 1,
+        Boolean(approvedSession?.recipeManifest) &&
+        (afterApproval.status === "completed" || afterApproval.status === "requires_tools"),
       catalogResolutionBeginsOnlyAfterApproval:
         manifestClient.previousResponseIds.length === 1 &&
         manifestClient.previousResponseIds[0] === null,

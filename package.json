@@ -22,6 +22,7 @@
     "benchmark:catalog-integration": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-catalog-integration.ts",
     "benchmark:session-report": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-session-report.ts",
     "benchmark:meal-plan-approval": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-meal-plan-approval.ts",
+    "benchmark:approved-meal-shopping-pipeline": "pnpm --filter @smartcart/server exec tsx ../../scripts/benchmark-approved-meal-shopping-pipeline.ts",
     "build:metadata": "node scripts/generate-build-metadata.mjs production",
     "build": "pnpm build:metadata && pnpm --filter @smartcart/recipe-core build && pnpm --filter @smartcart/catalog-core build && pnpm --filter @smartcart/platform-core build && pnpm --filter @smartcart/contracts build && pnpm --filter @smartcart/retailer-core build && pnpm --filter @smartcart/test-fixtures build && pnpm --filter @smartcart/server build && pnpm --filter @smartcart/extension build",
     "typecheck": "tsc -b packages/recipe-core packages/catalog-core packages/platform-core packages/contracts packages/retailer-core packages/test-fixtures apps/server --pretty false && pnpm --filter @smartcart/extension typecheck && tsc -p tsconfig.json --noEmit --pretty false",

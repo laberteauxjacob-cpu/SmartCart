@@ -595,7 +595,7 @@ describe("recipe manifest tool and registry", () => {
     expect(JSON.stringify(response.diagnostics)).not.toContain("missing-template");
   });
 
-  it("stops repeated blocked recipe manifests without looping indefinitely", async () => {
+  it("hides repeated blocked recipe manifest details and preserves a retryable customer state", async () => {
     const fakeClient = new RepeatedBlockedManifestClient();
     const agent = new SmartCartAgent(testConfig, {
       responsesClientFactory: () => fakeClient,
@@ -606,11 +606,18 @@ describe("recipe manifest tool and registry", () => {
       toolOutputs: [],
     });
 
-    expect(response.status).toBe("error");
-    expect(response.errorCode).toBe("RECIPE_MANIFEST_REPEATED_BLOCKED_OUTPUT");
+    expect(response.status).toBe("completed");
+    expect(response.assistantText).toBe(
+      "Your meal plan is saved, but SmartCart couldn't finish the ingredient quantities. Retry.",
+    );
+    expect(response.errorCode).toBeUndefined();
+    expect(response.diagnostics).toMatchObject({
+      manifestShoppingReady: false,
+    });
+    expect(fakeClient.calls).toBe(0);
   });
 
-  it("stops internal recipe manifest revisions at the configured limit", async () => {
+  it("stops blocked recipe manifest repair without leaking internal revision errors", async () => {
     const fakeClient = new RevisionLimitManifestClient();
     const agent = new SmartCartAgent(testConfig, {
       responsesClientFactory: () => fakeClient,
@@ -621,8 +628,15 @@ describe("recipe manifest tool and registry", () => {
       toolOutputs: [],
     });
 
-    expect(response.status).toBe("error");
-    expect(response.errorCode).toBe("RECIPE_MANIFEST_REVISION_LIMIT");
+    expect(response.status).toBe("completed");
+    expect(response.assistantText).toBe(
+      "Your meal plan is saved, but SmartCart couldn't finish the ingredient quantities. Retry.",
+    );
+    expect(response.errorCode).toBeUndefined();
+    expect(response.diagnostics).toMatchObject({
+      manifestShoppingReady: false,
+    });
+    expect(fakeClient.calls).toBe(0);
   });
 
   it("expands recipe-manifest batch search from authoritative requirements and rejects stale or blocked manifests", () => {

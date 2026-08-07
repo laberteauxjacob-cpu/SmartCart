@@ -46,6 +46,9 @@ import { ZodError } from "zod";
 import {
   RecipeCatalogResolutionSummarySchema,
   calculateRecipeManifest,
+  canonicalIngredientId,
+  type RecipeAuditIssue,
+  type RecipeManifestInput,
   type RecipeManifestOutput,
 } from "@smartcart/recipe-core";
 import {
@@ -162,6 +165,10 @@ const RECIPE_SHOPPING_TOOL_NAMES = [
   "present_cart_proposal",
 ] as const satisfies readonly SmartCartToolName[];
 
+const MANIFEST_REPAIR_ATTEMPT_LIMIT = 2;
+const BROAD_SEARCH_TRANCHE_SIZE = 10;
+const APPROVED_PLAN_BROAD_SEARCH_MAX = 25;
+
 export type SmartCartWorkflowPhase =
   | "meal_plan_drafting"
   | "approved_manifest_required"
@@ -172,6 +179,47 @@ export type SmartCartToolOperationContext =
   | "user_message"
   | "tool_outputs"
   | "meal_plan_regeneration";
+
+type ManifestLifecycleStatus = WorkflowOrchestrationDiagnostics["manifestLifecycleStatus"];
+
+interface ApprovedPantryState {
+  labels: string[];
+  pantryItems: RecipeManifestInput["pantryInventory"];
+  customIngredients: RecipeManifestInput["customIngredients"];
+  canonicalMappings: string[];
+  unmatchedLabels: string[];
+  conflicts: string[];
+}
+
+interface ApprovedMealSemanticCheck {
+  idMatch: boolean;
+  semanticMatch: boolean;
+  missingApprovedIngredientLabels: string[];
+  transformedApprovedIngredientMappings: string[];
+  unexpectedManifestIngredientLabels: string[];
+  manifestMealIds: string[];
+}
+
+interface PantryReconciliationCheck {
+  passed: boolean;
+  excludedRequirementLabels: string[];
+  conflicts: string[];
+}
+
+interface ManifestReadinessEvaluation {
+  lifecycleStatus: ManifestLifecycleStatus;
+  shoppingReady: boolean;
+  objectCreated: boolean;
+  schemaValid: boolean;
+  auditPassed: boolean;
+  approvedPlanSemanticsPassed: boolean;
+  pantryReconciliationPassed: boolean;
+  blockingAuditIssues: RecipeAuditIssue[];
+  semantic: ApprovedMealSemanticCheck;
+  pantry: PantryReconciliationCheck;
+  pantryState: ApprovedPantryState;
+  repairable: boolean;
+}
 
 export interface SmartCartResponsesClient {
   runUserMessage(
@@ -298,8 +346,33 @@ export class SmartCartAgent {
       manifestBuildAttempts: 0,
       manifestRepairAttempts: 0,
       manifestBuildSucceeded: false,
+      manifestLifecycleStatus: "not_started",
+      manifestObjectCreated: false,
+      manifestSchemaValid: false,
+      manifestAuditPassed: false,
+      approvedPlanSemanticsPassed: false,
+      pantryReconciliationPassed: false,
+      manifestShoppingReady: false,
+      blockingAuditIssueCodes: [],
+      blockingAuditIssuePaths: [],
+      blockingRecipeIds: [],
+      blockingIngredientIds: [],
+      approvedMealIdMatch: null,
+      approvedMealSemanticMatch: null,
+      missingApprovedIngredientLabels: [],
+      transformedApprovedIngredientMappings: [],
+      unexpectedManifestIngredientLabels: [],
+      pantryInputLabels: [],
+      pantryCanonicalMappings: [],
+      pantryExcludedRequirementLabels: [],
+      pantryUnmatchedLabels: [],
+      pantryConflicts: [],
+      broadSearchRequiredCount: 0,
+      broadSearchTrancheSizes: [],
+      broadSearchRemainingCount: 0,
       shoppingPhaseRecoveryAttempts: 0,
       shoppingPhaseRecoverySucceeded: false,
+      manifestRepairSucceeded: false,
       lastRecoverableCode: null,
       selectionSyncSource: null,
       updatedAt: timestamp,
@@ -312,6 +385,45 @@ export class SmartCartAgent {
       deferredToolNames: patch.deferredToolNames
         ? uniqueSorted(patch.deferredToolNames)
         : existing?.deferredToolNames ?? state.deferredToolNames,
+      blockingAuditIssueCodes: patch.blockingAuditIssueCodes
+        ? uniqueSorted(patch.blockingAuditIssueCodes)
+        : existing?.blockingAuditIssueCodes ?? state.blockingAuditIssueCodes,
+      blockingAuditIssuePaths: patch.blockingAuditIssuePaths
+        ? uniqueSorted(patch.blockingAuditIssuePaths)
+        : existing?.blockingAuditIssuePaths ?? state.blockingAuditIssuePaths,
+      blockingRecipeIds: patch.blockingRecipeIds
+        ? uniqueSorted(patch.blockingRecipeIds)
+        : existing?.blockingRecipeIds ?? state.blockingRecipeIds,
+      blockingIngredientIds: patch.blockingIngredientIds
+        ? uniqueSorted(patch.blockingIngredientIds)
+        : existing?.blockingIngredientIds ?? state.blockingIngredientIds,
+      missingApprovedIngredientLabels: patch.missingApprovedIngredientLabels
+        ? uniqueSorted(patch.missingApprovedIngredientLabels)
+        : existing?.missingApprovedIngredientLabels ?? state.missingApprovedIngredientLabels,
+      transformedApprovedIngredientMappings: patch.transformedApprovedIngredientMappings
+        ? uniqueSorted(patch.transformedApprovedIngredientMappings)
+        : existing?.transformedApprovedIngredientMappings ?? state.transformedApprovedIngredientMappings,
+      unexpectedManifestIngredientLabels: patch.unexpectedManifestIngredientLabels
+        ? uniqueSorted(patch.unexpectedManifestIngredientLabels)
+        : existing?.unexpectedManifestIngredientLabels ?? state.unexpectedManifestIngredientLabels,
+      pantryInputLabels: patch.pantryInputLabels
+        ? uniqueSorted(patch.pantryInputLabels)
+        : existing?.pantryInputLabels ?? state.pantryInputLabels,
+      pantryCanonicalMappings: patch.pantryCanonicalMappings
+        ? uniqueSorted(patch.pantryCanonicalMappings)
+        : existing?.pantryCanonicalMappings ?? state.pantryCanonicalMappings,
+      pantryExcludedRequirementLabels: patch.pantryExcludedRequirementLabels
+        ? uniqueSorted(patch.pantryExcludedRequirementLabels)
+        : existing?.pantryExcludedRequirementLabels ?? state.pantryExcludedRequirementLabels,
+      pantryUnmatchedLabels: patch.pantryUnmatchedLabels
+        ? uniqueSorted(patch.pantryUnmatchedLabels)
+        : existing?.pantryUnmatchedLabels ?? state.pantryUnmatchedLabels,
+      pantryConflicts: patch.pantryConflicts
+        ? uniqueSorted(patch.pantryConflicts)
+        : existing?.pantryConflicts ?? state.pantryConflicts,
+      broadSearchTrancheSizes: patch.broadSearchTrancheSizes
+        ? [...patch.broadSearchTrancheSizes]
+        : existing?.broadSearchTrancheSizes ?? state.broadSearchTrancheSizes,
       updatedAt: timestamp,
     };
     return session.workflowDiagnostics;
@@ -506,6 +618,18 @@ export class SmartCartAgent {
       try {
         await this.recordAcceptedToolOutputs(session, validation.acceptedOutputs);
         toolOutputsRecorded = true;
+        if (session.mealPlan?.approvalMode === "meal_plan_card") {
+          const scheduledResponse = await this.tryScheduleRecipeShoppingStep(
+            session,
+            session.activeTurnId,
+            "TOOL_OUTPUT_ACCEPTED",
+          );
+          if (scheduledResponse) {
+            session.processedToolOutputBatches.set(batchKey, cloneChatResponse(scheduledResponse));
+            this.conversations.update(session);
+            return scheduledResponse;
+          }
+        }
         if (hasTargetedRevalidationOutput) {
           const deterministicResponse = this.tryCreateDeterministicRecipeProposalResponse(session);
           if (deterministicResponse) {
@@ -517,6 +641,7 @@ export class SmartCartAgent {
         session.status = "running";
         this.updateRecipeFinalizationState(session, {
           modelContinuationAttempted: true,
+          openAiRequestAttempted: true,
           lastStage: "MODEL_CONTINUATION",
         });
         this.conversations.update(session);
@@ -528,6 +653,8 @@ export class SmartCartAgent {
         );
         this.updateRecipeFinalizationState(session, {
           modelContinuationSucceeded: true,
+          openAiRequestSucceeded: true,
+          openAiResponseParsed: true,
           responseIdSuffix: idSuffix(result.responseId),
           lastStage: "MODEL_CONTINUATION_COMPLETE",
         });
@@ -1515,6 +1642,13 @@ export class SmartCartAgent {
       ).length,
       modelContinuationAttempted: false,
       modelContinuationSucceeded: false,
+      openAiRequestAttempted: false,
+      openAiRequestSucceeded: false,
+      openAiResponseParsed: false,
+      localWorkflowTransitionAttempted: false,
+      localWorkflowTransitionSucceeded: false,
+      localWorkflowErrorStage: null,
+      localWorkflowErrorCode: null,
       modelLineageStatus: session.modelLineageStatus,
       detachedResponseIdSuffix: session.detachedResponseIdSuffix,
       continuationContextCreated: session.authoritativeContinuationContext !== null,
@@ -1837,6 +1971,12 @@ export class SmartCartAgent {
   ): ChatResponse {
     session.pendingToolCalls = [];
     session.status = "completed";
+    const finalDiagnostics = this.updateWorkflowDiagnostics(session, {
+      manifestLifecycleStatus: "repair_exhausted",
+      manifestShoppingReady: false,
+      manifestRepairSucceeded: false,
+      lastRecoverableCode: diagnostics.lastRecoverableCode,
+    });
     this.conversations.update(session);
     return {
       conversationId: session.id,
@@ -1854,9 +1994,11 @@ export class SmartCartAgent {
         mixedPhaseRecoveryAttempts: diagnostics.mixedPhaseRecoveryAttempts,
         mixedPhaseRecoverySucceeded: false,
         deferredToolNames: diagnostics.deferredToolNames,
-        manifestBuildAttempts: diagnostics.manifestBuildAttempts,
-        manifestRepairAttempts: diagnostics.manifestRepairAttempts,
+        manifestBuildAttempts: finalDiagnostics.manifestBuildAttempts,
+        manifestRepairAttempts: finalDiagnostics.manifestRepairAttempts,
         manifestBuildSucceeded: false,
+        manifestLifecycleStatus: finalDiagnostics.manifestLifecycleStatus,
+        manifestShoppingReady: false,
       },
     };
   }
@@ -1955,20 +2097,67 @@ export class SmartCartAgent {
         }
         this.updateWorkflowDiagnostics(session, {
           manifestBuildAttempts: (session.workflowDiagnostics?.manifestBuildAttempts ?? 0) + 1,
+          manifestLifecycleStatus: "constructing",
+          manifestObjectCreated: false,
+          manifestSchemaValid: false,
+          manifestShoppingReady: false,
         });
-        const manifestInput = normalizeModelRecipeManifestInput(
+        const initialManifestInput = normalizeModelRecipeManifestInput(
           ModelRecipeManifestInputSchema.parse(toolCall.arguments),
         );
+        const prepared = this.prepareManifestInputForApprovedMeals(session, initialManifestInput);
+        let manifestInput = prepared.input;
+        let output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
+        let outputHash = hashStructuredValue(output);
+        let readiness = this.evaluateManifestReadiness(session, output, prepared.pantryState);
+        this.recordManifestReadinessDiagnostics(session, readiness);
+        let repairAttempt = 0;
+        while (!readiness.shoppingReady && readiness.repairable && repairAttempt < MANIFEST_REPAIR_ATTEMPT_LIMIT) {
+          repairAttempt += 1;
+          this.updateWorkflowDiagnostics(session, {
+            manifestLifecycleStatus: "repairing",
+            manifestRepairAttempts: (session.workflowDiagnostics?.manifestRepairAttempts ?? 0) + 1,
+          });
+          manifestInput = this.repairManifestInputForApprovedMeals(session, manifestInput, readiness);
+          output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
+          outputHash = hashStructuredValue(output);
+          readiness = this.evaluateManifestReadiness(session, output, prepared.pantryState);
+          this.recordManifestReadinessDiagnostics(session, readiness, {
+            manifestRepairSucceeded: readiness.shoppingReady,
+          });
+        }
         const inputHash = hashStructuredValue(manifestInput);
-        const output = RecipeManifestOutputSchema.parse(calculateRecipeManifest(manifestInput));
-        const outputHash = hashStructuredValue(output);
-        const manifestApprovalError = this.validateApprovedMealManifest(session, output);
-        if (manifestApprovalError) {
+        if (!readiness.semantic.idMatch) {
           return this.recoverApprovedManifestPhase(session, turnId, result, {
             code: "RECIPE_MANIFEST_REQUIREMENT_MISMATCH",
             deferredToolNames: [],
             recoveryAttempt: options.recoveryAttempt ?? 0,
           });
+        }
+        if (!readiness.shoppingReady) {
+          this.recordManifestReadinessDiagnostics(session, readiness, {
+            manifestLifecycleStatus: "repair_exhausted",
+            manifestShoppingReady: false,
+            lastRecoverableCode: readiness.lifecycleStatus,
+          });
+          session.status = "completed";
+          this.conversations.update(session);
+          return {
+            conversationId: session.id,
+            turnId,
+            assistantText:
+              "Your meal plan is saved, but SmartCart couldn't finish the ingredient quantities. Retry.",
+            toolCalls: [],
+            mealPlanDraft: null,
+            cartProposal: null,
+            approvedPlan: null,
+            status: "completed",
+            diagnostics: {
+              workflowPhase: getWorkflowPhaseForSession(session),
+              manifestLifecycleStatus: readiness.lifecycleStatus,
+              manifestShoppingReady: false,
+            },
+          };
         }
         session.manifestRevisionState!.count += 1;
         session.manifestRevisionState!.inputHashes.push(inputHash);
@@ -1987,17 +2176,18 @@ export class SmartCartAgent {
             turnId,
           );
         }
-        if (output.auditStatus === "blocked") {
-          session.manifestRevisionState!.blockedOutputHashes.push(outputHash);
-        }
         recordRecipeManifestOutput(session, output, turnId, new Date(), manifestInput);
-        const catalogResult = await this.resolveCatalogForManifest(session, output);
-        const outputForModel = RecipeManifestOutputSchema.parse({
-          ...output,
-          catalogResolution: makeModelCatalogResolutionSummary(catalogResult),
-        });
+        const catalogResult = session.latestConfirmedStore || session.mealPlan?.approvalMode === "exact_meal_bypass"
+          ? await this.resolveCatalogForManifest(session, output)
+          : null;
+        const outputForModel = catalogResult
+          ? RecipeManifestOutputSchema.parse({
+              ...output,
+              catalogResolution: makeModelCatalogResolutionSummary(catalogResult),
+            })
+          : output;
         recordRecipeManifestOutput(session, outputForModel, turnId, new Date(), manifestInput);
-        if (session.manifestReconciliation) {
+        if (session.manifestReconciliation && catalogResult) {
           this.updateProposalRevisionTransaction(session, {
             status: "manifest_revised",
             priorManifestId: session.manifestReconciliation.priorManifestId,
@@ -2039,9 +2229,21 @@ export class SmartCartAgent {
       this.updateWorkflowDiagnostics(session, {
         workflowPhase: getWorkflowPhaseForSession(session),
         manifestBuildSucceeded: true,
+        manifestLifecycleStatus: "shopping_ready",
+        manifestShoppingReady: true,
         lastRecoverableCode: null,
       });
       this.conversations.update(session);
+      if (session.mealPlan?.approvalMode === "meal_plan_card") {
+        const deterministicShoppingResponse = await this.tryScheduleRecipeShoppingStep(
+          session,
+          turnId,
+          "MANIFEST_SHOPPING_READY",
+        );
+        if (deterministicShoppingResponse) {
+          return deterministicShoppingResponse;
+        }
+      }
       const next = await this.responsesClientFactory().runToolOutputs(
         turnId,
         result.responseId,
@@ -2776,6 +2978,190 @@ export class SmartCartAgent {
     return null;
   }
 
+  private prepareManifestInputForApprovedMeals(
+    session: ConversationSession,
+    input: RecipeManifestInput,
+  ): { input: RecipeManifestInput; pantryState: ApprovedPantryState } {
+    const pantryState = deriveApprovedPantryState(session.mealPlan?.draft ?? null);
+    const pantryById = new Map(input.pantryInventory.map((item) => [item.ingredientId, item]));
+    for (const pantryItem of pantryState.pantryItems) {
+      pantryById.set(pantryItem.ingredientId, pantryItem);
+    }
+    const customById = new Map(input.customIngredients.map((item) => [item.ingredientId, item]));
+    for (const definition of pantryState.customIngredients) {
+      customById.set(definition.ingredientId, definition);
+    }
+    return {
+      pantryState,
+      input: {
+        ...input,
+        pantryInventory: [...pantryById.values()],
+        customIngredients: [...customById.values()],
+      },
+    };
+  }
+
+  private evaluateManifestReadiness(
+    session: ConversationSession,
+    output: RecipeManifestOutput,
+    pantryState: ApprovedPantryState,
+  ): ManifestReadinessEvaluation {
+    const blockingAuditIssues = output.auditIssues.filter(
+      (issue) => issue.blocksShopping || issue.severity === "error",
+    );
+    const semantic = validateApprovedMealSemantics(session, output);
+    const pantry = validatePantryReconciliation(output, pantryState);
+    const auditPassed = output.auditStatus !== "blocked" && blockingAuditIssues.length === 0;
+    const shoppingReady = auditPassed && semantic.semanticMatch && pantry.passed;
+    const lifecycleStatus: ManifestLifecycleStatus = shoppingReady
+      ? "shopping_ready"
+      : !auditPassed
+        ? "audit_blocked"
+        : !semantic.semanticMatch
+          ? "plan_mismatch"
+          : "pantry_mismatch";
+    const repairable =
+      lifecycleStatus === "audit_blocked" ||
+      lifecycleStatus === "plan_mismatch" ||
+      lifecycleStatus === "pantry_mismatch";
+    return {
+      lifecycleStatus,
+      shoppingReady,
+      objectCreated: true,
+      schemaValid: true,
+      auditPassed,
+      approvedPlanSemanticsPassed: semantic.semanticMatch,
+      pantryReconciliationPassed: pantry.passed,
+      blockingAuditIssues,
+      semantic,
+      pantry,
+      pantryState,
+      repairable,
+    };
+  }
+
+  private recordManifestReadinessDiagnostics(
+    session: ConversationSession,
+    evaluation: ManifestReadinessEvaluation,
+    patch: Partial<WorkflowOrchestrationDiagnostics> = {},
+  ): void {
+    this.updateMealPlanRevisionTransaction(session, {
+      manifestMealIds: evaluation.semantic.manifestMealIds,
+      approvedMealsMatchManifest: evaluation.semantic.idMatch,
+      approvalBlockedReason: evaluation.shoppingReady ? null : evaluation.lifecycleStatus,
+    });
+    this.updateWorkflowDiagnostics(session, {
+      manifestLifecycleStatus: evaluation.lifecycleStatus,
+      manifestObjectCreated: evaluation.objectCreated,
+      manifestSchemaValid: evaluation.schemaValid,
+      manifestAuditPassed: evaluation.auditPassed,
+      approvedPlanSemanticsPassed: evaluation.approvedPlanSemanticsPassed,
+      pantryReconciliationPassed: evaluation.pantryReconciliationPassed,
+      manifestShoppingReady: evaluation.shoppingReady,
+      manifestBuildSucceeded: evaluation.objectCreated,
+      blockingAuditIssueCodes: evaluation.blockingAuditIssues.map((issue) => issue.code),
+      blockingAuditIssuePaths: evaluation.blockingAuditIssues.map((issue) =>
+        manifestIssuePath(issue),
+      ),
+      blockingRecipeIds: evaluation.blockingAuditIssues
+        .map((issue) => issue.recipeId)
+        .filter((value): value is string => Boolean(value)),
+      blockingIngredientIds: evaluation.blockingAuditIssues
+        .map((issue) => String(issue.context.ingredientId ?? issue.requirementId ?? ""))
+        .filter(Boolean),
+      approvedMealIdMatch: evaluation.semantic.idMatch,
+      approvedMealSemanticMatch: evaluation.semantic.semanticMatch,
+      missingApprovedIngredientLabels: evaluation.semantic.missingApprovedIngredientLabels,
+      transformedApprovedIngredientMappings:
+        evaluation.semantic.transformedApprovedIngredientMappings,
+      unexpectedManifestIngredientLabels: evaluation.semantic.unexpectedManifestIngredientLabels,
+      pantryInputLabels: evaluation.pantryState.labels,
+      pantryCanonicalMappings: evaluation.pantryState.canonicalMappings,
+      pantryExcludedRequirementLabels: evaluation.pantry.excludedRequirementLabels,
+      pantryUnmatchedLabels: evaluation.pantryState.unmatchedLabels,
+      pantryConflicts: [...evaluation.pantryState.conflicts, ...evaluation.pantry.conflicts],
+      ...patch,
+    });
+  }
+
+  private repairManifestInputForApprovedMeals(
+    session: ConversationSession,
+    input: RecipeManifestInput,
+    evaluation: ManifestReadinessEvaluation,
+  ): RecipeManifestInput {
+    const mealPlan = session.mealPlan?.draft ?? null;
+    if (!mealPlan) {
+      return input;
+    }
+    const customById = new Map(input.customIngredients.map((definition) => [definition.ingredientId, definition]));
+    const recipesById = new Map(input.recipes.map((recipe) => [recipe.recipeId, { ...recipe }]));
+    for (const definition of evaluation.pantryState.customIngredients) {
+      customById.set(definition.ingredientId, definition);
+    }
+    const mealById = new Map(mealPlan.meals.map((meal) => [meal.mealId, meal]));
+    for (const label of evaluation.semantic.missingApprovedIngredientLabels) {
+      const [mealId, ingredientLabel] = splitMissingIngredientLabel(label);
+      const meal = mealById.get(mealId);
+      const dish = input.dishes.find((candidate) => candidate.dishId === mealId);
+      if (!meal || !dish) {
+        continue;
+      }
+      const ingredient = approvedIngredientDescriptor(ingredientLabel);
+      if (!ingredient || ingredient.pantry) {
+        continue;
+      }
+      if (ingredient.customDefinition) {
+        customById.set(ingredient.ingredientId, ingredient.customDefinition);
+      }
+      const recipe = recipesById.get(dish.recipeId);
+      if (!recipe) {
+        continue;
+      }
+      const existingIngredientIds = new Set(
+        recipe.ingredients.map((line) => canonicalIngredientId(line.ingredientId)),
+      );
+      if (existingIngredientIds.has(ingredient.ingredientId)) {
+        continue;
+      }
+      const servingCount = recipe.baseYield.unit === "serving" ? Math.max(1, recipe.baseYield.value) : 4;
+      const repairedRecipe = {
+        ...recipe,
+        templateId: null,
+        provenance: { type: "generated" as const, label: "SmartCart deterministic approved-meal repair" },
+        confidence: recipe.confidence === "high" ? ("medium" as const) : recipe.confidence,
+        ingredients: [
+          ...recipe.ingredients,
+          {
+            ingredientId: ingredient.ingredientId,
+            quantity: scaleDefaultIngredientQuantity(ingredient, servingCount),
+            required: true,
+            displayName: ingredient.displayName,
+            form: ingredient.form,
+            preparation: null,
+          },
+        ],
+        notes: `${recipe.notes ?? ""} Deterministically repaired to preserve approved meal ingredient: ${ingredientLabel}.`.trim(),
+      };
+      recipesById.set(dish.recipeId, repairedRecipe);
+    }
+    const unknownIngredientIds = evaluation.blockingAuditIssues
+      .filter((issue) => issue.code === "UNKNOWN_INGREDIENT" || issue.code === "UNKNOWN_GENERATED_INGREDIENT")
+      .map((issue) => String(issue.context.ingredientId ?? ""))
+      .filter(Boolean);
+    for (const ingredientId of unknownIngredientIds) {
+      const canonical = canonicalIngredientId(ingredientId);
+      if (canonical.startsWith("custom:") && !customById.has(canonical)) {
+        customById.set(canonical, customIngredientDefinition(canonical, labelFromIngredientId(canonical)));
+      }
+    }
+    return {
+      ...input,
+      recipes: [...recipesById.values()],
+      pantryInventory: evaluation.pantryState.pantryItems,
+      customIngredients: [...customById.values()],
+    };
+  }
+
   private recordImplicitApprovedMealPlan(session: ConversationSession, message: string): void {
     const timestamp = new Date().toISOString();
     const planId = `explicit-skip-${hashStructuredValue({ message }).slice(0, 16)}`;
@@ -2831,6 +3217,159 @@ export class SmartCartAgent {
       terminalMealPlanLineageDetached: false,
       createdAt: timestamp,
       updatedAt: timestamp,
+    };
+  }
+
+  private async tryScheduleRecipeShoppingStep(
+    session: ConversationSession,
+    turnId: string | null,
+    stage: string,
+  ): Promise<ChatResponse | null> {
+    const manifest = session.recipeManifest ?? null;
+    if (!manifest || !this.manifestIsShoppingReady(session)) {
+      return null;
+    }
+
+    if (!session.latestConfirmedStore) {
+      return this.createDeterministicToolCallResponse(session, turnId, {
+        toolName: "get_walmart_context",
+        arguments: {},
+        assistantText: "Checking your Walmart store...",
+        stage: `${stage}:NEED_STORE_CONTEXT`,
+      });
+    }
+
+    if (
+      !session.catalogResolution ||
+      session.catalogResolution.manifestId !== manifest.manifestId ||
+      session.catalogResolution.manifestGeneration !== manifest.manifestGeneration
+    ) {
+      await this.resolveCatalogForManifest(session, manifest.output);
+    }
+
+    const deterministicProposal = this.tryCreateDeterministicRecipeProposalResponse(session);
+    if (deterministicProposal) {
+      return deterministicProposal;
+    }
+
+    const catalog = session.catalogResolution;
+    if (!catalog) {
+      return null;
+    }
+    const budget = session.catalogLiveSearchBudget;
+    const attemptedRevalidation = new Set(budget?.targetedRevalidationAttemptedRequirementIds ?? []);
+    const targetedRequirementIds = catalog.browserWorkItems
+      .filter((item) => item.workType === "targeted_revalidation")
+      .map((item) => item.requirementId)
+      .filter((requirementId) => !attemptedRevalidation.has(requirementId));
+    if (targetedRequirementIds.length > 0) {
+      return this.createDeterministicToolCallResponse(session, turnId, {
+        toolName: "revalidate_walmart_candidates",
+        arguments: {
+          jobId: deterministicJobId("revalidate", manifest.manifestId, catalog.catalogGeneration),
+          manifestId: manifest.manifestId,
+          requirementIds: targetedRequirementIds.slice(0, 25),
+        },
+        assistantText: "Refreshing known products...",
+        stage: `${stage}:TARGETED_REVALIDATION`,
+      });
+    }
+
+    const attemptedBroad = new Set(budget?.broadLiveSearchAttemptedRequirementIds ?? []);
+    const liveRequirementIds = catalog.browserWorkItems
+      .filter((item) => item.workType === "live_search")
+      .map((item) => item.requirementId)
+      .filter((requirementId) => !attemptedBroad.has(requirementId));
+    if (liveRequirementIds.length > 0) {
+      const tranche = liveRequirementIds.slice(0, BROAD_SEARCH_TRANCHE_SIZE);
+      const previousTranches = session.workflowDiagnostics?.broadSearchTrancheSizes ?? [];
+      this.updateWorkflowDiagnostics(session, {
+        broadSearchRequiredCount: liveRequirementIds.length + attemptedBroad.size,
+        broadSearchTrancheSizes: [...previousTranches, tranche.length],
+        broadSearchRemainingCount: Math.max(0, liveRequirementIds.length - tranche.length),
+      });
+      return this.createDeterministicToolCallResponse(session, turnId, {
+        toolName: "batch_search_walmart_products",
+        arguments: {
+          mode: "recipe_manifest",
+          jobId: deterministicJobId("recipe-search", manifest.manifestId, catalog.catalogGeneration),
+          manifestId: manifest.manifestId,
+          requirementIds: tranche,
+          requests: [],
+          refresh: false,
+        },
+        assistantText: "Searching Walmart for remaining ingredients...",
+        stage: `${stage}:BROAD_DISCOVERY`,
+      });
+    }
+
+    return null;
+  }
+
+  private manifestIsShoppingReady(session: ConversationSession): boolean {
+    const manifest = session.recipeManifest;
+    const diagnostics = session.workflowDiagnostics;
+    return Boolean(
+      manifest &&
+        manifest.auditStatus !== "blocked" &&
+        diagnostics?.manifestShoppingReady &&
+        diagnostics.manifestLifecycleStatus === "shopping_ready",
+    );
+  }
+
+  private createDeterministicToolCallResponse(
+    session: ConversationSession,
+    turnId: string | null,
+    options: {
+      toolName: SmartCartToolName;
+      arguments: Record<string, unknown>;
+      assistantText: string;
+      stage: string;
+    },
+  ): ChatResponse {
+    const effectiveTurnId = turnId ?? session.activeTurnId ?? `turn-${Date.now()}`;
+    const responseId = `deterministic-${hashStructuredValue({
+      conversationId: session.id,
+      stage: options.stage,
+      arguments: options.arguments,
+      issuedAt: Date.now(),
+    }).slice(0, 20)}`;
+    const rawToolCall: ToolCall = {
+      callId: `call-${hashStructuredValue({
+        responseId,
+        toolName: options.toolName,
+        arguments: options.arguments,
+      }).slice(0, 24)}`,
+      toolName: options.toolName,
+      arguments: options.arguments,
+      turnId: effectiveTurnId,
+      openAIResponseId: responseId,
+    };
+    const prepared = this.prepareExternalToolCall(session, rawToolCall);
+    session.pendingToolCalls = [toPendingToolCall(prepared)];
+    session.status = "waiting_for_tools";
+    this.updateRecipeFinalizationState(session, {
+      deterministicFinalizationAttempted: true,
+      lastStage: options.stage,
+      localWorkflowTransitionAttempted: true,
+      localWorkflowTransitionSucceeded: true,
+    });
+    this.conversations.update(session);
+    return {
+      conversationId: session.id,
+      turnId: effectiveTurnId,
+      assistantText: options.assistantText,
+      toolCalls: session.pendingToolCalls.map((toolCall) => toToolCall(toolCall)),
+      mealPlanDraft: null,
+      cartProposal: null,
+      approvedPlan: null,
+      status: "requires_tools",
+      diagnostics: {
+        workflowPhase: getWorkflowPhaseForSession(session),
+        schedulerStage: options.stage,
+        zeroWriteActions: true,
+        checkoutInvoked: false,
+      },
     };
   }
 
@@ -3057,8 +3596,36 @@ export class SmartCartAgent {
       manifestBuildAttempts: workflowDiagnostics?.manifestBuildAttempts ?? 0,
       manifestRepairAttempts: workflowDiagnostics?.manifestRepairAttempts ?? 0,
       manifestBuildSucceeded: workflowDiagnostics?.manifestBuildSucceeded ?? false,
+      manifestLifecycleStatus: workflowDiagnostics?.manifestLifecycleStatus ?? "not_started",
+      manifestObjectCreated: workflowDiagnostics?.manifestObjectCreated ?? false,
+      manifestSchemaValid: workflowDiagnostics?.manifestSchemaValid ?? false,
+      manifestAuditPassed: workflowDiagnostics?.manifestAuditPassed ?? false,
+      approvedPlanSemanticsPassed: workflowDiagnostics?.approvedPlanSemanticsPassed ?? false,
+      pantryReconciliationPassed: workflowDiagnostics?.pantryReconciliationPassed ?? false,
+      manifestShoppingReady: workflowDiagnostics?.manifestShoppingReady ?? false,
+      blockingAuditIssueCodes: workflowDiagnostics?.blockingAuditIssueCodes ?? [],
+      blockingAuditIssuePaths: workflowDiagnostics?.blockingAuditIssuePaths ?? [],
+      blockingRecipeIds: workflowDiagnostics?.blockingRecipeIds ?? [],
+      blockingIngredientIds: workflowDiagnostics?.blockingIngredientIds ?? [],
+      approvedMealIdMatch: workflowDiagnostics?.approvedMealIdMatch ?? null,
+      approvedMealSemanticMatch: workflowDiagnostics?.approvedMealSemanticMatch ?? null,
+      missingApprovedIngredientLabels: workflowDiagnostics?.missingApprovedIngredientLabels ?? [],
+      transformedApprovedIngredientMappings:
+        workflowDiagnostics?.transformedApprovedIngredientMappings ?? [],
+      unexpectedManifestIngredientLabels:
+        workflowDiagnostics?.unexpectedManifestIngredientLabels ?? [],
+      pantryInputLabels: workflowDiagnostics?.pantryInputLabels ?? [],
+      pantryCanonicalMappings: workflowDiagnostics?.pantryCanonicalMappings ?? [],
+      pantryExcludedRequirementLabels:
+        workflowDiagnostics?.pantryExcludedRequirementLabels ?? [],
+      pantryUnmatchedLabels: workflowDiagnostics?.pantryUnmatchedLabels ?? [],
+      pantryConflicts: workflowDiagnostics?.pantryConflicts ?? [],
+      broadSearchRequiredCount: workflowDiagnostics?.broadSearchRequiredCount ?? 0,
+      broadSearchTrancheSizes: workflowDiagnostics?.broadSearchTrancheSizes ?? [],
+      broadSearchRemainingCount: workflowDiagnostics?.broadSearchRemainingCount ?? 0,
       shoppingPhaseRecoveryAttempts: workflowDiagnostics?.shoppingPhaseRecoveryAttempts ?? 0,
       shoppingPhaseRecoverySucceeded: workflowDiagnostics?.shoppingPhaseRecoverySucceeded ?? false,
+      manifestRepairSucceeded: workflowDiagnostics?.manifestRepairSucceeded ?? false,
       selectionSyncSource: workflowDiagnostics?.selectionSyncSource ?? null,
       finalizationDiagnostics: finalization
         ? {
@@ -3080,6 +3647,15 @@ export class SmartCartAgent {
               finalization.catalogRequiredLiveVerificationCount,
             modelContinuationAttempted: finalization.modelContinuationAttempted,
             modelContinuationSucceeded: finalization.modelContinuationSucceeded,
+            openAiRequestAttempted: finalization.openAiRequestAttempted,
+            openAiRequestSucceeded: finalization.openAiRequestSucceeded,
+            openAiResponseParsed: finalization.openAiResponseParsed,
+            localWorkflowTransitionAttempted:
+              finalization.localWorkflowTransitionAttempted,
+            localWorkflowTransitionSucceeded:
+              finalization.localWorkflowTransitionSucceeded,
+            localWorkflowErrorStage: finalization.localWorkflowErrorStage,
+            localWorkflowErrorCode: finalization.localWorkflowErrorCode,
             modelLineageStatus: finalization.modelLineageStatus,
             detachedResponseIdSuffix: finalization.detachedResponseIdSuffix,
             continuationContextCreated: finalization.continuationContextCreated,
@@ -3134,22 +3710,33 @@ export class SmartCartAgent {
       session.catalogLiveSearchBudget.manifestGeneration === session.recipeManifest?.manifestGeneration
         ? session.catalogLiveSearchBudget
         : null;
+    const requiredRequirementCount = output.ingredientRequirements.filter(
+      (requirement) => requirement.required && requirement.remainingQuantity.value > 0,
+    ).length;
+    const approvedPlanBroadSearchBudget =
+      session.mealPlan?.status === "approved"
+        ? Math.min(
+            APPROVED_PLAN_BROAD_SEARCH_MAX,
+            Math.max(BROAD_SEARCH_TRANCHE_SIZE, requiredRequirementCount),
+          )
+        : null;
+    const broadLiveSearchBudget = budget?.broadLiveSearchBudget ?? approvedPlanBroadSearchBudget;
     const result = await this.catalogResolutionService.resolveRecipeManifest({
-          conversationId: session.id,
-          manifest: output,
-          store: storeOverride ?? session.latestConfirmedStore,
-      ...(budget
+      conversationId: session.id,
+      manifest: output,
+      store: storeOverride ?? session.latestConfirmedStore,
+      ...(broadLiveSearchBudget !== null ? { broadLiveSearchBudget } : {}),
+      ...(budget || broadLiveSearchBudget !== null
         ? {
-            broadLiveSearchBudget: budget.broadLiveSearchBudget,
-            broadLiveSearchAttemptedRequirementIds: budget.broadLiveSearchAttemptedRequirementIds,
+            broadLiveSearchAttemptedRequirementIds: budget?.broadLiveSearchAttemptedRequirementIds ?? [],
             targetedRevalidationAttemptedRequirementIds:
-              budget.targetedRevalidationAttemptedRequirementIds,
+              budget?.targetedRevalidationAttemptedRequirementIds ?? [],
             targetedRevalidationFailedRequirementIds:
-              budget.targetedRevalidationFailedRequirementIds,
+              budget?.targetedRevalidationFailedRequirementIds ?? [],
             targetedRevalidationContextUnconfirmedRequirementIds:
-              budget.targetedRevalidationContextUnconfirmedRequirementIds,
+              budget?.targetedRevalidationContextUnconfirmedRequirementIds ?? [],
             targetedRevalidationContextBlockedRequirementIds:
-              budget.targetedRevalidationContextBlockedRequirementIds,
+              budget?.targetedRevalidationContextBlockedRequirementIds ?? [],
           }
         : {}),
     });
@@ -3475,6 +4062,387 @@ function sameStringSet(left: string[], right: string[]): boolean {
   }
   const rightSet = new Set(right);
   return left.every((value) => rightSet.has(value));
+}
+
+function deriveApprovedPantryState(mealPlan: MealPlanDraft | null): ApprovedPantryState {
+  const text = [mealPlan?.summary, mealPlan?.servingContext, mealPlan?.constraintsSummary]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  const labels: string[] = [];
+  const addIfMentioned = (label: string, patterns: readonly RegExp[]) => {
+    if (patterns.some((pattern) => pattern.test(text))) {
+      labels.push(label);
+    }
+  };
+  addIfMentioned("rice", [/\brice\b/]);
+  addIfMentioned("cooking oil", [/\boil\b/, /\bcooking oil\b/]);
+  addIfMentioned("salt", [/\bsalt\b/, /\bkosher salt\b/, /\btable salt\b/]);
+  addIfMentioned("black pepper", [/\bpepper\b/, /\bblack pepper\b/]);
+  addIfMentioned("common dried spices", [/\bcommon spices\b/, /\bspices\b/, /\bdried spices\b/]);
+  const descriptors = labels.flatMap((label) => pantryDescriptorsForLabel(label));
+  const pantryItems = descriptors.map((descriptor) => ({
+    ingredientId: descriptor.ingredientId,
+    status: "available_unspecified" as const,
+  }));
+  const customIngredients = descriptors
+    .map((descriptor) => descriptor.customDefinition)
+    .filter((definition): definition is RecipeManifestInput["customIngredients"][number] => Boolean(definition));
+  return {
+    labels: uniqueSorted(labels),
+    pantryItems,
+    customIngredients,
+    canonicalMappings: uniqueSorted(
+      descriptors.map((descriptor) => `${descriptor.label}:${descriptor.ingredientId}`),
+    ),
+    unmatchedLabels: uniqueSorted(labels.filter((label) => descriptors.every((descriptor) => descriptor.label !== label))),
+    conflicts: [],
+  };
+}
+
+function validateApprovedMealSemantics(
+  session: ConversationSession,
+  output: RecipeManifestOutput,
+): ApprovedMealSemanticCheck {
+  const mealPlan = session.mealPlan;
+  const manifestMealIds = uniqueSorted(output.dishTargets.map((target) => target.dishId));
+  if (!mealPlan || mealPlan.approvalMode === "exact_meal_bypass") {
+    return {
+      idMatch: true,
+      semanticMatch: true,
+      missingApprovedIngredientLabels: [],
+      transformedApprovedIngredientMappings: [],
+      unexpectedManifestIngredientLabels: [],
+      manifestMealIds,
+    };
+  }
+  const approvedMeals =
+    mealPlan.draft.meals.filter((meal) => mealPlan.approvedMealIds.includes(meal.mealId)) ?? [];
+  const approvedMealIds = uniqueSorted(approvedMeals.map((meal) => meal.mealId));
+  const idMatch =
+    approvedMealIds.every((mealId) => manifestMealIds.includes(mealId)) &&
+    manifestMealIds.every((mealId) => approvedMealIds.includes(mealId));
+  const requirementsByDish = new Map<string, RecipeManifestOutput["ingredientRequirements"]>();
+  for (const requirement of output.ingredientRequirements) {
+    for (const contribution of requirement.contributions) {
+      const list = requirementsByDish.get(contribution.dishId) ?? [];
+      list.push(requirement);
+      requirementsByDish.set(contribution.dishId, list);
+    }
+  }
+  const missing: string[] = [];
+  const transformed: string[] = [];
+  for (const meal of approvedMeals) {
+    const requirements = requirementsByDish.get(meal.mealId) ?? [];
+    for (const label of meal.keyIngredients) {
+      const descriptor = approvedIngredientDescriptor(label);
+      if (!descriptor || descriptor.pantry || descriptor.optional) {
+        continue;
+      }
+      const match = requirements.find((requirement) =>
+        requirementMatchesApprovedIngredient(requirement, descriptor),
+      );
+      if (!match) {
+        missing.push(`${meal.mealId}: ${label}`);
+      } else if (descriptor.transformedLabels.length > 0) {
+        transformed.push(`${meal.mealId}: ${label} -> ${match.displayName}`);
+      }
+    }
+  }
+  return {
+    idMatch,
+    semanticMatch: idMatch && missing.length === 0,
+    missingApprovedIngredientLabels: uniqueSorted(missing),
+    transformedApprovedIngredientMappings: uniqueSorted(transformed),
+    unexpectedManifestIngredientLabels: [],
+    manifestMealIds,
+  };
+}
+
+function validatePantryReconciliation(
+  output: RecipeManifestOutput,
+  pantryState: ApprovedPantryState,
+): PantryReconciliationCheck {
+  const pantryIds = new Set(pantryState.pantryItems.map((item) => item.ingredientId));
+  const excluded: string[] = [];
+  const conflicts: string[] = [];
+  for (const requirement of output.ingredientRequirements) {
+    if (!pantryIds.has(requirement.ingredientId)) {
+      continue;
+    }
+    if (requirement.remainingQuantity.value > 0 && requirement.required) {
+      conflicts.push(requirement.displayName);
+    } else {
+      excluded.push(requirement.displayName);
+    }
+  }
+  return {
+    passed: conflicts.length === 0,
+    excludedRequirementLabels: uniqueSorted(excluded),
+    conflicts: uniqueSorted(conflicts),
+  };
+}
+
+interface ApprovedIngredientDescriptor {
+  label: string;
+  ingredientId: string;
+  displayName: string;
+  form: string | null;
+  pantry: boolean;
+  optional: boolean;
+  transformedLabels: string[];
+  defaultQuantityPerServing: RecipeManifestInput["recipes"][number]["ingredients"][number]["quantity"];
+  customDefinition: RecipeManifestInput["customIngredients"][number] | null;
+}
+
+type ApprovedShoppingUnit = NonNullable<
+  RecipeManifestInput["customIngredients"][number]["shoppingUnit"]
+>;
+
+function approvedIngredientDescriptor(label: string): ApprovedIngredientDescriptor | null {
+  const normalized = normalizeIngredientLabel(label);
+  const custom = (
+    ingredientId: string,
+    displayName: string,
+    dimension: "mass" | "volume" | "count",
+    form: string | null,
+    preferredSearchQuery: string,
+    shoppingUnit: ApprovedShoppingUnit,
+    packagePreference: string,
+    quantity: ApprovedIngredientDescriptor["defaultQuantityPerServing"],
+  ): ApprovedIngredientDescriptor => ({
+    label,
+    ingredientId,
+    displayName,
+    form,
+    pantry: false,
+    optional: false,
+    transformedLabels: [],
+    defaultQuantityPerServing: quantity,
+    customDefinition: customIngredientDefinition(
+      ingredientId,
+      displayName,
+      dimension,
+      form,
+      preferredSearchQuery,
+      shoppingUnit,
+      packagePreference,
+    ),
+  });
+  if (/\brice\b/.test(normalized)) {
+    return pantryDescriptor(label, "custom:rice", "Rice", "mass", "dry", "rice", "pound", "bag");
+  }
+  if (/\boil\b/.test(normalized)) {
+    return pantryDescriptor(label, "neutral-oil", "Neutral frying oil", "volume", null, "vegetable oil", "gallon", "bottle");
+  }
+  if (/\bsalt\b/.test(normalized)) {
+    return pantryDescriptor(label, "kosher-salt", "Kosher salt", "mass", "kosher", "kosher salt", "pound", "box");
+  }
+  if (/\bpepper\b/.test(normalized)) {
+    return pantryDescriptor(label, "custom:black-pepper", "Black pepper", "mass", "ground", "black pepper", "ounce", "jar");
+  }
+  if (/\bspice|spices|cumin|chili|paprika|oregano\b/.test(normalized)) {
+    return pantryDescriptor(label, "herbs-dried", "Dried herbs", "mass", "dried", "dried herbs", "ounce", "jar");
+  }
+  if (/\bground turkey\b/.test(normalized)) {
+    return custom("custom:ground-turkey", "Ground turkey", "mass", "ground", "ground turkey", "pound", "1 lb package", { value: 0.25, unit: "pound" });
+  }
+  if (/\bbaby spinach\b|\bspinach\b/.test(normalized)) {
+    return custom("custom:baby-spinach", "Baby spinach", "mass", "fresh", "baby spinach", "ounce", "bag", { value: 1.5, unit: "ounce" });
+  }
+  if (/\bboneless chicken thigh|\bchicken thigh|\bchicken thighs\b/.test(normalized)) {
+    return custom("custom:boneless-chicken-thighs", "Boneless chicken thighs", "mass", "boneless", "boneless chicken thighs", "pound", "family pack", { value: 0.35, unit: "pound" });
+  }
+  if (/\bbell pepper|\bbell peppers|\bpeppers\b/.test(normalized)) {
+    return custom("custom:bell-peppers", "Bell peppers", "mass", "fresh", "bell peppers", "pound", "bag or each", { value: 0.25, unit: "pound" });
+  }
+  if (/\byellow onion|\bonion\b/.test(normalized)) {
+    return builtInDescriptor(label, "onions-yellow", "Yellow onions", "fresh", { value: 0.15, unit: "pound" });
+  }
+  if (/\bplain greek yogurt|\bgreek yogurt|\byogurt\b/.test(normalized)) {
+    return custom("custom:plain-greek-yogurt", "Plain Greek yogurt", "mass", "plain", "plain greek yogurt", "ounce", "tub", { value: 2, unit: "ounce" });
+  }
+  if (/\blime\b/.test(normalized)) {
+    return builtInDescriptor(label, "lime-juice", "Lime juice", null, { value: 0.03, unit: "quart" }, ["fresh lime"]);
+  }
+  if (/\blemon\b/.test(normalized)) {
+    return builtInDescriptor(label, "lemon-juice", "Lemon juice", null, { value: 0.03, unit: "quart" }, ["fresh lemon"]);
+  }
+  if (/\bziti\b/.test(normalized)) {
+    return builtInDescriptor(label, "pasta-ziti", "Ziti pasta", "dry", { value: 0.2, unit: "pound" });
+  }
+  if (/\bmarinara|tomato sauce\b/.test(normalized)) {
+    return custom("custom:marinara-sauce", "Marinara sauce", "volume", "jarred", "marinara sauce", "quart", "jar", { value: 0.15, unit: "quart" });
+  }
+  if (/\bmozzarella\b/.test(normalized)) {
+    return builtInDescriptor(label, "mozzarella-shredded", "Shredded mozzarella", "shredded", { value: 0.1, unit: "pound" });
+  }
+  if (/\bpotato|potatoes\b/.test(normalized)) {
+    return builtInDescriptor(label, "potatoes-russet", "Russet potatoes", "fresh", { value: 0.35, unit: "pound" });
+  }
+  if (/\bbroccoli\b/.test(normalized)) {
+    return custom("custom:broccoli", "Broccoli", "mass", "fresh", "broccoli crowns", "pound", "crowns", { value: 0.3, unit: "pound" });
+  }
+  return null;
+}
+
+function pantryDescriptorsForLabel(label: string): ApprovedIngredientDescriptor[] {
+  const descriptor = approvedIngredientDescriptor(label);
+  if (!descriptor) {
+    return [];
+  }
+  if (descriptor.ingredientId === "neutral-oil") {
+    return [
+      descriptor,
+      pantryDescriptor(label, "olive-oil", "Olive oil", "volume", null, "olive oil", "gallon", "bottle"),
+    ];
+  }
+  if (descriptor.ingredientId === "herbs-dried") {
+    return [
+      descriptor,
+      pantryDescriptor(label, "rosemary-dried", "Dried rosemary", "mass", "dried", "dried rosemary", "ounce", "jar"),
+      pantryDescriptor(label, "thyme-dried", "Dried thyme", "mass", "dried", "dried thyme", "ounce", "jar"),
+    ];
+  }
+  return [descriptor];
+}
+
+function pantryDescriptor(
+  label: string,
+  ingredientId: string,
+  displayName: string,
+  dimension: "mass" | "volume" | "count",
+  form: string | null,
+  preferredSearchQuery: string,
+  shoppingUnit: ApprovedShoppingUnit,
+  packagePreference: string,
+): ApprovedIngredientDescriptor {
+  return {
+    label,
+    ingredientId,
+    displayName,
+    form,
+    pantry: true,
+    optional: false,
+    transformedLabels: [],
+    defaultQuantityPerServing: { value: 0, unit: shoppingUnit },
+    customDefinition: ingredientId.startsWith("custom:")
+      ? customIngredientDefinition(
+          ingredientId,
+          displayName,
+          dimension,
+          form,
+          preferredSearchQuery,
+          shoppingUnit,
+          packagePreference,
+        )
+      : null,
+  };
+}
+
+function builtInDescriptor(
+  label: string,
+  ingredientId: string,
+  displayName: string,
+  form: string | null,
+  quantity: ApprovedIngredientDescriptor["defaultQuantityPerServing"],
+  transformedLabels: string[] = [],
+): ApprovedIngredientDescriptor {
+  return {
+    label,
+    ingredientId,
+    displayName,
+    form,
+    pantry: false,
+    optional: false,
+    transformedLabels,
+    defaultQuantityPerServing: quantity,
+    customDefinition: null,
+  };
+}
+
+function customIngredientDefinition(
+  ingredientId: string,
+  displayName: string,
+  dimension: "mass" | "volume" | "count" = "mass",
+  form: string | null = null,
+  preferredSearchQuery = displayName.toLowerCase(),
+  shoppingUnit: ApprovedShoppingUnit = "pound",
+  packagePreference = "",
+): RecipeManifestInput["customIngredients"][number] {
+  return {
+    ingredientId,
+    displayName,
+    aliases: [displayName.toLowerCase()],
+    dimension,
+    form,
+    preparation: null,
+    substitutionGroup: null,
+    densityReference: null,
+    preferredSearchQuery,
+    shoppingUnit,
+    packagePreference,
+    ambiguousMergeOf: [],
+  };
+}
+
+function requirementMatchesApprovedIngredient(
+  requirement: RecipeManifestOutput["ingredientRequirements"][number],
+  descriptor: ApprovedIngredientDescriptor,
+): boolean {
+  if (canonicalIngredientId(requirement.ingredientId) === descriptor.ingredientId) {
+    return true;
+  }
+  const haystack = normalizeIngredientLabel(
+    `${requirement.displayName} ${requirement.ingredientId} ${requirement.preferredSearchQuery} ${requirement.form ?? ""}`,
+  );
+  return normalizeIngredientLabel(descriptor.displayName)
+    .split(" ")
+    .filter((token) => token.length > 2)
+    .every((token) => haystack.includes(token));
+}
+
+function scaleDefaultIngredientQuantity(
+  descriptor: ApprovedIngredientDescriptor,
+  servingCount: number,
+): ApprovedIngredientDescriptor["defaultQuantityPerServing"] {
+  return {
+    value: Number((descriptor.defaultQuantityPerServing.value * servingCount).toFixed(6)),
+    unit: descriptor.defaultQuantityPerServing.unit,
+  };
+}
+
+function normalizeIngredientLabel(label: string): string {
+  return label.toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+function splitMissingIngredientLabel(value: string): [string, string] {
+  const [mealId = "", ...labelParts] = value.split(":");
+  return [mealId.trim(), labelParts.join(":").trim()];
+}
+
+function labelFromIngredientId(ingredientId: string): string {
+  return ingredientId
+    .replace(/^custom:/, "")
+    .replace(/-/g, " ")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function manifestIssuePath(issue: RecipeAuditIssue): string {
+  return (
+    [
+      issue.dishId ? `dish:${issue.dishId}` : null,
+      issue.recipeId ? `recipe:${issue.recipeId}` : null,
+      issue.requirementId ? `requirement:${issue.requirementId}` : null,
+      issue.context.ingredientId ? `ingredient:${String(issue.context.ingredientId)}` : null,
+    ]
+      .filter(Boolean)
+      .join("/") || issue.code
+  );
+}
+
+function deterministicJobId(prefix: string, manifestId: string, generation: number): string {
+  return `${prefix}-${hashStructuredValue({ prefix, manifestId, generation }).slice(0, 18)}`;
 }
 
 function createMealPlanRegenerationPrompt(

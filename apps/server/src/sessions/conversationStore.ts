@@ -234,6 +234,13 @@ export interface RecipeProposalFinalizationState {
   catalogRequiredLiveVerificationCount: number;
   modelContinuationAttempted: boolean;
   modelContinuationSucceeded: boolean;
+  openAiRequestAttempted: boolean;
+  openAiRequestSucceeded: boolean;
+  openAiResponseParsed: boolean;
+  localWorkflowTransitionAttempted: boolean;
+  localWorkflowTransitionSucceeded: boolean;
+  localWorkflowErrorStage: string | null;
+  localWorkflowErrorCode: string | null;
   modelLineageStatus: ModelLineageStatus;
   detachedResponseIdSuffix: string | null;
   continuationContextCreated: boolean;
@@ -291,8 +298,42 @@ export interface WorkflowOrchestrationDiagnostics {
   manifestBuildAttempts: number;
   manifestRepairAttempts: number;
   manifestBuildSucceeded: boolean;
+  manifestLifecycleStatus:
+    | "not_started"
+    | "constructing"
+    | "constructed"
+    | "audit_blocked"
+    | "plan_mismatch"
+    | "pantry_mismatch"
+    | "repairing"
+    | "repair_exhausted"
+    | "shopping_ready";
+  manifestObjectCreated: boolean;
+  manifestSchemaValid: boolean;
+  manifestAuditPassed: boolean;
+  approvedPlanSemanticsPassed: boolean;
+  pantryReconciliationPassed: boolean;
+  manifestShoppingReady: boolean;
+  blockingAuditIssueCodes: string[];
+  blockingAuditIssuePaths: string[];
+  blockingRecipeIds: string[];
+  blockingIngredientIds: string[];
+  approvedMealIdMatch: boolean | null;
+  approvedMealSemanticMatch: boolean | null;
+  missingApprovedIngredientLabels: string[];
+  transformedApprovedIngredientMappings: string[];
+  unexpectedManifestIngredientLabels: string[];
+  pantryInputLabels: string[];
+  pantryCanonicalMappings: string[];
+  pantryExcludedRequirementLabels: string[];
+  pantryUnmatchedLabels: string[];
+  pantryConflicts: string[];
+  broadSearchRequiredCount: number;
+  broadSearchTrancheSizes: number[];
+  broadSearchRemainingCount: number;
   shoppingPhaseRecoveryAttempts: number;
   shoppingPhaseRecoverySucceeded: boolean;
+  manifestRepairSucceeded: boolean;
   lastRecoverableCode: string | null;
   selectionSyncSource: "explicit_selection_update" | "approval_confirmation" | "restored_authoritative_state" | null;
   updatedAt: string;
